@@ -41,14 +41,26 @@ version = (out / "VERSION").read_text(encoding="utf-8").strip()
 version = {"0.5.2.raphael.r7.1": "0.5.2.raphael.r71", "0.5.2.raphael.r7.2": "0.5.2.raphael.r72"}.get(version, version)
 if not re.fullmatch(rf"{re.escape(upstream)}\.raphael\.(?:r|test)[1-9][0-9]{{0,9}}", version):
     raise SystemExit("Invalid Raphael build version")
+revision = version.rsplit(".", 1)[1]
+release_build = int((root / "devices/local/raphael-ota-build").read_text().strip())
+number = (out / "BUILD_NUMBER").read_text().strip()
+if not re.fullmatch(r"[1-9][0-9]{0,9}", number) or config.get("raphael_ota_build") != int(number):
+    raise SystemExit("OTA build number does not match the image")
+if revision.startswith("test"):
+    if int(number) <= release_build or int(number) != int(revision[4:]):
+        raise SystemExit("Test revision and build number must match and be newer than the release baseline")
+elif int(number) != release_build:
+    raise SystemExit("OTA build number does not match the release baseline")
 name = f"skyward-v{version}-raphael"
-if version.rsplit(".", 1)[1].startswith("r"):
+if revision.startswith("r"):
     if version in {"0.5.2.raphael.r7", "0.5.2.raphael.r71"}:
         raise SystemExit("R7 and R7.1 were withdrawn; use a new revision")
     subprocess.run([sys.executable, root / "scripts/check-raphael-helium-image.py", image,
                     "--ota-packer", packer], check=True)
     # Already-installed R6/R7 builds require this prefix for dual-layout OTA.
-    name += "-dual-ota"
+    name += f"-dual-ota-b{number}"
+else:
+    name += f"-b{number}"
 asset = out / f"{name}.zip"
 with zipfile.ZipFile(asset, "x", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
     archive.write(image, f"{name}.img")

@@ -43,8 +43,8 @@ if $dynamic; then
         echo 'Set SKYWARD_RAPHAEL_BUILD to a numbered revision, for example test18 or r1' >&2
         exit 2
     fi
-    if [[ -n "$stock_reference" && "$revision" == r* ]]; then
-        echo 'Use scripts/build-raphael-release.sh for a dual-layout release' >&2
+    if [[ "$revision" == r* ]] || (( ${revision#test} >= $(<"$root/devices/local/raphael-ota-build") )); then
+        echo 'Use scripts/build-raphael-release.sh for current Raphael releases and numbered tests' >&2
         exit 2
     fi
     upstream=$(python3 -c 'import sys,tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["workspace"]["package"]["version"])' "$root/Cargo.toml")

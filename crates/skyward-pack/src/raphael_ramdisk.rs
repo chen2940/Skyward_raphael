@@ -44,7 +44,7 @@ pub(super) fn pack_test155(reference: &Path, binary: &Path, out: &Path) -> Resul
     repack(reference, VALIDATED_TEST154, true, out, |rd| set_release(rd, DISPLAY, TEST155_VERSION, binary))
 }
 
-pub(super) fn pack_release(reference: &Path, binary: &Path, jail: &Path, version: &str, out: &Path) -> Result<()> {
+pub(super) fn pack_release(reference: &Path, binary: &Path, jail: &Path, version: &str, build_number: std::num::NonZeroU64, out: &Path) -> Result<()> {
     ensure!(!version.is_empty() && version.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'.'),
         "invalid Raphael release version");
     let binary = recovery_binary(binary, version)?;
@@ -59,6 +59,8 @@ pub(super) fn pack_release(reference: &Path, binary: &Path, jail: &Path, version
     set_release(&mut rd, "Skyward for Raphael 0.5.2.raphael.test156", version, binary)?;
     let config = rd.find(skyward_config::ramdisk::CONFIG).context("missing Raphael device profile")?;
     let config = with_raphael_standby(std::str::from_utf8(&config.data)?)?;
+    let config = format!("raphael_ota_build = {build_number}\n{config}");
+    skyward_config::DeviceConfig::parse(&config)?;
     rd.replace(skyward_config::ramdisk::CONFIG, config.into_bytes())?;
     rd.replace(JAIL, jail)?;
     image.ramdisk = rd.encode_lzma_compact()?;

@@ -33,6 +33,6 @@
 ## OTA 与下载
 
 - Raphael 只发布一个镜像，自动识别静态和动态布局。OTA 只更新 `recovery`，不切换布局、不清除 Data，也不写入 `boot`。
-- R6 兼容标签：`v0.5.2.raphael.r72`；OTA 文件：`skyward-v0.5.2.raphael.r72-raphael-dual-ota.zip`。`dual-ota` 仅是旧客户端识别所需的后缀。
+- R6 兼容标签：`v0.5.2.raphael.r72`；OTA 文件：`skyward-v0.5.2.raphael.r72-raphael-dual-ota-b195.zip`。`dual-ota` 是旧客户端所需的匹配标记，`b195` 是内部构建号。从本版起，正式版和测试版使用同一套递增构建号，OTA 按内部编号比较。
 - 正式发布前待验收：静态和动态布局下的启动与解密、WLAN 待机与唤醒、AERA 浏览器，以及 R6 下载、校验、写入并重启到 R7.2 的完整流程。
 - [GitHub](https://github.com/chen2940/Skyward_rapheal) · [夸克网盘](https://pan.quark.cn/s/41797ead29a8)

@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       revision:
-        description: 'Test revision to build (for example test185)'
+        description: 'Unused test number above the release baseline (for example test196)'
         required: true
         type: string
 
@@ -113,8 +113,9 @@ jobs:
           {
             printf 'Source commit: %s\n' "$(git rev-parse HEAD)"
             printf 'Version: %s\n' "$(<"$out/VERSION")"
+            printf 'OTA build number: %s\n' "$(<"$out/BUILD_NUMBER")"
             printf 'SHA-256 of build inputs and outputs:\n'
-            sha256sum Cargo.lock devices/local/raphael-dynamic.toml "$base" \
+            sha256sum Cargo.lock devices/local/raphael-ota-build devices/local/raphael-dynamic.toml "$base" \
               "$CARGO_TARGET_DIR/aarch64-linux-android/release/skyward" \
               "$CARGO_TARGET_DIR/aera-browser-jail/jail_policy.hpp" \
               "$CARGO_TARGET_DIR/aera-browser-jail/skyward-aera-browser-jail"

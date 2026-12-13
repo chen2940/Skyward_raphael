@@ -16,6 +16,7 @@ use skyward_net::reach::{self, Reach};
 use skyward_net::release::{self, Installed, Release};
 use skyward_net::release::Unanswered;
 use skyward_vab::Slot;
+use std::num::NonZeroU64;
 use std::os::fd::RawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -49,12 +50,12 @@ pub enum Task {
     /// Ask GitHub for Skyward's newest release and its zip for the phone
     /// `codename` names; where that fails, `probe` says whether the network
     /// is why.
-    CheckSkyward { probe: String, codename: String, profile: Profile },
+    CheckSkyward { probe: String, codename: String, profile: Profile, installed_build: Option<NonZeroU64> },
     /// Download `build` to `path`, check that its image is Skyward for the
     /// phone `codename` names, and write the image into the recovery
     /// partitions of the slot that starts next and of any other slot that
     /// holds Skyward.
-    UpdateSkyward { build: Build, codename: String, path: PathBuf, profile: Profile },
+    UpdateSkyward { build: Build, codename: String, path: PathBuf, profile: Profile, installed_build: Option<NonZeroU64> },
 }
 
 pub enum Event {
@@ -147,13 +148,13 @@ impl Worker {
                     let end = fetch(&servers, release.urls.clone(), &release.name, &stopping, &using, &tell, &open, &mut refused);
                     tell(Event::Ended(end));
                 }
-                Task::CheckSkyward { probe, codename, profile } => {
+                Task::CheckSkyward { probe, codename, profile, installed_build } => {
                     let a = http::agent(servers.clone());
                     *using.lock().expect("the agent is not held by a thread that panicked") = Some(a.clone());
                     let (latest, asset_device) = profile.release_device().map_or((github::LATEST, codename.as_str()), |device| (github::RAPHAEL_LATEST, device));
                     let answer = raphael_token(profile).and_then(|token| match token {
-                        Some(token) => token.latest(&a, asset_device, skyward_info::VERSION),
-                        None => github::ask_at(&a, latest, asset_device, skyward_info::VERSION),
+                        Some(token) => token.latest(&a, asset_device, skyward_info::VERSION, installed_build),
+                        None => github::ask_at(&a, latest, asset_device, skyward_info::VERSION, installed_build),
                     }).map_err(|e| unanswered(&e, latest, &probe, &servers));
                     tell(Event::SkywardChecked(answer));
                 }
@@ -161,7 +162,7 @@ impl Worker {
                 // of the file itself, which it gives again once one has
                 // run out and is turned down; the release's link on
                 // github.com is tried after it.
-                Task::UpdateSkyward { build, codename, path, profile } => {
+                Task::UpdateSkyward { build, codename, path, profile, installed_build } => {
                     let sum = Sum::Sha256(build.sha256.clone());
                     let downloaded = match raphael_token(profile) {
                         Err(e) => End::Failed(Failure::Other(format!("{e:#}"))),
@@ -203,7 +204,7 @@ impl Worker {
                         // Stopping asked for as the last of it came is
                         // stopping still: nothing is written.
                         End::Downloaded if stopping.load(Ordering::Relaxed) => End::Stopped,
-                        End::Downloaded => write(&path, &codename, profile, &tell),
+                        End::Downloaded => write(&path, &codename, profile, build.raphael_build(), installed_build, &tell),
                         other => other,
                     };
                     // The zip is held in memory, and is done with once
@@ -368,12 +369,14 @@ fn fetch(
 /// `codename` names, into the recovery partitions of the slot that starts
 /// next and of any other slot that holds Skyward, telling how far that has
 /// come.
-fn write(path: &Path, codename: &str, profile: Profile, tell: &dyn Fn(Event)) -> End {
+fn write(path: &Path, codename: &str, profile: Profile, advertised: Option<NonZeroU64>, installed: Option<NonZeroU64>, tell: &dyn Fn(Event)) -> End {
     let dir = Path::new(skyward_block::BY_NAME);
     let ready = || -> Result<(Vec<u8>, Vec<Slot>)> {
         let image = upgrade::unzip(path)?;
         if profile.release_device().is_some() {
-            upgrade::check_raphael(&image, profile)?;
+            let embedded = upgrade::check_raphael(&image, profile)?;
+            anyhow::ensure!(embedded == advertised, "the Raphael OTA build number does not match the downloaded image");
+            anyhow::ensure!(installed.is_none() || embedded > installed, "the Raphael OTA build is not newer than this recovery");
             return Ok((image, Vec::new()));
         }
         #[cfg(feature = "ab")]

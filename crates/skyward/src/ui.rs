@@ -4201,7 +4201,8 @@ impl Pages<'_> {
             Effect::CheckSkyward => {
                 ensure!(self.skyward_checker.is_none(), "GitHub is being asked already");
                 let probe = cfg.wlan.as_ref().context("the phone's WLAN is not brought up")?.probe.clone();
-                let task = updates::Task::CheckSkyward { probe, codename: cfg.device.codename.clone(), profile: skyward_install::upgrade::Profile::for_device(cfg) };
+                let task = updates::Task::CheckSkyward { probe, codename: cfg.device.codename.clone(),
+                    profile: skyward_install::upgrade::Profile::for_device(cfg), installed_build: cfg.raphael_ota_build };
                 self.skyward_checker = Some(updates::Worker::start(task, self.servers.clone())?);
             }
             // The zip goes into the recovery's own folder, which is
@@ -4215,7 +4216,8 @@ impl Pages<'_> {
                 ensure!(self.installer.is_none(), "an installer is running already");
                 skyward_sys::kmsg(&format!("updating Skyward to {}", build.name))?;
                 let path = Path::new(skyward_sys::RUN).join(&build.name);
-                let task = updates::Task::UpdateSkyward { build, codename: cfg.device.codename.clone(), path, profile: skyward_install::upgrade::Profile::for_device(cfg) };
+                let task = updates::Task::UpdateSkyward { build, codename: cfg.device.codename.clone(), path,
+                    profile: skyward_install::upgrade::Profile::for_device(cfg), installed_build: cfg.raphael_ota_build };
                 self.skyward_updater = Some(updates::Worker::start(task, self.servers.clone())?);
             }
             Effect::StopSkywardUpdate => self.skyward_updater.as_ref().context("Skyward is not being updated")?.stop(),

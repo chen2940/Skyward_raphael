@@ -5,6 +5,7 @@ use anyhow::{bail, ensure, Context, Result};
 use serde::Deserialize;
 use std::fs::OpenOptions;
 use std::io::{ErrorKind, Read};
+use std::num::NonZeroU64;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use ureq::http::header::{AUTHORIZATION, LOCATION, RANGE};
@@ -45,7 +46,7 @@ impl RaphaelToken {
         Ok(Self(header))
     }
 
-    pub fn latest(&self, agent: &ureq::Agent, device: &str, running: &str) -> Result<Newest> {
+    pub fn latest(&self, agent: &ureq::Agent, device: &str, running: &str, build: Option<NonZeroU64>) -> Result<Newest> {
         let mut response = agent.get(RAPHAEL_LATEST)
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", API_VERSION)
@@ -55,7 +56,7 @@ impl RaphaelToken {
             .context("ask GitHub for the latest Raphael release")?;
         ensure!(response.status().is_success(), "Raphael release lookup returned {}", response.status());
         let body = response.body_mut().read_to_string().context("read GitHub's Raphael release")?;
-        newest(&body, device, running)
+        newest_for_build(&body, device, running, build)
     }
 
     /// GitHub sends the bytes directly or gives a short-lived HTTPS URL.
@@ -119,12 +120,27 @@ pub struct Build {
 }
 
 impl Build {
+    pub fn raphael_build(&self) -> Option<NonZeroU64> {
+        raphael_asset_build(&self.name)
+    }
+
     /// Where to download the zip from, in the order to try: the file's own
     /// short-lived address, where GitHub's API gave one, then the release's
     /// link on github.com, which some networks do not reach.
     pub fn sources(&self, located: Option<String>) -> Vec<String> {
         located.into_iter().chain([self.link.clone()]).collect()
     }
+}
+
+fn raphael_asset_build(name: &str) -> Option<NonZeroU64> {
+    let (version, digits) = name.strip_prefix("skyward-v")?.strip_suffix(".zip")?.split_once("-raphael-dual-ota-b")?;
+    if !version.contains(".raphael.") || !version.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.') {
+        return None;
+    }
+    if digits.is_empty() || digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
 }
 
 #[derive(Deserialize)]
@@ -188,10 +204,17 @@ fn raphael_display_version(version: &str) -> &str {
 /// of, and its zip for the phone `codename` names, as the build of version
 /// `running` sees it.
 pub fn newest(answer: &str, codename: &str, running: &str) -> Result<Newest> {
+    newest_for_build(answer, codename, running, None)
+}
+
+fn newest_for_build(answer: &str, codename: &str, running: &str, installed_build: Option<NonZeroU64>) -> Result<Newest> {
     let release: Release = serde_json::from_str(answer).context("read GitHub's answer")?;
     let tag = release.tag_name;
     let version = tag.strip_prefix('v').with_context(|| format!("the newest release is tagged {tag}, which is not v and a version"))?;
-    let newer = if matches!(codename, "raphael-dynamic" | "raphael-dual") {
+    let installed_build = installed_build.filter(|_| codename == "raphael-dual");
+    let newer = if installed_build.is_some() {
+        false
+    } else if matches!(codename, "raphael-dynamic" | "raphael-dual") {
         let published = raphael_version(version).with_context(|| format!("the newest release is tagged {tag}"))?;
         ensure!(published.1.is_some(), "the newest release {tag} does not name a Raphael release revision");
         let installed = raphael_version(running).with_context(|| format!("this build's version is {running}"))?;
@@ -210,13 +233,19 @@ pub fn newest(answer: &str, codename: &str, running: &str) -> Result<Newest> {
         a.name.strip_prefix(&start).and_then(|suffix| suffix.strip_suffix(".zip"))
             .is_some_and(|suffix| !suffix.is_empty() && !suffix.contains(['/', '\\'])
                 && (codename != "raphael" || !(suffix.starts_with("dynamic-") || suffix.starts_with("dual-"))))
-    }).max_by_key(|a| codename == "raphael-dual" && a.name == dual) {
+    }).max_by_key(|a| {
+        (installed_build.and_then(|_| raphael_asset_build(&a.name)), codename == "raphael-dual" && a.name == dual)
+    }) {
         None => None,
         Some(a) => {
             let sha256 = a.digest.as_deref().and_then(|d| d.strip_prefix("sha256:")).with_context(|| format!("GitHub gives no SHA-256 of {}", a.name))?;
             ensure!(sha256.len() == 64 && sha256.bytes().all(|b| b.is_ascii_hexdigit()), "GitHub gives {} the SHA-256 {sha256}", a.name);
             Some(Build { sha256: sha256.to_lowercase(), name: a.name, url: a.url, link: a.browser_download_url, size: a.size })
         }
+    };
+    let newer = match installed_build {
+        Some(installed) => build.as_ref().and_then(Build::raphael_build).is_some_and(|published| published > installed),
+        None => newer,
     };
     let display = if matches!(codename, "raphael-dynamic" | "raphael-dual") { raphael_display_version(version) } else { version };
     Ok(Newest { version: display.to_string(), newer, build })
@@ -225,10 +254,10 @@ pub fn newest(answer: &str, codename: &str, running: &str) -> Result<Newest> {
 /// Ask GitHub for Skyward's newest release, and its zip for the phone
 /// `codename` names, as the build of version `running`.
 pub fn ask(agent: &ureq::Agent, codename: &str, running: &str) -> Result<Newest> {
-    ask_at(agent, LATEST, codename, running)
+    ask_at(agent, LATEST, codename, running, None)
 }
 
-pub fn ask_at(agent: &ureq::Agent, latest: &str, codename: &str, running: &str) -> Result<Newest> {
+pub fn ask_at(agent: &ureq::Agent, latest: &str, codename: &str, running: &str, build: Option<NonZeroU64>) -> Result<Newest> {
     let mut response = agent
         .get(latest)
         .header("Accept", "application/vnd.github+json")
@@ -241,7 +270,7 @@ pub fn ask_at(agent: &ureq::Agent, latest: &str, codename: &str, running: &str) 
     if !status.is_success() {
         bail!(refusal(status, &body));
     }
-    newest(&body, codename, running)
+    newest_for_build(&body, codename, running, build)
 }
 
 /// Where the file a build's `url` hands out is now, as GitHub's API sends
@@ -386,7 +415,7 @@ mod tests {
     #[test]
     fn raphael_r72_upgrades_r6_and_r71_but_not_itself_or_r8() {
         let tag = "v0.5.2.raphael.r72";
-        let name = format!("skyward-{tag}-raphael-dual-ota.zip");
+        let name = format!("skyward-{tag}-raphael-dual-ota-b195.zip");
         let release = serde_json::json!({"tag_name": tag, "assets": [{"name": name, "size": 10,
             "url": "https://api.github.com/asset", "browser_download_url": "https://github.com/asset",
             "digest": format!("sha256:{}", "b".repeat(64))}]}).to_string();
@@ -398,6 +427,24 @@ mod tests {
             assert_eq!(found.build.unwrap().name, name);
         }
         assert!(newest(&release, "raphael-dynamic", "0.5.1.raphael.r6").unwrap().build.is_none());
+    }
+
+    #[test]
+    fn numbered_raphael_builds_use_numbers_instead_of_display_versions() {
+        let tag = "v0.5.2.raphael.r72";
+        let asset = |suffix: &str| serde_json::json!({"name": format!("skyward-{tag}-raphael{suffix}.zip"), "size": 10,
+            "url": "https://api.github.com/asset", "browser_download_url": "https://github.com/asset",
+            "digest": format!("sha256:{}", "b".repeat(64))});
+        let answer = |assets| serde_json::json!({"tag_name": tag, "assets": assets}).to_string();
+        let release = answer(vec![asset(""), asset("-dual-ota-b195"), asset("-dual-ota-b0199")]);
+        for (running, installed, newer) in [("0.5.2.raphael.r8", 194, true),
+            ("0.5.2.raphael.r7.2", 195, false), ("0.5.2.raphael.test196", 196, false)] {
+            let found = newest_for_build(&release, "raphael-dual", running, NonZeroU64::new(installed)).unwrap();
+            assert_eq!(found.newer, newer);
+            assert_eq!(found.build.unwrap().raphael_build(), NonZeroU64::new(195));
+        }
+        let legacy = answer(vec![asset("-dual-ota")]);
+        assert!(!newest_for_build(&legacy, "raphael-dual", "0.5.2.raphael.test196", NonZeroU64::new(196)).unwrap().newer);
     }
 
     #[test]

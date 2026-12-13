@@ -64,6 +64,8 @@ enum Cmd {
         #[arg(long)]
         version: String,
         #[arg(long)]
+        build_number: std::num::NonZeroU64,
+        #[arg(long)]
         out: PathBuf,
     },
     /// Build Raphael test156 with the sealed legacy ICE kernel artifacts.
@@ -216,8 +218,8 @@ fn main() -> Result<()> {
             raphael_ramdisk::pack(&reference, &aera_browser_jail, compact, prune_legacy_metadata, &out)
         }
         Cmd::RaphaelTest155 { reference, binary, out } => raphael_ramdisk::pack_test155(&reference, &binary, &out),
-        Cmd::RaphaelRelease { reference, binary, aera_browser_jail, version, out } =>
-            raphael_ramdisk::pack_release(&reference, &binary, &aera_browser_jail, &version, &out),
+        Cmd::RaphaelRelease { reference, binary, aera_browser_jail, version, build_number, out } =>
+            raphael_ramdisk::pack_release(&reference, &binary, &aera_browser_jail, &version, build_number, &out),
         Cmd::RaphaelTest156 { reference, binary, artifacts, version, out } => raphael_ramdisk::pack_ice_release(&reference, &binary, &artifacts, &version, &out),
         Cmd::List { image } => list(&image),
         Cmd::Cat { image, path } => {

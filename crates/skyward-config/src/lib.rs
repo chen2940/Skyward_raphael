@@ -105,6 +105,8 @@ pub struct DeviceConfig {
     pub raphael_retrofit: bool,
     #[serde(default)]
     pub raphael_dual_layout: bool,
+    #[serde(default)]
+    pub raphael_ota_build: Option<std::num::NonZeroU64>,
     #[serde(skip)]
     pub raphael_waiting_for_rom: bool,
     #[serde(default, rename = "service")]
@@ -612,6 +614,7 @@ impl DeviceConfig {
     pub fn parse(text: &str) -> Result<Self> {
         let cfg: DeviceConfig = toml::from_str(text).context("parse device config")?;
         ensure!(!cfg.raphael_dual_layout || cfg.raphael_retrofit, "raphael_dual_layout requires the Raphael retrofit base");
+        ensure!(cfg.raphael_ota_build.is_none() || cfg.raphael_dual_layout, "rolling build numbers require the unified Raphael profile");
         if cfg.raphael_retrofit {
             ensure!(cfg.device.codename == "raphael" && !cfg.device.ab && !cfg.standalone_vendor
                 && cfg.display.boot_font.is_none(),

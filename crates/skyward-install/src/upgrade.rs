@@ -62,13 +62,13 @@ impl Profile {
     }
 }
 
-pub fn check_raphael(image: &[u8], profile: Profile) -> Result<()> {
+pub fn check_raphael(image: &[u8], profile: Profile) -> Result<Option<std::num::NonZeroU64>> {
     let config = image::device_config(&mut Cursor::new(image)).context("look into the image")?.context("the image is not Skyward")?;
     let config = skyward_config::DeviceConfig::parse(std::str::from_utf8(&config)?).context("read the image's device configuration")?;
     ensure!(profile.release_device().is_some() && config.device.codename == "raphael" && !config.device.ab
         && Profile::for_device(&config) == profile, "the image is not Skyward for {profile:?}");
     ensure!(image.len() as u64 == RAPHAEL_RECOVERY_SIZE, "Raphael requires a full 64 MiB recovery image");
-    Ok(())
+    Ok(config.raphael_ota_build)
 }
 
 pub fn write_raphael(dir: &Path, image: &[u8], progress: &mut dyn FnMut(u64, u64)) -> Result<()> {
@@ -162,6 +162,8 @@ mod tests {
         };
         assert!(check_raphael(&full(retrofit), Profile::RaphaelRetrofit).is_ok());
         assert!(check_raphael(&full(&dual), Profile::RaphaelDual).is_ok());
+        assert_eq!(check_raphael(&full(&format!("raphael_ota_build = 195\n{dual}")), Profile::RaphaelDual).unwrap().unwrap().get(), 195);
+        assert!(check_raphael(&full(&format!("raphael_ota_build = 0\n{dual}")), Profile::RaphaelDual).is_err());
         assert!(check_raphael(&full(retrofit), Profile::RaphaelDual).is_err());
         assert!(check_raphael(&full(&dual), Profile::RaphaelRetrofit).is_err());
         assert!(check_raphael(&full(stock), Profile::RaphaelDual).is_err());

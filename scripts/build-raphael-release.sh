@@ -12,6 +12,13 @@ revision=${SKYWARD_RAPHAEL_BUILD:-}
 [[ $revision =~ ^(r|test)[1-9][0-9]{0,9}$ ]] || { echo 'Use a numbered r or test revision' >&2; exit 2; }
 [[ ! -e "$out" ]] || { echo "Output directory already exists: $out" >&2; exit 2; }
 cd -- "$root"
+release_build=$(<devices/local/raphael-ota-build)
+[[ $release_build =~ ^[1-9][0-9]{0,9}$ ]] || { echo 'Invalid Raphael release build number' >&2; exit 2; }
+build_number=$release_build
+if [[ $revision == test* ]]; then
+    build_number=${revision#test}
+    (( build_number > release_build )) || { echo "Test build number must be greater than $release_build" >&2; exit 2; }
+fi
 upstream=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
 export SKYWARD_BUILD_VERSION="$upstream.raphael.$revision"
 if [[ "$SKYWARD_BUILD_VERSION" == 0.5.2.raphael.r7 || "$SKYWARD_BUILD_VERSION" == 0.5.2.raphael.r71 ]]; then
@@ -39,16 +46,17 @@ cargo ndk -t arm64-v8a --platform 30 build --locked --release -p skyward --no-de
 
 mkdir -p -- "$(dirname -- "$out")"
 stage=$(mktemp -d "$(dirname -- "$out")/.raphael-release.XXXXXXXX")
-trap 'rm -f -- "$stage/recovery.img" "$stage/VERSION" "$stage/SHA256SUMS"; rmdir -- "$stage"' EXIT
+trap 'rm -f -- "$stage/recovery.img" "$stage/VERSION" "$stage/BUILD_NUMBER" "$stage/SHA256SUMS"; rmdir -- "$stage"' EXIT
 packer="$CARGO_TARGET_DIR/release/skyward-pack"
 binary="$CARGO_TARGET_DIR/aarch64-linux-android/release/skyward"
 jail="$browser/skyward-aera-browser-jail"
 "$packer" raphael-release --reference "$reference" --binary "$binary" \
-    --aera-browser-jail "$jail" --version "$SKYWARD_BUILD_VERSION" --out "$stage/recovery.img"
+    --aera-browser-jail "$jail" --version "$SKYWARD_BUILD_VERSION" --build-number "$build_number" --out "$stage/recovery.img"
 python3 scripts/check-raphael-helium-image.py "$stage/recovery.img" --ota-packer "$packer"
 "$packer" cat "$stage/recovery.img" system/bin/recovery | cmp - "$binary"
 "$packer" cat "$stage/recovery.img" system/bin/skyward-aera-browser-jail | cmp - "$jail"
 printf '%s\n' "$SKYWARD_BUILD_VERSION" > "$stage/VERSION"
+printf '%s\n' "$build_number" > "$stage/BUILD_NUMBER"
 (cd -- "$stage" && sha256sum recovery.img > SHA256SUMS)
 mv -nT -- "$stage" "$out"
 [[ ! -d "$stage" ]] || { echo "Output directory already exists: $out" >&2; exit 1; }
