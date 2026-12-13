@@ -4450,7 +4450,8 @@ pub fn terminal(cx: &Ctx) -> Frame {
     let held = cx.term.is_some_and(|term| term.ctrl);
     let keys = term::keys(&mut c, t, f, &l, &term::TERM_KEYS, held);
     out.extend(keys.into_iter().map(|(rect, key)| Hit { rect, action: Action::TermKey(key) }));
-    Frame { scrollback: Some((l.card, l.pitch)), ..Frame::new(t, c, out, s.lang.pick(texts::page::TERMINAL), top) }
+    let button = cx.term.is_some_and(|term| term.running).then_some((widgets::Glyph::Close, Action::ForceCloseTerminal));
+    Frame { scrollback: Some((l.card, l.pitch)), button, ..Frame::new(t, c, out, s.lang.pick(texts::page::TERMINAL), top) }
 }
 
 /// A text file being edited: where it is, its lines wrapped on a card, the

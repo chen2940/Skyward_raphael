@@ -153,11 +153,9 @@ struct Message {
 /// A Raphael version carries the upstream version followed by the local
 /// revision. Test builds and older unadorned images can update to releases.
 fn raphael_version(version: &str) -> Result<(semver::Version, Option<(u64, u64)>)> {
-    let Some((upstream, revision)) = version.split_once(".raphael.") else {
+    let Some((upstream, revision)) = raphael_display_version(version).split_once(".raphael.") else {
         return Ok((semver::Version::parse(version)?, None));
     };
-    // R6 and R7 require an integer revision in the GitHub tag.
-    let revision = if version == "0.5.2.raphael.r71" { "r7.1" } else { revision };
     let (published, number) = if let Some(number) = revision.strip_prefix('r') {
         (true, number)
     } else if let Some(number) = revision.strip_prefix("test") {
@@ -175,6 +173,15 @@ fn raphael_version(version: &str) -> Result<(semver::Version, Option<(u64, u64)>
         _ => (positive(number)?, 0),
     };
     Ok((semver::Version::parse(upstream)?, published.then_some(number)))
+}
+
+fn raphael_display_version(version: &str) -> &str {
+    // R6 and R7 require an integer revision in the GitHub tag.
+    match version {
+        "0.5.2.raphael.r71" => "0.5.2.raphael.r7.1",
+        "0.5.2.raphael.r72" => "0.5.2.raphael.r7.2",
+        _ => version,
+    }
 }
 
 /// The newest release that `answer`, GitHub's answer at [`LATEST`], tells
@@ -211,7 +218,7 @@ pub fn newest(answer: &str, codename: &str, running: &str) -> Result<Newest> {
             Some(Build { sha256: sha256.to_lowercase(), name: a.name, url: a.url, link: a.browser_download_url, size: a.size })
         }
     };
-    let display = if codename.starts_with("raphael-") && version == "0.5.2.raphael.r71" { "0.5.2.raphael.r7.1" } else { version };
+    let display = if matches!(codename, "raphael-dynamic" | "raphael-dual") { raphael_display_version(version) } else { version };
     Ok(Newest { version: display.to_string(), newer, build })
 }
 
@@ -374,6 +381,23 @@ mod tests {
         assert!(raphael_version("0.5.2.raphael.r8").unwrap() > raphael_version("0.5.2.raphael.r7.1").unwrap());
         assert!(raphael_version("0.5.2.raphael.r7.0").is_err());
         assert!(raphael_version("0.5.2.raphael.test7.1").is_err());
+    }
+
+    #[test]
+    fn raphael_r72_upgrades_r6_and_r71_but_not_itself_or_r8() {
+        let tag = "v0.5.2.raphael.r72";
+        let name = format!("skyward-{tag}-raphael-dual-ota.zip");
+        let release = serde_json::json!({"tag_name": tag, "assets": [{"name": name, "size": 10,
+            "url": "https://api.github.com/asset", "browser_download_url": "https://github.com/asset",
+            "digest": format!("sha256:{}", "b".repeat(64))}]}).to_string();
+        for (running, newer) in [("0.5.1.raphael.r6", true), ("0.5.2.raphael.r71", true),
+            ("0.5.2.raphael.r7.2", false), ("0.5.2.raphael.r72", false), ("0.5.2.raphael.r8", false)] {
+            let found = newest(&release, "raphael-dual", running).unwrap();
+            assert_eq!(found.version, "0.5.2.raphael.r7.2");
+            assert_eq!(found.newer, newer);
+            assert_eq!(found.build.unwrap().name, name);
+        }
+        assert!(newest(&release, "raphael-dynamic", "0.5.1.raphael.r6").unwrap().build.is_none());
     }
 
     #[test]

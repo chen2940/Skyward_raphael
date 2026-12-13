@@ -22,6 +22,10 @@ const STOCK_SYSTEM: u64 = 3584 * MIB;
 const LARGE_SYSTEM: u64 = 6144 * MIB;
 const MIN_DATA: u64 = 8192 * MIB;
 
+// GPT on-disk byte order.
+const RAPHAEL_DATA_TYPE: [u8; 16] = [0xe6, 0xe7, 0x81, 0x1b, 0x0d, 0xf5, 0x9b, 0x41, 0xa7, 0x39, 0x2a, 0xee, 0xf8, 0xda, 0x33, 0x35];
+const LINUX_FILESYSTEM_TYPE: [u8; 16] = [0xaf, 0x3d, 0xc6, 0x0f, 0x83, 0x84, 0x72, 0x47, 0x8e, 0x79, 0x3d, 0x69, 0xd8, 0x47, 0x7d, 0xe4];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Profile {
     pub system: bool,
@@ -294,13 +298,22 @@ impl Gpt {
 
     pub fn same(&self, other: &Self) -> bool { self.copy_bytes(false) == other.copy_bytes(false) }
 
-    pub fn range(&self, name: &str) -> Result<(u64, u64)> {
-        for number in 1..=ENTRIES {
+    fn named(&self, name: &str) -> Result<Option<(usize, Entry)>> {
+        for number in 1..=self.entries {
             if let Some(entry) = self.entry(number) && entry.name()? == name {
-                return Ok(self.location(&entry));
+                return Ok(Some((number, entry)));
             }
         }
-        anyhow::bail!("GPT partition {name} is missing");
+        Ok(None)
+    }
+
+    pub fn contains(&self, name: &str) -> Result<bool> {
+        Ok(self.named(name)?.is_some())
+    }
+
+    pub fn range(&self, name: &str) -> Result<(u64, u64)> {
+        let (_, entry) = self.named(name)?.with_context(|| format!("GPT partition {name} is missing"))?;
+        Ok(self.location(&entry))
     }
 }
 
@@ -390,6 +403,23 @@ pub(crate) fn plan(data: &Gpt, os: &Gpt, target: Profile) -> Result<[Gpt; 2]> {
     Ok([next_data, next_os])
 }
 
+/// Switch to static without a capacity change. No slot number or extent is assumed.
+pub(crate) fn plan_static_switch(original: &[Gpt; 2]) -> Result<Option<[Gpt; 2]>> {
+    let [data, os] = original;
+    ensure!(data.header[56..72] != os.header[56..72] && data.sector == os.sector
+        && !os.contains("userdata")?, "unexpected Raphael UFS pair");
+    let (slot, mut userdata) = data.named("userdata")?.context("userdata is missing from the Raphael Data GPT")?;
+    if userdata.0[..16] == RAPHAEL_DATA_TYPE {
+        return Ok(None);
+    }
+    ensure!(userdata.0[..16] == LINUX_FILESYSTEM_TYPE, "unknown Raphael userdata GPT type; refusing to replace it");
+    userdata.0[..16].copy_from_slice(&RAPHAEL_DATA_TYPE);
+    let mut next = original.clone();
+    next[0].set(slot, Some(userdata));
+    next[0].validate()?;
+    Ok(Some(next))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -445,6 +475,76 @@ mod tests {
             table.write_copy(file, false).unwrap();
         }
         ([data_file, os_file], [data, os])
+    }
+
+    #[test]
+    fn static_resize_normalizes_only_known_userdata_type_and_can_replay_old_plans() {
+        let (files, mut stock) = fixture(4096, 505_304_580_096);
+        let mut entry = stock[0].entry(DATA_SLOT).unwrap();
+        entry.0[..16].copy_from_slice(&LINUX_FILESYSTEM_TYPE);
+        stock[0].set(DATA_SLOT, Some(entry));
+        let target = Profile { system: true, cust: false };
+        let legacy = plan(&stock[0], &stock[1], target).unwrap();
+        let prior_entry = legacy[0].need(MOVED_DATA_SLOT, "userdata").unwrap();
+        assert_eq!(prior_entry.0[..16], LINUX_FILESYSTEM_TYPE);
+        let next = plan_static_switch(&legacy).unwrap().unwrap();
+        let new_entry = next[0].need(MOVED_DATA_SLOT, "userdata").unwrap();
+        assert_eq!(new_entry.0[..16], RAPHAEL_DATA_TYPE);
+        assert_eq!(new_entry.0[16..], prior_entry.0[16..]);
+        assert_eq!(&next[0].table[..(MOVED_DATA_SLOT - 1) * ENTRY_BYTES], &legacy[0].table[..(MOVED_DATA_SLOT - 1) * ENTRY_BYTES]);
+        assert!(next[1].same(&legacy[1]));
+        assert!(plan_static_switch(&next).unwrap().is_none());
+
+        let refs = [&files[0], &files[1]];
+        for (file, table) in refs.into_iter().zip(&legacy) { table.write(file).unwrap(); }
+        assert_eq!(transaction_state(refs, &stock, &legacy).unwrap(), TransactionState::Target);
+        for (file, table) in refs.into_iter().zip(&next) { table.write(file).unwrap(); }
+        assert_eq!(transaction_state(refs, &stock, &next).unwrap(), TransactionState::Target);
+
+        let mut unknown = legacy.clone();
+        let mut entry = prior_entry;
+        entry.0[0] ^= 1;
+        unknown[0].set(MOVED_DATA_SLOT, Some(entry));
+        let snapshot = unknown.clone();
+        assert!(plan_static_switch(&unknown).is_err());
+        assert_eq!(unknown, snapshot);
+    }
+
+    #[test]
+    fn static_switch_without_resize_preserves_custom_geometry_and_recovers_a_torn_write() {
+        let (files, mut original) = fixture(4096, 64 * 1024 * MIB);
+        let data = &mut original[0];
+        let mut userdata = data.need(DATA_SLOT, "userdata").unwrap();
+        userdata.0[..16].copy_from_slice(&LINUX_FILESYSTEM_TYPE);
+        let start = CUST_BEGIN + STOCK_CUST + 256 * MIB;
+        let end = data.location(&userdata).1 - 512 * MIB;
+        // Use a nonstandard Data slot and reserve a partition after it.
+        data.set(DATA_SLOT, None);
+        add(data, DATA_SLOT, "extra", end, end + 256 * MIB);
+        let mut extra = data.need(DATA_SLOT, "extra").unwrap();
+        extra.0[16] = MOVED_DATA_SLOT as u8;
+        data.set(DATA_SLOT, Some(extra));
+        data.set(MOVED_DATA_SLOT, Some(data.place(&userdata, start, end).unwrap()));
+        data.write(&files[0]).unwrap();
+        assert!(inspect(&original[0], &original[1]).is_err());
+
+        let next = plan_static_switch(&original).unwrap().unwrap();
+        let before = original[0].need(MOVED_DATA_SLOT, "userdata").unwrap();
+        let after = next[0].need(MOVED_DATA_SLOT, "userdata").unwrap();
+        assert_eq!(after.0[..16], RAPHAEL_DATA_TYPE);
+        assert_eq!(after.0[16..], before.0[16..]);
+        assert_eq!(next[0].entry(DATA_SLOT), original[0].entry(DATA_SLOT));
+        assert_eq!(next[0].range("userdata").unwrap(), (start, end));
+        assert!(next[1].same(&original[1]));
+
+        let refs = [&files[0], &files[1]];
+        assert_eq!(transaction_state(refs, &original, &next).unwrap(), TransactionState::Original);
+        next[0].write_copy(&files[0], true).unwrap();
+        assert_eq!(transaction_state(refs, &original, &next).unwrap(), TransactionState::Interrupted);
+        original[0].write(&files[0]).unwrap();
+        assert_eq!(transaction_state(refs, &original, &next).unwrap(), TransactionState::Original);
+        next[0].write(&files[0]).unwrap();
+        assert_eq!(transaction_state(refs, &original, &next).unwrap(), TransactionState::Target);
     }
 
     #[test]

@@ -301,15 +301,31 @@ impl Plan {
         if self.layout == ResetLayout::Generic && mount::is_mount_point(Path::new(METADATA)).map_err(failed(Step::Data))? {
             skyward_systems::install::ensure_installed().map_err(failed(Step::Data))?;
         }
-        #[cfg(target_os = "android")]
-        if self.layout != ResetLayout::Generic {
-            crate::raphael_unmount::prepare_data().map_err(failed(Step::Data))?;
-        }
-        release_data().map_err(failed(Step::Data))?;
         let device = fstab::device(&self.data).map_err(failed(Step::Data))?;
         let device = Path::new(&device);
         let legacy_format = self.legacy_ice_ext4.then(|| erase::RaphaelIceExt4::prepare(device))
             .transpose().map_err(failed(Step::Data))?;
+        #[cfg(target_os = "android")]
+        if self.layout != ResetLayout::Generic {
+            ensure_userdata_target(device).map_err(failed(Step::Data))?;
+            for (entry, step) in [(self.cache.as_ref(), Step::Cache), (self.metadata.as_ref(), Step::Metadata)] {
+                if let Some(entry) = entry {
+                    raphael_auxiliary(entry, false).map_err(failed(step))?;
+                }
+            }
+        }
+        release_data_for_work(self.layout != ResetLayout::Generic).map_err(failed(Step::Data))?;
+        #[cfg(target_os = "android")]
+        if self.layout != ResetLayout::Generic {
+            // Release every target before wiping Data; a busy companion
+            // partition must not turn this into an unintended partial reset.
+            for (entry, step) in [(self.cache.as_ref(), Step::Cache), (self.metadata.as_ref(), Step::Metadata)] {
+                if let Some(entry) = entry {
+                    raphael_auxiliary(entry, true).map_err(failed(step))?;
+                }
+            }
+            drop(crate::raphael_layout::claim(device).map_err(failed(Step::Data))?);
+        }
         if self.reformat.is_none() || self.legacy_ice_ext4 {
             erase::discard(device).map_err(failed(Step::Data))?;
             tell(Event::DataReset { reopenable: false });
@@ -335,6 +351,13 @@ impl Plan {
         }
         Ok(())
     }
+}
+
+#[cfg(target_os = "android")]
+fn ensure_userdata_target(device: &Path) -> Result<()> {
+    ensure!(skyward_block::devnum(device)? == skyward_block::devnum(crate::standalone::device("userdata")?)?,
+        "the Data entry does not resolve to physical userdata");
+    Ok(())
 }
 
 /// Parts erased on their own: what the data partition holds, each part as
@@ -377,7 +400,10 @@ impl Parts {
     /// themselves is deleted under the names it shows without their keys;
     /// the parts found only by name in users' own files wait for every
     /// user's files to be open, and until they are, nothing is erased.
-    pub fn carry_out(self, retrofit: bool, tell: &mut dyn FnMut(Event)) -> Result<(), Stop> {
+    pub fn carry_out(self, retrofit: bool, raphael: bool, tell: &mut dyn FnMut(Event)) -> Result<(), Stop> {
+        if let Some(cache) = &self.cache {
+            prepare_auxiliary(cache, raphael).map_err(failed(Step::Cache))?;
+        }
         let in_data = self.steps.iter().any(|&s| s != Step::Cache);
         if in_data && !mount::is_mount_point(Path::new(DATA)).map_err(|e| Stop::Closed(format!("{e:#}")))? {
             let opening = crate::decrypt::with_data_keys(|keys| data::open_without_credential(keys, retrofit))
@@ -605,6 +631,41 @@ pub fn remake(entry: &Entry, filesystem: &str) -> Result<()> {
     }
     let casefold = casefolds(entry, false, skyward_sys::bool_prop(CASEFOLD, false));
     erase::make(Path::new(&fstab::device(entry)?), filesystem, &entry.extras, casefold)
+}
+
+#[cfg(target_os = "android")]
+fn raphael_auxiliary(entry: &Entry, release: bool) -> Result<()> {
+    let at = Path::new(&entry.mount_point);
+    let name = entry.mount_point.trim_start_matches('/');
+    ensure!(matches!(name, "cache" | "metadata"), "unexpected Raphael wipe target {name}");
+    let path = PathBuf::from(fstab::device(entry)?);
+    let number = skyward_block::devnum(&path)?;
+    ensure!(number == skyward_block::devnum(crate::standalone::device(name)?)?,
+        "{name} does not resolve to its physical partition");
+    let points = crate::raphael_unmount::physical_mounts(name, number, None)?;
+    ensure!(!mount::is_mount_point(at)? || points.iter().any(|point| point == at),
+        "unexpected mount at {}", at.display());
+    if release {
+        crate::raphael_unmount::release_physical(name, number, None)?;
+        drop(crate::raphael_layout::claim(&path)?);
+    }
+    Ok(())
+}
+
+pub(crate) fn prepare_auxiliary(entry: &Entry, raphael: bool) -> Result<()> {
+    #[cfg(target_os = "android")]
+    if raphael { raphael_auxiliary(entry, true)?; }
+    #[cfg(not(target_os = "android"))]
+    let _ = (entry, raphael);
+    Ok(())
+}
+
+pub(crate) fn release_data_for_work(raphael: bool) -> Result<()> {
+    #[cfg(target_os = "android")]
+    if raphael { return crate::raphael_unmount::release_data(); }
+    #[cfg(not(target_os = "android"))]
+    let _ = raphael;
+    release_data()
 }
 
 /// The plain Raphael retrofit layout must also mount in the installed

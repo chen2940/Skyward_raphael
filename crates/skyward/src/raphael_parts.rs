@@ -128,7 +128,11 @@ mod android {
     pub(crate) fn with_unmounted_physical<T>(dynamic: bool, name: &str, work: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
         if !dynamic { crate::standalone::check_raphael_static_install()?; }
         let path = device(name)?;
-        ensure!(mount::points_of(devnum(&path)?)?.is_empty(), "unmount {name} before formatting it");
+        if matches!(name, "system" | "vendor") {
+            crate::standalone::release_for_install()?;
+        } else {
+            crate::raphael_unmount::release_physical(name, devnum(&path)?, None)?;
+        }
         drop(OpenOptions::new().read(true).custom_flags(libc::O_EXCL).open(&path)
             .with_context(|| format!("{name} is still in use"))?);
         work(&path)

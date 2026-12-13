@@ -206,6 +206,17 @@ fn standard_rom_available(
     Ok(vendor()? && (system()? || legacy_system()?))
 }
 
+#[cfg(target_os = "android")]
+pub(crate) fn raphael_rom_devices() -> Result<([PathBuf; 2], [u64; 2])> {
+    names_are_static(skyward_block::slot_suffix()?.as_deref(), present)?;
+    let system = crate::raphael_parts::device("system")?;
+    let vendor = crate::raphael_parts::device("vendor")?;
+    ensure!(devnum(&system)? != devnum(&vendor)?, "Raphael system and vendor lead to the same device");
+    let capacities = [skyward_block::size_bytes(&system)?, skyward_block::size_bytes(&vendor)?];
+    ensure!(capacities.iter().all(|&bytes| bytes > 8192), "Raphael ROM partition is too small to probe");
+    Ok(([system, vendor], capacities))
+}
+
 #[cfg(any(test, target_os = "android"))]
 fn logical_has_rom_filesystem(extents: &[skyward_lp::Extent], backing: &[std::fs::File]) -> Result<bool> {
     use skyward_lp::{Extent, SECTOR_SIZE};
@@ -265,21 +276,14 @@ fn standalone_wlan(cfg: &skyward_config::DeviceConfig) -> bool {
 
 #[cfg(target_os = "android")]
 pub(crate) fn probe_raphael_layout_for_recovery(allow_unavailable_rom: bool) -> Result<(bool, bool)> {
-    use skyward_lp::raphael::{EXPANDED_CAPACITIES, LEGACY_CAPACITIES};
-    use skyward_block::size_bytes;
-    names_are_static(skyward_block::slot_suffix()?.as_deref(), present)?;
-    let system = device("system")?;
-    let vendor = device("vendor")?;
-    ensure!(devnum(&system)? != devnum(&vendor)?, "Raphael system and vendor lead to the same device");
-    let capacities = [size_bytes(&system)?, size_bytes(&vendor)?];
-    ensure!(capacities == LEGACY_CAPACITIES || (capacities == EXPANDED_CAPACITIES && crate::raphael_keys::is_expanded_layout()?),
-        "unrecognized Raphael layout: system {} bytes, vendor {} bytes", capacities[0], capacities[1]);
+    let ([system, vendor], capacities) = raphael_rom_devices()?;
     let mut input = File::open(&system)?;
+    let lp_signature = has_lp_geometry(&mut input)?;
     let staged_standard = crate::raphael_layout::standard_waiting(&input)?;
     let mut staged_dynamic = false;
     let mut incomplete_dynamic = false;
     let mut incomplete_standard = false;
-    let retrofit = detect_raphael_layout(has_lp_geometry(&mut input)?, || {
+    let retrofit = detect_raphael_layout(lp_signature, || {
         let metadata = skyward_lp::read_from(&input, 0).context("read dynamic Raphael layout")?;
         if skyward_lp::raphael::is_empty_layout(&metadata, capacities) {
             crate::raphael_layout::verify_pending_dynamic(&input, capacities)
@@ -305,7 +309,7 @@ pub(crate) fn probe_raphael_layout_for_recovery(allow_unavailable_rom: bool) -> 
         let available = standard_rom_available(
             || direct_raphael_rom("vendor", File::open(&vendor)?, capacities[1]),
             || direct_raphael_rom("system", &input, capacities[0]),
-            || Ok(capacities == EXPANDED_CAPACITIES && old_system_needed(&system)?),
+            || old_system_needed(&system),
         );
         if allow_unavailable_rom {
             incomplete_standard = !matches!(available, Ok(true));
@@ -373,15 +377,11 @@ fn check_layout(raphael: bool) -> Result<()> {
 
 #[cfg(target_os = "android")]
 pub fn check_raphael_static_install() -> Result<[u64; 2]> {
-    let system = device("system")?;
-    let vendor = device("vendor")?;
+    let ([system, vendor], capacities) = raphael_rom_devices()?;
     ensure!(!has_lp_geometry(&File::open(&system)?)?, "physical system still holds Raphael LP metadata; switch to the static layout first");
+    ensure!(!has_lp_geometry(&File::open(&vendor)?)?, "physical vendor holds LP metadata");
     static_devices()?;
     ensure!(crate::raphael_keys::old_userdata_targets()?.is_none(), "a static ROM would overwrite the original userdata span");
-    let capacities = [skyward_block::size_bytes(&system)?, skyward_block::size_bytes(&vendor)?];
-    ensure!(capacities == skyward_lp::raphael::LEGACY_CAPACITIES
-        || (capacities == skyward_lp::raphael::EXPANDED_CAPACITIES && crate::raphael_keys::is_expanded_layout()?),
-        "unknown Raphael static layout: system {} bytes, vendor {} bytes", capacities[0], capacities[1]);
     Ok(capacities)
 }
 
@@ -592,6 +592,17 @@ fn detach_old_system(device: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn static_rom_filesystem_can_fit_a_nonstandard_capacity() -> Result<()> {
+        let mut image = vec![0; 12288];
+        let sb = &mut image[1024..2048];
+        sb[4..8].copy_from_slice(&(5u32 << 20).to_le_bytes());
+        sb[56..58].copy_from_slice(&[0x53, 0xef]);
+        assert!(physical_mount(true, "system", std::io::Cursor::new(&image), 5376 << 20).is_ok());
+        assert!(physical_mount(true, "system", std::io::Cursor::new(&image), (5 << 30) - 512).is_err());
+        Ok(())
+    }
 
     #[test]
     fn waiting_for_rom_blocks_only_system_reboot() {

@@ -51,10 +51,8 @@ pub enum Task {
     /// Undo the sharing of blocks in the slot's ext4 partitions.
     #[cfg(feature = "ab")]
     Unshare { slot: Slot },
-    /// Check the whole of a filesystem and fix what is wrong.
-    Repair(Part),
-    /// Make a partition's filesystem afresh as this one.
-    Remake(Part, String),
+    /// Repair a filesystem, or make it afresh when a format is specified.
+    Filesystem { part: Part, format: Option<String>, raphael: bool, wifi: Option<crate::wlan::Interlock> },
     SwitchLayout { current: Box<skyward_config::DeviceConfig>, dynamic: bool, resize: Option<[Option<bool>; 2]>, wifi: Option<crate::wlan::Interlock> },
     BootSwitch { current: Box<skyward_config::DeviceConfig>, root: PathBuf, target: skyward_ui::app::BootProfile },
 }
@@ -128,8 +126,15 @@ impl Worker {
                 Task::Disable { package_size } => disable(package_size, &mut tell),
                 #[cfg(feature = "ab")]
                 Task::Unshare { slot } => unshare(slot, &mut tell),
-                Task::Repair(part) => repair(part, &mut tell),
-                Task::Remake(part, filesystem) => remake(part, &filesystem, &mut tell),
+                Task::Filesystem { part, format, raphael, wifi } => {
+                    match wifi.as_ref().map(crate::wlan::Interlock::pause).transpose() {
+                        Ok(_guard) => match format {
+                            Some(filesystem) => remake(part, &filesystem, raphael, &mut tell),
+                            None => repair(part, raphael, &mut tell),
+                        },
+                        Err(error) => Err(Stop::Failed(said(&error.context("release WLAN resources before filesystem work")))),
+                    }
+                }
                 Task::BootSwitch { current, root, target } => {
                     crate::raphael_boot::switch(&current, &root, &target, |stage| tell(Event::LayoutStage(stage)))
                         .map_err(|(error, recovery_only)| {
@@ -138,20 +143,34 @@ impl Worker {
                         })
                 }
                 Task::SwitchLayout { current, dynamic, resize, wifi } => {
-                    match wifi.as_ref().map(crate::wlan::Interlock::pause).transpose() {
-                        Ok(Some(guard)) => guard.until_restart(),
-                        Ok(None) => (),
+                    let guard = match wifi.as_ref().map(crate::wlan::Interlock::pause).transpose() {
+                        Ok(guard) => guard,
                         Err(error) => {
                             tell(Event::LayoutBlocked);
                             tell(Event::Done(Err(Stop::Failed(said(&error.context("release WLAN resources before switching layouts"))))));
                             return;
                         }
-                    }
-                    let stage = |index| tell(Event::LayoutStage(index));
-                    match resize {
+                    };
+                    let mut writing = false;
+                    let stage = |index| {
+                        // Layout and resize report a nonzero stage before
+                        // committing anything that must survive a restart.
+                        writing |= index != 0;
+                        tell(Event::LayoutStage(index));
+                    };
+                    let result = match resize {
                         Some(changes) => crate::raphael_resize::start(&current, dynamic, changes, stage),
                         None => crate::raphael_layout::switch(&current, dynamic, stage),
-                    }.map_err(|error| Stop::Failed(said(&error)))
+                    };
+                    if writing {
+                        if let Some(guard) = guard { guard.until_restart(); }
+                    } else if result.is_err() {
+                        if let Err(error) = crate::prepare_unslotted(&current, false) {
+                            let _ = skyward_sys::kmsg(&format!("restore Raphael ROM mounts after a blocked layout switch: {error:#}"));
+                        }
+                        tell(Event::LayoutBlocked);
+                    }
+                    result.map_err(|error| Stop::Failed(said(&error)))
                 }
             };
             tell(Event::Done(done));
@@ -320,10 +339,10 @@ fn copy_with_libraries(program: &Path) -> Result<PathBuf> {
 /// partition is closed first and reached through a mapping of its own,
 /// which goes again once the work is done; another partition is unmounted
 /// for it and mounted again read-only after.
-fn repair(part: Part, tell: &mut dyn FnMut(Event)) -> Result<(), Stop> {
+fn repair(part: Part, raphael: bool, tell: &mut dyn FnMut(Event)) -> Result<(), Stop> {
     tell(Event::Listed(vec![name(&part)]));
     tell(Event::At(0));
-    let done = reach(&part, |device| {
+    let done = reach(&part, raphael, |device| {
         let filesystem = probe::filesystem(device)?.context("the partition holds no filesystem blkid knows")?;
         let (fixed, ran) = fsck::repair(device, &filesystem)?;
         Ok((Item::Fixed(fixed), ran.said))
@@ -334,12 +353,14 @@ fn repair(part: Part, tell: &mut dyn FnMut(Event)) -> Result<(), Stop> {
 }
 
 /// Make the partition afresh as `filesystem`, with nothing mounted from it.
-fn remake(part: Part, filesystem: &str, tell: &mut dyn FnMut(Event)) -> Result<(), Stop> {
+fn remake(part: Part, filesystem: &str, raphael: bool, tell: &mut dyn FnMut(Event)) -> Result<(), Stop> {
     tell(Event::Listed(vec![name(&part)]));
     tell(Event::At(0));
     let made = match &part {
-        Part::Entry(entry) if entry.mount_point == "/cache" => crate::wipe::remake_cache(entry, filesystem),
-        Part::Entry(entry) => crate::wipe::remake(entry, filesystem),
+        Part::Entry(entry) => crate::wipe::prepare_auxiliary(entry, raphael).and_then(|()| {
+            if entry.mount_point == "/cache" { crate::wipe::remake_cache(entry, filesystem) }
+            else { crate::wipe::remake(entry, filesystem) }
+        }),
         Part::RaphaelFormat { name, dynamic } => crate::raphael_parts::format(*dynamic, name, filesystem),
         Part::Data => Err(anyhow::anyhow!("the data partition is made afresh as another filesystem by a factory reset")),
     };
@@ -362,7 +383,7 @@ fn name(part: &Part) -> String {
 
 /// Do `work` with the device the partition's filesystem is reached through,
 /// nothing mounted from it.
-fn reach<T>(part: &Part, work: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
+fn reach<T>(part: &Part, raphael: bool, work: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
     match part {
         Part::RaphaelFormat { name, dynamic: true } if crate::raphael_parts::extra_filesystem(name) =>
             crate::retrofit::with_logical(name, true, work),
@@ -370,7 +391,7 @@ fn reach<T>(part: &Part, work: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
             crate::raphael_parts::with_unmounted_physical(false, name, work),
         Part::RaphaelFormat { .. } => anyhow::bail!("only formatting is available for this partition"),
         Part::Data => {
-            crate::wipe::release_data()?;
+            crate::wipe::release_data_for_work(raphael)?;
             let reached = crate::decrypt::with_data_keys(data::reach_unmounted).map_err(anyhow::Error::msg)?;
             let done = work(&reached.device);
             reached.close()?;
@@ -379,7 +400,8 @@ fn reach<T>(part: &Part, work: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
         Part::Entry(entry) => {
             let at = Path::new(&entry.mount_point);
             let mounted = mount::is_mount_point(at)?;
-            if mounted {
+            crate::wipe::prepare_auxiliary(entry, raphael)?;
+            if mounted && !raphael {
                 mount::umount(at)?;
             }
             let device = PathBuf::from(fstab::device(entry)?);
@@ -422,7 +444,7 @@ mod tests {
         };
 
         let mut told = Vec::new();
-        assert_eq!(repair(Part::Entry(entry), &mut |event| told.push(event)), Ok(()));
+        assert_eq!(repair(Part::Entry(entry), false, &mut |event| told.push(event)), Ok(()));
 
         let [Event::Listed(names), Event::At(0), Event::Ended(0, item, said)] = &told[..] else {
             panic!("told {} events", told.len())

@@ -1,4 +1,6 @@
-# K20 Pro 动态分区版 Skyward
+# K20 Pro 动态分区适配历史
+
+本文保留早期单布局实验的记录，不是当前的构建或刷机指南。现行唯一镜像及其发布流程见 [OTA 发布规范](raphael-ota.zh-CN.md)。
 
 设备为 `raphael`，采用单槽 retrofit。LP 元数据位于物理 `system` 的槽 0，逻辑分区由物理 `system` 和 `vendor` 共同承载。Recovery 底包使用 Helium Studio 的 `twrp_d_3_By_Helium_Studio.img`。实机从 Recovery 写入单独的 `recovery` 分区，并核对完整分区的 SHA-256。
 

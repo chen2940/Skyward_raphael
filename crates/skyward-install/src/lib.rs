@@ -81,10 +81,13 @@ pub struct Options {
     /// Prepare the read-only system alias for Magisk on Raphael retrofit.
     /// Presence of this callback also enables retrofit package and image handling.
     pub prepare_raphael_system: Option<fn() -> anyhow::Result<RaphaelSystem>>,
+    pub check_raphael_legacy_ota: Option<fn(&RaphaelLegacyPool) -> anyhow::Result<()>>,
     pub prepare_raphael_legacy_ota: Option<fn(&RaphaelLegacyPool) -> anyhow::Result<()>>,
     pub prepare_raphael_cust_pool: Option<fn(&skyward_lp::Metadata) -> anyhow::Result<()>>,
     pub check_raphael_static: Option<fn() -> anyhow::Result<[u64; 2]>>,
     pub prepare_raphael_static: Option<fn() -> anyhow::Result<()>>,
+    pub prepare_external_raphael_script: Option<fn() -> anyhow::Result<()>>,
+    pub prepare_raphael_physical: Option<fn(&str, (u32, u32), Option<&std::path::Path>) -> anyhow::Result<()>>,
     pub before_raphael_write: Option<std::sync::Arc<dyn Fn() -> anyhow::Result<Box<dyn Send>> + Send + Sync>>,
 }
 

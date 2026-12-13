@@ -81,6 +81,7 @@ struct NetworkChoice {
 /// thread go.
 enum Inbox {
     Warm,
+    Telemetry(bool),
     Pause(Sender<Result<()>>),
     Resume,
     On(Arc<()>),
@@ -109,6 +110,7 @@ pub struct Worker {
     /// Cloned into queued starts and held until the radio is torn down.
     partition_use: Arc<()>,
     standalone: bool,
+    telemetry: bool,
     /// What the screen is told. The thread is waited for once it has been
     /// asked to end.
     worker: worker::Worker<Report>,
@@ -126,10 +128,18 @@ impl Worker {
         let worker = worker::Worker::start("wlan", move |tell| {
             let mut s = Station { cfg, raphael_ramdisk, modules, libraries, servers, state: Wlan::default(), running: None,
                 radio: None, owns_firmware_mount: false, pause_count: 0, wanted: None, pending_auth: None,
-                network: None, resume_network: None, back, tell };
+                network: None, resume_network: None, telemetry: true, back, tell };
             s.run(&asked);
         })?;
-        Ok(Worker { inbox, worker, partition_use: Arc::new(()), standalone })
+        Ok(Worker { inbox, worker, partition_use: Arc::new(()), standalone, telemetry: true })
+    }
+
+    /// Screen statistics are optional; connection handling is not.
+    pub fn set_telemetry(&mut self, enabled: bool) {
+        if self.telemetry != enabled {
+            self.telemetry = enabled;
+            self.inbox.tell(Inbox::Telemetry(enabled));
+        }
     }
 
     pub fn warm(&self) {
@@ -249,18 +259,23 @@ struct Counted {
 /// it go when it runs out.
 struct Held {
     lease: Lease,
-    at: Instant,
+    /// DHCP lease time keeps passing while the kernel is suspended.
+    at_ms: u64,
     phase: u8,
 }
 
 impl Held {
-    fn due(&self) -> Instant {
+    fn remaining(&self, now_ms: u64) -> Duration {
         let after = match self.phase {
             0 => self.lease.renew,
             1 => self.lease.rebind,
             _ => self.lease.seconds,
         };
-        self.at + Duration::from_secs(after.into())
+        Duration::from_millis((self.at_ms + u64::from(after) * 1000).saturating_sub(now_ms))
+    }
+
+    fn expired(&self, now_ms: u64) -> bool {
+        now_ms.saturating_sub(self.at_ms) >= u64::from(self.lease.seconds) * 1000
     }
 }
 
@@ -279,6 +294,7 @@ struct Station {
     pending_auth: Option<(u32, u64)>,
     network: Option<NetworkChoice>,
     resume_network: Option<NetworkChoice>,
+    telemetry: bool,
     /// What a thread asking for an address, or looking how far the
     /// network reaches, answers to: the thread's own inbox.
     back: Teller<Inbox>,
@@ -293,7 +309,7 @@ impl Station {
             if let Some(r) = &self.running {
                 fds.push(libc::pollfd { fd: r.monitor.fd(), events: libc::POLLIN, revents: 0 });
             }
-            let timeout = self.next().map_or(-1, |at| at.saturating_duration_since(Instant::now()).as_millis().min(60_000) as i32);
+            let timeout = self.next().map_or(-1, |left| left.as_millis().min(60_000) as i32);
             if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) } < 0 {
                 let e = std::io::Error::last_os_error();
                 assert_eq!(e.kind(), std::io::ErrorKind::Interrupted, "poll the WLAN thread's inputs: {e}");
@@ -301,6 +317,15 @@ impl Station {
             for message in asked.take() {
                 match message {
                     Inbox::Warm => self.warm(),
+                    Inbox::Telemetry(enabled) => {
+                        self.telemetry = enabled;
+                        if let Some(r) = &mut self.running && !enabled && r.counted.take().is_some() {
+                            self.tell.tell(Report::Traffic(Traffic::default()));
+                        }
+                        if enabled {
+                            self.poll_link();
+                        }
+                    }
                     Inbox::Pause(reply) => {
                         if self.pause_count == 0 {
                             self.resume_network = self.state.joined.as_ref().filter(|j| matches!(j.stage, Stage::Connected(_)))
@@ -363,13 +388,16 @@ impl Station {
     }
 
     /// The soonest a timer is due.
-    fn next(&self) -> Option<Instant> {
+    fn next(&self) -> Option<Duration> {
+        let now = Instant::now();
         let radio = self.radio.as_ref().or_else(|| self.running.as_ref().and_then(|r| r.radio.as_ref()))
-            .map(|_| Instant::now() + Duration::from_secs(2));
+            .map(|_| Duration::from_secs(2));
         let Some(r) = self.running.as_ref() else { return radio };
-        let poll = matches!(self.state.joined, Some(Joined { stage: Stage::Connected(_), .. })).then(|| r.polled_at + POLL);
-        let count = r.lease.as_ref().map(|_| r.counted.map_or_else(Instant::now, |c| c.at + TRAFFIC));
-        [r.lease.as_ref().filter(|_| r.asking.is_none()).map(Held::due), r.retry_at, poll, count, radio].into_iter().flatten().min()
+        let left = |at: Instant| at.saturating_duration_since(now);
+        let poll = (self.telemetry && matches!(self.state.joined, Some(Joined { stage: Stage::Connected(_), .. }))).then(|| left(r.polled_at + POLL));
+        let count = (self.telemetry && r.lease.is_some()).then(|| r.counted.map_or(Duration::ZERO, |c| left(c.at + TRAFFIC)));
+        let lease = r.lease.as_ref().filter(|_| r.asking.is_none()).map(|held| held.remaining(crate::input::boottime_ms()));
+        [lease, r.retry_at.map(left), poll, count, radio].into_iter().flatten().min()
     }
 
     fn command(&mut self, c: Command) {
@@ -720,14 +748,16 @@ impl Station {
             _ => None,
         };
         let look = link.reach.is_none().then(|| lease.dns.clone());
-        r.lease = Some(Held { lease, at: Instant::now(), phase: 0 });
+        r.lease = Some(Held { lease, at_ms: crate::input::boottime_ms(), phase: 0 });
         if let Some(j) = &mut self.state.joined {
             j.stage = Stage::Connected(link);
         }
         if let Some(dns) = look {
             self.probe(dns);
         }
-        self.poll_link();
+        if self.telemetry {
+            self.poll_link();
+        }
     }
 
     /// Look how far the network joined reaches, on a thread of its own, the
@@ -774,6 +804,7 @@ impl Station {
 
     fn timers(&mut self) {
         let now = Instant::now();
+        let now_ms = crate::input::boottime_ms();
         let Some(r) = &mut self.running else { return };
         if r.retry_at.is_some_and(|at| now >= at) {
             r.retry_at = None;
@@ -781,9 +812,9 @@ impl Station {
         }
         if r.asking.is_none()
             && let Some(h) = &r.lease
-            && now >= h.due()
+            && h.remaining(now_ms).is_zero()
         {
-            if h.phase >= 2 {
+            if h.expired(now_ms) {
                 // The lease ran out with no server to keep it.
                 self.unaddress();
                 if let Some(j) = &mut self.state.joined {
@@ -791,6 +822,9 @@ impl Station {
                 }
             }
             return self.ask_address();
+        }
+        if !self.telemetry {
+            return;
         }
         if now >= r.polled_at + POLL {
             self.poll_link();

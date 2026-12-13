@@ -206,6 +206,30 @@ pub fn validate_installed(md: &Metadata, capacities: &[u64]) -> Result<()> {
     Ok(())
 }
 
+/// Simulate a full OTA's remove_all_groups/add/resize operations without
+/// changing the GPT or claiming space outside the LP backing table.
+pub fn check_legacy_ota_allocation(current: &Metadata, capacities: [u64; 2],
+    group: &str, limit: u64, partitions: &[(String, u64)]) -> Result<()>
+{
+    ensure!(current.geometry.metadata_slot_count == 2 && current.geometry.logical_block_size == 4096
+        && current.damaged.is_empty(), "unexpected or damaged Raphael LP geometry");
+    if !is_empty_layout(current, capacities) {
+        validate(current, capacities)?;
+    }
+    validate(&allocate_full_ota(current.clone(), group, limit, partitions)?, capacities)
+}
+
+pub fn allocate_full_ota(mut planned: Metadata, group: &str, limit: u64, partitions: &[(String, u64)]) -> Result<Metadata> {
+    planned.groups = vec![Group { name: group.into(), maximum_size: limit }];
+    planned.partitions.clear();
+    for (name, size) in partitions {
+        planned.partitions.push(crate::Partition { name: name.clone(), attributes: ATTR_READONLY,
+            group: 0, extents: Vec::new() });
+        planned.resize(name, *size).with_context(|| format!("Raphael logical {name}: need {size} bytes in the LP pool"))?;
+    }
+    Ok(planned)
+}
+
 pub fn expanded_legacy_ota_changes(primary: &Metadata, secondary: &Metadata, capacities: [u64; 2]) -> Result<[Option<Metadata>; 2]> {
     ensure!(primary.geometry.metadata_slot_count == 2 && primary.geometry.logical_block_size == 4096 && primary.damaged.is_empty(),
         "unexpected Raphael LP geometry or damaged primary table");

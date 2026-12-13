@@ -542,6 +542,11 @@ impl App {
                     return vec![Effect::TermInput(bytes)];
                 }
             }
+            Action::ForceCloseTerminal => {
+                if self.screen() == Screen::Terminal && self.term.as_ref().is_some_and(|term| term.running) {
+                    return vec![Effect::ForceCloseShell];
+                }
+            }
             Action::ClearSearch => {
                 self.state.search.clear();
                 self.edits += 1;

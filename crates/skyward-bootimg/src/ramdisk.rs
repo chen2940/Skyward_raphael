@@ -11,7 +11,7 @@ use std::process::{Command, Stdio};
 
 /// One cpio entry with the metadata the kernel restores when it unpacks the
 /// archive into rootfs.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Entry {
     pub name: String,
     pub mode: u32,

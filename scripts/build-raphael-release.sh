@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if (( $# != 2 )); then
+    echo "Usage: SKYWARD_RAPHAEL_BUILD=rN bash $0 SKYWARD_TEST156_IMG NEW_OUTPUT_DIR" >&2
+    exit 2
+fi
+reference=$(realpath -e -- "$1")
+out=$(realpath -m -- "$2")
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+revision=${SKYWARD_RAPHAEL_BUILD:-}
+[[ $revision =~ ^(r|test)[1-9][0-9]{0,9}$ ]] || { echo 'Use a numbered r or test revision' >&2; exit 2; }
+[[ ! -e "$out" ]] || { echo "Output directory already exists: $out" >&2; exit 2; }
+cd -- "$root"
+upstream=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+export SKYWARD_BUILD_VERSION="$upstream.raphael.$revision"
+if [[ "$SKYWARD_BUILD_VERSION" == 0.5.2.raphael.r7 || "$SKYWARD_BUILD_VERSION" == 0.5.2.raphael.r71 ]]; then
+    echo 'R7 and R7.1 were withdrawn; use a new revision' >&2
+    exit 2
+fi
+if [[ "$SKYWARD_BUILD_VERSION" == 0.5.2.raphael.r72 ]]; then
+    export SKYWARD_BUILD_VERSION=0.5.2.raphael.r7.2
+fi
+export CARGO_TARGET_DIR
+CARGO_TARGET_DIR=$(realpath -m -- "${CARGO_TARGET_DIR:-$root/target}")
+python3 scripts/check-raphael-helium-image.py "$reference" --release-base
+for helper in crates/skyward/src/raphael_{keys,radio}.sh; do
+    if LC_ALL=C grep -q $'\r' "$helper"; then
+        printf 'Expected LF line endings in embedded Android shell script: %s\n' "$helper" >&2
+        exit 1
+    fi
+    bash -n "$helper"
+done
+
+browser="$CARGO_TARGET_DIR/aera-browser-jail"
+bash scripts/build-aera-browser-jail.sh "$browser"
+cargo build --locked --release -p skyward-pack
+cargo ndk -t arm64-v8a --platform 30 build --locked --release -p skyward --no-default-features
+
+mkdir -p -- "$(dirname -- "$out")"
+stage=$(mktemp -d "$(dirname -- "$out")/.raphael-release.XXXXXXXX")
+trap 'rm -f -- "$stage/recovery.img" "$stage/VERSION" "$stage/SHA256SUMS"; rmdir -- "$stage"' EXIT
+packer="$CARGO_TARGET_DIR/release/skyward-pack"
+binary="$CARGO_TARGET_DIR/aarch64-linux-android/release/skyward"
+jail="$browser/skyward-aera-browser-jail"
+"$packer" raphael-release --reference "$reference" --binary "$binary" \
+    --aera-browser-jail "$jail" --version "$SKYWARD_BUILD_VERSION" --out "$stage/recovery.img"
+python3 scripts/check-raphael-helium-image.py "$stage/recovery.img" --ota-packer "$packer"
+"$packer" cat "$stage/recovery.img" system/bin/recovery | cmp - "$binary"
+"$packer" cat "$stage/recovery.img" system/bin/skyward-aera-browser-jail | cmp - "$jail"
+printf '%s\n' "$SKYWARD_BUILD_VERSION" > "$stage/VERSION"
+(cd -- "$stage" && sha256sum recovery.img > SHA256SUMS)
+mv -nT -- "$stage" "$out"
+[[ ! -d "$stage" ]] || { echo "Output directory already exists: $out" >&2; exit 1; }
+trap - EXIT
+cat -- "$out/SHA256SUMS"

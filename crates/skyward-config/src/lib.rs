@@ -365,6 +365,9 @@ pub struct Display {
     /// Keep the DRM pipeline active while the panel is black and its brightness is zero.
     #[serde(default)]
     pub keep_kms_active: bool,
+    /// Permit system suspend without an explicit KMS power-down on this profile.
+    #[serde(default)]
+    pub suspend_with_kms_active: bool,
     /// CPUs preferred while composing and presenting frames. Empty uses the scheduler's default.
     #[serde(default)]
     pub render_cpus: Vec<usize>,
@@ -375,6 +378,13 @@ pub struct Display {
     /// sliding over another rounds its leading corners to it.
     #[serde(default)]
     pub corner_radius: u32,
+}
+
+impl Display {
+    /// A settled black frame and zero brightness are required in either mode.
+    pub fn can_suspend(&self, blanked: bool, brightness_zero: bool, kms_off: bool) -> bool {
+        blanked && brightness_zero && (kms_off || self.keep_kms_active && self.suspend_with_kms_active)
+    }
 }
 
 /// The raw byte range and digest of the font paired with this recovery.
@@ -1035,6 +1045,22 @@ mod tests {
         for bad in ["/data", "/data/", "/metadata/logs", "data/log", "/data/../system"] {
             let text = format!("[device]\ncodename = \"x\"\n[wipe]\nlogs = [\"{bad}\"]\n");
             assert!(DeviceConfig::parse(&text).is_err(), "{bad} is refused");
+        }
+    }
+
+    #[test]
+    fn standby_waits_for_a_dark_display_and_respects_the_kms_policy() {
+        let default = Display::default();
+        assert!(default.can_suspend(true, true, true));
+        assert!(!default.can_suspend(true, true, false));
+        let kept = Display { keep_kms_active: true, ..default };
+        assert!(!kept.can_suspend(true, true, false));
+        for profile in [include_str!("../../../devices/local/raphael.toml"), include_str!("../../../devices/local/raphael-dynamic.toml")] {
+            let display = DeviceConfig::parse(profile).unwrap().display;
+            assert!(display.keep_kms_active);
+            assert!(display.can_suspend(true, true, false));
+            assert!(!display.can_suspend(false, true, false));
+            assert!(!display.can_suspend(true, false, false));
         }
     }
 

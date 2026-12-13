@@ -53,6 +53,19 @@ enum Cmd {
         #[arg(long)]
         out: PathBuf,
     },
+    /// Build from the sealed Skyward Raphael 5.4 ramdisk, without a TWRP input.
+    RaphaelRelease {
+        #[arg(long)]
+        reference: PathBuf,
+        #[arg(long)]
+        binary: PathBuf,
+        #[arg(long)]
+        aera_browser_jail: PathBuf,
+        #[arg(long)]
+        version: String,
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// Build Raphael test156 with the sealed legacy ICE kernel artifacts.
     RaphaelTest156 {
         #[arg(long)]
@@ -203,6 +216,8 @@ fn main() -> Result<()> {
             raphael_ramdisk::pack(&reference, &aera_browser_jail, compact, prune_legacy_metadata, &out)
         }
         Cmd::RaphaelTest155 { reference, binary, out } => raphael_ramdisk::pack_test155(&reference, &binary, &out),
+        Cmd::RaphaelRelease { reference, binary, aera_browser_jail, version, out } =>
+            raphael_ramdisk::pack_release(&reference, &binary, &aera_browser_jail, &version, &out),
         Cmd::RaphaelTest156 { reference, binary, artifacts, version, out } => raphael_ramdisk::pack_ice_release(&reference, &binary, &artifacts, &version, &out),
         Cmd::List { image } => list(&image),
         Cmd::Cat { image, path } => {

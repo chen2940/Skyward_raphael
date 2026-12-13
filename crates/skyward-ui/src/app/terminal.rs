@@ -127,6 +127,19 @@ mod tests {
     }
 
     #[test]
+    fn force_close_is_a_header_action_for_a_running_shell() {
+        let (f, i) = (fonts(), info());
+        let mut app = App::new(Screen::Terminal, W, H, PPD);
+        assert!(app.frame(&f, &i).button.is_none());
+        let (rows, cols) = app.term_size(&f);
+        app.term_started(rows, cols);
+        assert_eq!(tap_button(&mut app, &f, &i, 0), vec![Effect::ForceCloseShell]);
+        app.term_ended(TermEnd::Signalled(9));
+        assert!(app.frame(&f, &i).button.is_none());
+        assert_eq!(tap(&mut app, &f, &i, Action::Type(Cap::Enter)), vec![Effect::StartShell("/".into())]);
+    }
+
+    #[test]
     fn the_file_managers_button_opens_the_terminal_in_the_folder_shown() {
         let (f, i) = (fonts(), info());
         let mut app = App::new(Screen::Files, W, H, PPD);

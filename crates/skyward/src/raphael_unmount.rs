@@ -26,10 +26,12 @@ fn check_auxiliary_mount(
         "product" => &["/product"],
         "system_ext" => &["/system_ext"],
         "cust" => &["/cust"],
+        "cache" => &["/cache"],
+        "metadata" => &["/metadata"],
         _ => &[],
     };
     ensure!(known.iter().any(|path| point == Path::new(path)) && visible.device == device
-        && visible.root == Path::new("/") && visible.read_only,
+        && visible.root == Path::new("/") && (visible.read_only || matches!(name, "cache" | "metadata")),
         "{name} has an unexpected or writable mount at {}", point.display());
     ensure!(mounts.iter().filter(|(_, path)| path == point).count() == 1,
         "expected exactly one mount at {}", point.display());
@@ -37,12 +39,18 @@ fn check_auxiliary_mount(
 }
 
 #[cfg(target_os = "android")]
-pub(crate) fn auxiliary_mounts(name: &str, device: (u32, u32)) -> Result<Vec<PathBuf>> {
+pub(crate) fn physical_mounts(name: &str, device: (u32, u32), source: Option<&Path>) -> Result<Vec<PathBuf>> {
     use anyhow::Context;
     use skyward_block::mount;
 
     let points = mount::points_of(device)?;
     if !points.is_empty() {
+        if let Some(source) = source {
+            use std::os::unix::fs::MetadataExt;
+            let source_dev = std::fs::metadata(source)?.dev() as libc::dev_t;
+            ensure!(device != (libc::major(source_dev) as u32, libc::minor(source_dev) as u32),
+                "{name} contains the operation's source: {}", source.display());
+        }
         let mounts = mount::mount_ids()?;
         for point in &points {
             let visible = mount::visible(point)?.with_context(|| format!("mount changed at {}", point.display()))?;
@@ -50,6 +58,36 @@ pub(crate) fn auxiliary_mounts(name: &str, device: (u32, u32)) -> Result<Vec<Pat
         }
     }
     Ok(points)
+}
+
+#[cfg(target_os = "android")]
+pub(crate) fn release_physical(name: &str, device: (u32, u32), source: Option<&Path>) -> Result<()> {
+    let points = physical_mounts(name, device, source)?;
+    prepare_physical_services(name)?;
+    for point in points { unmount(&point)?; }
+    Ok(())
+}
+
+#[cfg(target_os = "android")]
+pub(crate) fn check_physical_write(name: &str, device: (u32, u32), source: Option<&Path>) -> Result<()> {
+    // The installer owns the actual unmount/remount around a raw image write.
+    physical_mounts(name, device, source)?;
+    prepare_physical_services(name)
+}
+
+#[cfg(target_os = "android")]
+fn prepare_physical_services(name: &str) -> Result<()> {
+    if name == "metadata" {
+        use skyward_block::{devnum, dm, mount};
+        use skyward_crypto::data;
+        ensure!(!mount::is_mount_point(Path::new(data::MOUNT))?
+            && !mount::is_mount_point(Path::new(data::SDCARD))?
+            && mount::points_of(devnum(crate::standalone::device("userdata")?)?)?.is_empty()
+            && dm::status(data::MAPPED)?.is_none() && dm::status(data::OLD_USERDATA)?.is_none(),
+            "close Data before writing metadata");
+        prepare_data()?;
+    }
+    Ok(())
 }
 
 fn firmware_unmount_order(
@@ -76,6 +114,127 @@ fn firmware_unmount_order(
 pub(crate) fn prepare_data() -> Result<()> {
     use anyhow::Context;
     crate::raphael_keys::Services::stop().context("release private Raphael decryption mounts")
+}
+
+fn data_alias(data: Option<&Visible>, alias: &Visible) -> Result<&'static str> {
+    ensure!(data.is_some_and(|data| data.device == alias.device && data.root == Path::new("/")),
+        "unexpected mount at /sdcard: not backed by the Data root mount");
+    match alias.root.to_str() {
+        Some("/media/0") => Ok("/data/media/0"),
+        Some("/.skyward-staging/0") => Ok("/data/.skyward-staging/0"),
+        _ => anyhow::bail!("unexpected mount root at /sdcard: {}", alias.root.display()),
+    }
+}
+
+fn empty_install_staging(root: &Path) -> Result<bool> {
+    use std::fs;
+    use std::io::ErrorKind;
+
+    let parent = root.join(".skyward-staging");
+    let owner = parent.join("0");
+    let direct = |path: &Path| match fs::symlink_metadata(path) {
+        Ok(info) => Ok(info.is_dir()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    };
+    if !direct(&parent)? || !direct(&owner)? { return Ok(false); }
+    let mut children = fs::read_dir(&parent)?;
+    Ok(children.next().transpose()?.is_some_and(|child| child.file_name() == "0")
+        && children.next().transpose()?.is_none()
+        && fs::read_dir(&owner)?.next().transpose()?.is_none())
+}
+
+fn remove_empty_install_staging(root: &Path) -> Result<bool> {
+    if !empty_install_staging(root)? { return Ok(false); }
+    let parent = root.join(".skyward-staging");
+    // Never recurse. If a file appeared after the check, rmdir preserves it.
+    std::fs::remove_dir(parent.join("0"))?;
+    std::fs::remove_dir(parent)?;
+    Ok(true)
+}
+
+#[cfg(target_os = "android")]
+pub(crate) fn release_empty_install_staging() -> Result<()> {
+    use anyhow::Context;
+    use skyward_block::{devnum, mount};
+    use skyward_crypto::data;
+
+    let point = Path::new(data::MOUNT);
+    let sdcard = Path::new(data::SDCARD);
+    let Some(visible) = mount::visible(point)? else { return Ok(()); };
+    if visible.device != devnum(crate::standalone::device("userdata")?)?
+        || visible.root != Path::new("/") || visible.read_only || visible.filesystem != "ext4" {
+        return Ok(());
+    }
+    let alias = mount::visible(sdcard)?;
+    if alias.as_ref().is_some_and(|alias| alias.device != visible.device || alias.root != Path::new(data::RAPHAEL_STAGING_ROOT))
+        || mount::points_of(visible.device)?.iter().any(|path| path != point && path != sdcard) {
+        return Ok(());
+    }
+    check_mount_tree(&[point, sdcard], &mount::mount_ids()?)?;
+    if !empty_install_staging(point)? { return Ok(()); }
+    if alias.is_some() { unmount(sdcard)?; }
+    let result = remove_empty_install_staging(point);
+    if !matches!(result, Ok(true)) && alias.is_some() {
+        let owner = point.join(".skyward-staging/0");
+        if owner.symlink_metadata().is_ok_and(|info| info.is_dir()) {
+            mount::bind(&owner, sdcard).context("restore Recovery staging mount")?;
+        }
+    }
+    if result? {
+        // The external installer may need to update filesystem features.
+        // Drop the parent namespace's mount before launching it.
+        release_data().context("unmount Data for the external installer")?;
+        skyward_sys::kmsg("Raphael install: removed empty Recovery staging and unmounted Data")?;
+    }
+    Ok(())
+}
+
+fn detach_data_mounts(
+    mounted: bool, alias: Option<&str>, mut detach: impl FnMut(&Path) -> Result<()>,
+    restore: impl FnOnce(&Path, &Path) -> Result<()>,
+) -> Result<()> {
+    use anyhow::Context;
+    let sdcard = Path::new("/sdcard");
+    if alias.is_some() { detach(sdcard)?; }
+    if mounted && let Err(error) = detach(Path::new("/data")) {
+        if let Some(from) = alias {
+            restore(Path::new(from), sdcard)
+                .with_context(|| format!("{error:#}; also failed to restore /sdcard"))?;
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "android")]
+pub(crate) fn release_data() -> Result<()> {
+    use anyhow::Context;
+    use skyward_block::{devnum, dm, mount};
+    use skyward_crypto::data;
+
+    let point = Path::new(data::MOUNT);
+    let sdcard = Path::new(data::SDCARD);
+    let physical = devnum(crate::standalone::device("userdata")?)?;
+    let mapped = dm::status(data::MAPPED)?;
+    ensure!(dm::status(data::OLD_USERDATA)?.is_none(), "close relocated original userdata first");
+    check_mount_tree(&[point, sdcard], &mount::mount_ids()?)?;
+    let visible = mount::visible(point)?;
+    if let Some(visible) = &visible {
+        ensure!((visible.device == physical || Some(visible.device) == mapped) && visible.root == Path::new("/"),
+            "unexpected mount at {}", point.display());
+    }
+    let alias = mount::visible(sdcard)?;
+    let alias = alias.as_ref().map(|alias| data_alias(visible.as_ref(), alias)).transpose()?;
+    for device in std::iter::once(physical).chain(mapped) {
+        for at in mount::points_of(device)? {
+            ensure!(at == point || at == sdcard, "Data is also mounted at {}", at.display());
+        }
+    }
+    prepare_data()?;
+    detach_data_mounts(visible.is_some(), alias, unmount, mount::bind)?;
+    if mapped.is_some() { dm::remove(data::MAPPED).context("release the Data decryption mapping")?; }
+    Ok(())
 }
 
 #[cfg(target_os = "android")]
@@ -122,12 +281,71 @@ pub(crate) fn unmount(point: &Path) -> Result<()> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn external_install_removes_only_empty_recovery_staging() -> Result<()> {
+        use std::fs;
+        let root = tempfile::tempdir()?;
+        let point = root.path();
+        let parent = point.join(".skyward-staging");
+        let owner = parent.join("0");
+        fs::create_dir_all(&owner)?;
+        fs::create_dir(point.join("lost+found"))?;
+        fs::create_dir(point.join("media"))?;
+        let package = owner.join("package.zip");
+        fs::write(&package, b"package")?;
+        assert!(!remove_empty_install_staging(point)?);
+        assert_eq!(fs::read(&package)?, b"package");
+        fs::remove_file(package)?;
+        fs::create_dir(owner.join("DCIM"))?;
+        assert!(!remove_empty_install_staging(point)?);
+        fs::remove_dir(owner.join("DCIM"))?;
+        assert!(remove_empty_install_staging(point)?);
+        assert!(!parent.exists());
+        assert!(point.join("lost+found").is_dir());
+        assert!(point.join("media").is_dir());
+        Ok(())
+    }
+
     fn mounts(paths: &[&str]) -> Vec<(i32, PathBuf)> {
         paths.iter().enumerate().map(|(index, path)| (index as i32, PathBuf::from(path))).collect()
     }
 
     fn modem() -> Visible {
         Visible { device: (259, 53), filesystem: "vfat".into(), read_only: true, root: "/".into() }
+    }
+
+    #[test]
+    fn data_alias_must_be_the_owner_directory_on_the_data_device() {
+        let data = Visible { filesystem: "f2fs".into(), read_only: false, ..modem() };
+        let mut alias = Visible { root: "/media/0".into(), ..data.clone() };
+        assert_eq!(data_alias(Some(&data), &alias).unwrap(), "/data/media/0");
+        alias.root = "/.skyward-staging/0".into();
+        assert_eq!(data_alias(Some(&data), &alias).unwrap(), "/data/.skyward-staging/0");
+        assert!(data_alias(None, &alias).is_err());
+        alias.root = "/media/10".into();
+        assert!(data_alias(Some(&data), &alias).is_err());
+        alias.root = "/media/0".into();
+        alias.device.1 += 1;
+        assert!(data_alias(Some(&data), &alias).is_err());
+        for paths in [&["/data", "/data/misc/other"][..], &["/sdcard", "/sdcard"][..]] {
+            assert!(check_mount_tree(&[Path::new("/data"), Path::new("/sdcard")], &mounts(paths)).is_err());
+        }
+    }
+
+    #[test]
+    fn busy_data_restores_the_alias_without_continuing() {
+        let mut detached = Vec::new();
+        let result = detach_data_mounts(true, Some("/data/media/0"), |path| {
+            detached.push(path.to_path_buf());
+            ensure!(path != Path::new("/data"), "Data is busy");
+            Ok(())
+        }, |from, to| {
+            assert_eq!(from, Path::new("/data/media/0"));
+            assert_eq!(to, Path::new("/sdcard"));
+            Ok(())
+        });
+        assert_eq!(result.unwrap_err().to_string(), "Data is busy");
+        assert_eq!(detached, [Path::new("/sdcard"), Path::new("/data")]);
     }
 
     #[test]
@@ -150,6 +368,20 @@ mod tests {
         visible.root = "/".into();
         visible.device = (259, 41);
         assert!(verify(&visible, &["/persist"]).is_err());
+    }
+
+    #[test]
+    fn only_dedicated_cache_and_metadata_mounts_may_be_writable() {
+        let visible = Visible { device: (259, 40), filesystem: "ext4".into(), read_only: false, root: "/".into() };
+        for name in ["cache", "metadata"] {
+            let point = format!("/{name}");
+            assert!(check_auxiliary_mount(name, visible.device, Path::new(&point), &visible, &mounts(&[&point])).is_ok());
+        }
+        for (name, point) in [("metadata", "/data"), ("cache", "/other"), ("persist", "/persist"), ("userdata", "/data")] {
+            assert!(check_auxiliary_mount(name, visible.device, Path::new(point), &visible, &mounts(&[point])).is_err());
+        }
+        assert!(check_auxiliary_mount("cache", visible.device, Path::new("/cache"), &visible,
+            &mounts(&["/cache", "/cache/submount"])).is_err());
     }
 
     #[test]

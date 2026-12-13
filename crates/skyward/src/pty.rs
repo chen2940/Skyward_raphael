@@ -14,6 +14,7 @@ const SHELL: &str = "/system/bin/sh";
 
 /// How long a write waits for the shell to make room for what was typed.
 const WRITE_TIMEOUT_MS: i32 = 1000;
+const READ_LIMIT: usize = 64 * 1024;
 
 pub struct Shell {
     /// The screen's side of the terminal.
@@ -86,7 +87,8 @@ impl Shell {
     pub fn read(&mut self) -> Result<Vec<u8>> {
         let mut out = Vec::new();
         let mut buf = [0u8; 16 * 1024];
-        loop {
+        // Give the UI a turn even if a program writes continuously.
+        while out.len() < READ_LIMIT {
             match self.master.read(&mut buf) {
                 Ok(0) => return Ok(out),
                 Ok(n) => out.extend_from_slice(&buf[..n]),
@@ -95,6 +97,7 @@ impl Shell {
                 Err(e) => return Err(e).context("read what the shell wrote"),
             }
         }
+        Ok(out)
     }
 
     /// Send the shell what was typed.
@@ -123,6 +126,15 @@ impl Shell {
         self.child.try_wait().context("see whether the shell has ended")
     }
 
+    pub fn force_close(&mut self) -> Result<()> {
+        let session = self.child.id() as libc::pid_t;
+        // Job control can give each pipeline its own process group. The
+        // session ID stays the same; keep the leader unreaped during the scan.
+        let jobs = kill_session_jobs(session);
+        self.child.kill().context("force close the terminal shell")?;
+        jobs
+    }
+
     /// Whether the shell waits for a command: it, not a command it started,
     /// holds the terminal.
     pub fn waiting(&self) -> Result<bool> {
@@ -138,6 +150,33 @@ impl Shell {
     pub fn change_to(&mut self, folder: &str) -> Result<()> {
         self.write(&cd(folder))
     }
+}
+
+fn kill_session_jobs(session: libc::pid_t) -> Result<()> {
+    let mut first_error = None;
+    for entry in std::fs::read_dir("/proc").context("list terminal jobs")? {
+        let entry = entry.context("list terminal jobs")?;
+        let Some(pid) = entry.file_name().to_str().and_then(|name| name.parse::<libc::pid_t>().ok()) else { continue };
+        if pid <= 0 || pid == session || unsafe { libc::getsid(pid) } != session { continue; }
+        let result = kill_job(pid, session);
+        if let Err(error) = result && error.raw_os_error() != Some(libc::ESRCH) && first_error.is_none() {
+            first_error = Some(anyhow::Error::new(error).context(format!("force close terminal job {pid}")));
+        }
+    }
+    first_error.map_or(Ok(()), Err)
+}
+
+fn kill_job(pid: libc::pid_t, session: libc::pid_t) -> io::Result<()> {
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+    if fd < 0 { return Err(io::Error::last_os_error()); }
+    let fd = unsafe { OwnedFd::from_raw_fd(fd as RawFd) };
+    // Recheck membership after opening the pidfd, which pins the signal's
+    // target if the PID is recycled before the signal is sent.
+    if unsafe { libc::getsid(pid) } != session { return Ok(()); }
+    if unsafe { libc::syscall(libc::SYS_pidfd_send_signal, fd.as_raw_fd(), libc::SIGKILL, std::ptr::null::<libc::siginfo_t>(), 0) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// What clears a shell's line and takes it to `folder`, the folder's name

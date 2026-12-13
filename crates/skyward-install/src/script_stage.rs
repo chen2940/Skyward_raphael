@@ -1,12 +1,45 @@
 use anyhow::{Context, Result, ensure};
 use std::ffi::{CStr, CString};
 use std::fs::DirBuilder;
-#[cfg(target_os = "android")]
 use std::fs;
 use std::io::{self, ErrorKind};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Component, Path};
 use std::ptr::null;
+
+pub(crate) struct RecoveryShell {
+    source: CString,
+    targets: Vec<CString>,
+}
+
+impl RecoveryShell {
+    pub(crate) fn prepare(source: &Path, system_sh: &Path, sbin_sh: &Path) -> Result<Self> {
+        // Do not bind over a symlink target shared with unrelated applets.
+        let executable = |path: &Path| -> Result<()> {
+            let meta = fs::symlink_metadata(path).with_context(|| format!("inspect shell {}", path.display()))?;
+            ensure!(meta.is_file() && meta.permissions().mode() & 0o111 != 0, "not a standalone executable shell: {}", path.display());
+            Ok(())
+        };
+        executable(source)?;
+        executable(system_sh)?;
+        let mut targets = vec![CString::new(system_sh.as_os_str().as_encoded_bytes())?];
+        if fs::canonicalize(sbin_sh)? != fs::canonicalize(system_sh)? {
+            executable(sbin_sh)?;
+            targets.push(CString::new(sbin_sh.as_os_str().as_encoded_bytes())?);
+        }
+        Ok(Self { source: CString::new(source.as_os_str().as_encoded_bytes())?, targets })
+    }
+
+    /// Must be called in the installer's private mount namespace.
+    pub(crate) fn enter(&self) -> io::Result<()> {
+        for target in &self.targets {
+            if unsafe { libc::mount(self.source.as_ptr(), target.as_ptr(), null(), libc::MS_BIND, null()) } == -1 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+}
 
 pub(crate) struct ExecutableStage {
     directory: CString,
@@ -182,8 +215,58 @@ fn exec_flags(original: libc::c_ulong) -> libc::c_ulong {
 mod tests {
     use super::*;
     use std::fs;
+    use std::os::unix::fs::symlink;
     use std::os::unix::process::CommandExt;
     use std::process::Command;
+
+    #[test]
+    fn installer_shell_aliases_do_not_overlay_unrelated_programs() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        for name in ["bash", "sh", "toybox"] {
+            let path = temp.path().join(name);
+            fs::write(&path, b"fixture")?;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+        }
+        let bash = temp.path().join("bash");
+        let sh = temp.path().join("sh");
+        let alias = temp.path().join("alias");
+        symlink(&sh, &alias)?;
+        assert_eq!(RecoveryShell::prepare(&bash, &sh, &alias)?.targets.len(), 1);
+        fs::remove_file(&alias)?;
+        symlink(temp.path().join("toybox"), &alias)?;
+        assert!(RecoveryShell::prepare(&bash, &sh, &alias).is_err());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires CAP_SYS_ADMIN in a private mount namespace"]
+    fn installer_shell_handles_large_partitions_in_nested_scripts() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let sh = temp.path().join("sh");
+        let entry = temp.path().join("update-binary");
+        let helper = temp.path().join("helper");
+        let original = b"#!/bin/sh\nexit 91\n";
+        fs::write(&sh, original)?;
+        fs::write(&entry, format!("#!{} -e\n[ \"$1\" = 3 ]\n[ \"$((6442450944 + 1))\" -eq 6442450945 ]\nsh \"$2\"\n", sh.display()))?;
+        fs::write(&helper, b"set -e\n[ 6442450944 -ge 5368709120 ]\nif [ 4294967296 -ge 5368709120 ]; then exit 1; fi\nshopt -oq posix\n")?;
+        for path in [&sh, &entry] { fs::set_permissions(path, fs::Permissions::from_mode(0o755))?; }
+        let shell = RecoveryShell::prepare(Path::new("/bin/bash"), &sh, &sh)?;
+        let mut command = Command::new(entry);
+        command.arg("3").arg(helper).env("PATH", temp.path());
+        unsafe {
+            command.pre_exec(move || {
+                if libc::unshare(libc::CLONE_NEWNS) == -1
+                    || libc::mount(null(), c"/".as_ptr(), null(), libc::MS_REC | libc::MS_PRIVATE, null()) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                shell.enter()
+            });
+        }
+        assert!(command.status()?.success());
+        assert_eq!(fs::read(sh)?, original);
+        Ok(())
+    }
 
     #[test]
     fn executable_bind_keeps_other_restrictions() {

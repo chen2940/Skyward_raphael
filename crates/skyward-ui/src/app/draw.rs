@@ -612,7 +612,9 @@ impl App {
         shine(out, Group::Page);
         if bar > 0.0 {
             match (strip, wallpaper_strip) {
-                (_, Some((_, top))) if screen == Screen::Files => widgets::file_title_mask(out, t, frame.bg, bar, top),
+                (_, Some((_, top))) if matches!(screen, Screen::Files | Screen::Choose(_)) => {
+                    widgets::file_title_mask(out, t, frame.bg, bar, top);
+                }
                 (_, Some(_)) => {}
                 // The strip under the bar is veiled with it, and the list
                 // thins out below the strip.
@@ -1238,14 +1240,32 @@ mod tests {
 
     #[test]
     fn file_list_stays_out_of_wallpaper_header_when_scrolled() {
+        for screen in [Screen::Files, Screen::Choose(Place::Storage), Screen::Choose(Place::UsbDrive)] {
+            check_wallpaper_file_header(screen);
+        }
+    }
+
+    fn check_wallpaper_file_header(screen: Screen) {
         let (fonts, info) = (fonts(), info());
         let (width, height, density) = (480, 1040, 1.25);
         let wallpaper = crate::wallpaper::Wallpaper::decode(include_bytes!("../../../../assets/hero.jpg"), (width, height)).unwrap();
         for dark in [false, true] {
-            let mut app = App::new(Screen::Files, width, height, density);
+            let mut app = App::new(screen, width, height, density);
             app.state.dark = dark;
-            app.state.file_location = FileLocation::Root;
-            app.set_files("/".into(), Ok((0..40).map(|index| entry(&format!("file-{index}.txt"), FileKind::File)).collect()), 0);
+            let entries = Ok((0..40).map(|index| entry(&format!("file-{index}.zip"), FileKind::File)).collect());
+            match screen {
+                Screen::Files => {
+                    app.state.file_location = FileLocation::Root;
+                    app.set_files("/".into(), entries, 0);
+                }
+                Screen::Choose(place) => {
+                    if place == Place::UsbDrive {
+                        app.set_usb_drive(Some(UsbDrive::Shown));
+                    }
+                    app.set_place(place, "/".into(), entries, 0);
+                }
+                _ => unreachable!("a folder listing is required"),
+            }
             app.wallpaper_applied(Ok(Some(("photo.jpg".into(), wallpaper.clone()))), 0);
             let theme = app.theme();
             let mut bare = Canvas::filled(width, height, theme.pal.bg);
@@ -1266,14 +1286,14 @@ mod tests {
             let mut further = Canvas::new(width, height);
             app.compose(&mut further, &fonts, &info, "12:00", 500);
             let boundary = (pinned_bottom * width * 4) as usize;
-            assert!(scrolled.data[..boundary] == further.data[..boundary], "file rows moved through the header (dark={dark})");
+            assert!(scrolled.data[..boundary] == further.data[..boundary], "file rows moved through the header ({screen:?}, dark={dark})");
             assert!(scrolled.data[boundary..] != further.data[boundary..], "the visible file rows should still scroll");
 
             app.bar.jump(false);
             let mut unmasked = Canvas::new(width, height);
             app.compose(&mut unmasked, &fonts, &info, "12:00", 500);
             let title_end = widgets::bar_bottom(&theme).round() as usize * width as usize * 4;
-            assert_ne!(further.data[..title_end], unmasked.data[..title_end], "title gradient is missing");
+            assert!(further.data[..title_end] != unmasked.data[..title_end], "title gradient is missing ({screen:?}, dark={dark})");
             assert!(further.data[title_end..] == unmasked.data[title_end..], "the gradient must leave the path and file list unchanged");
 
             let index = |row: u32| (row * width + width - 1) as usize;

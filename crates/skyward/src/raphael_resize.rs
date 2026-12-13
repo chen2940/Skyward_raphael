@@ -14,6 +14,8 @@ const CACHE: &str = "/cache";
 const JOURNAL: &str = ".skyward-raphael-gpt-v1";
 const MAGIC: &[u8; 8] = b"SKYRGPT1";
 const MAX_JOURNAL: u64 = 96 * 1024;
+const OEM_DATA_TYPE: u8 = 1 << 2;
+const STATIC_SWITCH: u8 = 1 << 3;
 
 struct Disk {
     path: PathBuf,
@@ -63,7 +65,8 @@ impl Disk {
 
 fn disks() -> Result<[Disk; 2]> {
     let data = Disk::from_partition("cust")?;
-    let os = Disk::from_partition("vendor")?;
+    // Boot stays on the OS LUN even when a custom layout moves Vendor to the Data LUN.
+    let os = Disk::from_partition("boot")?;
     ensure!(data.path != os.path, "Raphael data and original system must be on different UFS LUNs");
     Ok([data, os])
 }
@@ -80,14 +83,28 @@ fn verify_kernel(disks: &[Disk; 2], tables: &[Gpt; 2], profile: Profile) -> Resu
     Ok(())
 }
 
-fn wait_for_kernel(disks: &[Disk; 2], tables: &[Gpt; 2], profile: Profile) -> Result<()> {
+fn verify_static_kernel(disks: &[Disk; 2], tables: &[Gpt; 2]) -> Result<()> {
+    for (name, index) in [("cust", 0), ("userdata", 0), ("cache", 0), ("boot", 1)] {
+        ensure!(!tables[1 - index].contains(name)?, "duplicate GPT partition {name}");
+        disks[index].verify(&tables[index], name)?;
+    }
+    for name in ["system", "vendor"] {
+        let on_data = tables[0].contains(name)?;
+        ensure!(on_data != tables[1].contains(name)?, "missing or duplicate GPT partition {name}");
+        let index = usize::from(!on_data);
+        disks[index].verify(&tables[index], name)?;
+    }
+    Ok(())
+}
+
+fn wait_for_kernel(mut verify: impl FnMut() -> Result<()>) -> Result<()> {
     for _ in 0..25 {
-        if verify_kernel(disks, tables, profile).is_ok() {
+        if verify().is_ok() {
             return Ok(());
         }
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
-    verify_kernel(disks, tables, profile)
+    verify()
 }
 
 pub(crate) fn choices() -> Result<(Profile, [bool; 4])> {
@@ -125,15 +142,20 @@ fn with_cache<T>(action: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
 
 struct Journal {
     original: [Gpt; 2],
-    target: Profile,
+    target: Option<Profile>,
     dynamic: bool,
     reset_cust: bool,
+    oem_data_type: bool,
 }
 
 impl Journal {
     fn save(&self) -> Result<()> {
         let mut bytes = Vec::from(MAGIC.as_slice());
-        bytes.extend([u8::from(self.target.system), u8::from(self.target.cust), u8::from(self.dynamic) | (u8::from(self.reset_cust) << 1)]);
+        let flags = u8::from(self.dynamic) | (u8::from(self.reset_cust) << 1)
+            | if self.oem_data_type { OEM_DATA_TYPE } else { 0 }
+            | if self.target.is_none() { STATIC_SWITCH } else { 0 };
+        let (system, cust) = self.target.map_or((false, false), |target| (target.system, target.cust));
+        bytes.extend([u8::from(system), u8::from(cust), flags]);
         for table in &self.original {
             for backup in [false, true] {
                 let image = table.copy_bytes(backup);
@@ -161,7 +183,7 @@ impl Journal {
             Ok(bytes)
         })?;
         ensure!(bytes.len() >= 43 && bytes.len() as u64 <= MAX_JOURNAL && &bytes[..8] == MAGIC
-            && bytes[8..10].iter().all(|&byte| byte <= 1) && bytes[10] <= 3, "invalid Raphael GPT journal");
+            && bytes[8..10].iter().all(|&byte| byte <= 1) && bytes[10] <= 15, "invalid Raphael GPT journal");
         let (contents, hash) = bytes.split_at(bytes.len() - 32);
         ensure!(&Sha256::digest(contents)[..] == hash, "damaged Raphael GPT journal");
         let mut tail = &contents[11..];
@@ -185,9 +207,17 @@ impl Journal {
         let target = Profile { system: bytes[8] != 0, cust: bytes[9] != 0 };
         let dynamic = bytes[10] & 1 != 0;
         let reset_cust = bytes[10] & 2 != 0;
-        let previous = raphael_gpt::inspect(&original[0], &original[1])?;
-        ensure!(previous != target, "unexpected unchanged Raphael journal target");
-        Ok(Self { original, target, dynamic, reset_cust })
+        let oem_data_type = bytes[10] & OEM_DATA_TYPE != 0;
+        ensure!(!dynamic || !oem_data_type, "unexpected static userdata type in a dynamic GPT journal");
+        let target = if bytes[10] & STATIC_SWITCH != 0 {
+            ensure!(!dynamic && !target.system && !target.cust && oem_data_type, "invalid Raphael static switch journal");
+            None
+        } else {
+            let previous = raphael_gpt::inspect(&original[0], &original[1])?;
+            ensure!(previous != target, "unexpected unchanged Raphael journal target");
+            Some(target)
+        };
+        Ok(Self { original, target, dynamic, reset_cust, oem_data_type })
     }
 }
 
@@ -203,7 +233,12 @@ pub(crate) fn start(current: &skyward_config::DeviceConfig, dynamic: bool, chang
     let previous = raphael_gpt::inspect(&original[0], &original[1])?;
     verify_kernel(&disks, &original, previous)?;
     let target = previous.resize(changes)?;
-    let next = raphael_gpt::plan(&original[0], &original[1], target)?;
+    let mut next = raphael_gpt::plan(&original[0], &original[1], target)?;
+    let mut oem_data_type = false;
+    if !dynamic && let Some(corrected) = raphael_gpt::plan_static_switch(&next)? {
+        next = corrected;
+        oem_data_type = true;
+    }
     raphael_layout::target_header(dynamic, target.backings(&next)?)?;
     skyward_block::tools::find(if dynamic { "make_f2fs" } else { "mke2fs" })?;
     if standalone::present("metadata")? { skyward_block::tools::find("mke2fs")?; }
@@ -215,15 +250,37 @@ pub(crate) fn start(current: &skyward_config::DeviceConfig, dynamic: bool, chang
     let _claims = [cust?, data?, system?, vendor?];
     let confirmed = tables(&disks)?;
     ensure!(confirmed.iter().zip(&original).all(|(current, expected)| current.same(expected)), "Raphael GPT changed during preparation");
-    let journal = Journal { original, target, dynamic, reset_cust };
+    let journal = Journal { original, target: Some(target), dynamic, reset_cust, oem_data_type };
+    commit(&disks, &next, &journal, &target.write_order(), stage)
+}
+
+pub(crate) fn switch_to_static(current: &skyward_config::DeviceConfig, stage: impl FnMut(usize)) -> Result<()> {
+    let disks = disks()?;
+    let original = tables(&disks)?;
+    verify_static_kernel(&disks, &original)?;
+    let next = raphael_gpt::plan_static_switch(&original)?;
+    skyward_block::tools::find("mke2fs")?;
+    let reset_cust = raphael_layout::release(current)?;
+    let Some(next) = next else { return raphael_layout::initialize(false, reset_cust, stage); };
+    let claims = ["userdata", "system", "vendor"].map(|name| raphael_layout::claim(&standalone::device(name)?));
+    let [data, system, vendor] = claims;
+    let _claims = [data?, system?, vendor?];
+    let confirmed = tables(&disks)?;
+    ensure!(confirmed.iter().zip(&original).all(|(live, saved)| live.same(saved)), "Raphael GPT changed during preparation");
+    verify_static_kernel(&disks, &confirmed)?;
+    let journal = Journal { original, target: None, dynamic: false, reset_cust, oem_data_type: true };
+    commit(&disks, &next, &journal, &[0], stage)
+}
+
+fn commit(disks: &[Disk; 2], next: &[Gpt; 2], journal: &Journal, order: &[usize], mut stage: impl FnMut(usize)) -> Result<()> {
     let misc = bcb::misc();
     ensure!(!pending(&bcb::read(&misc)?), "another Raphael GPT operation is pending");
+    stage(3);
     journal.save()?;
     let request = bcb::Bcb { command: "boot-recovery".into(), args: vec![ARGUMENT.into()] };
     bcb::write(&misc, &request)?;
     ensure!(bcb::read(&misc)? == request, "pending GPT operation could not be verified in misc");
-    stage(3);
-    for index in target.write_order() {
+    for &index in order {
         if !next[index].same(&journal.original[index]) {
             next[index].write(&disks[index].open(true)?).context("commit GPT; restart Recovery to resume or restore the saved tables")?;
         }
@@ -235,19 +292,23 @@ pub(crate) fn start(current: &skyward_config::DeviceConfig, dynamic: bool, chang
 pub(crate) fn resume() -> Result<bool> {
     let disks = disks()?;
     let journal = Journal::load(&disks)?;
+    let Some(target) = journal.target else { return resume_static_switch(&disks, &journal); };
     let previous = raphael_gpt::inspect(&journal.original[0], &journal.original[1])?;
-    let next = raphael_gpt::plan(&journal.original[0], &journal.original[1], journal.target)?;
+    let mut next = raphael_gpt::plan(&journal.original[0], &journal.original[1], target)?;
+    if journal.oem_data_type {
+        next = raphael_gpt::plan_static_switch(&next)?.context("could not reproduce saved Raphael userdata type change")?;
+    }
     let files = [disks[0].open(false)?, disks[1].open(false)?];
     let state = raphael_gpt::transaction_state([&files[0], &files[1]], &journal.original, &next)?;
     if state == TransactionState::Target {
-        wait_for_kernel(&disks, &next, journal.target)?;
+        wait_for_kernel(|| verify_kernel(&disks, &next, target))?;
         skyward_sys::kmsg("Raphael GPT: verified new kernel boundaries; initializing target partitions")?;
-        raphael_layout::initialize(journal.dynamic, journal.reset_cust || previous.cust != journal.target.cust, |_| {})?;
+        raphael_layout::initialize(journal.dynamic, journal.reset_cust || previous.cust != target.cust, |_| {})?;
         skyward_sys::kmsg("Raphael GPT: finished initialization; keeping the prior GPT copies in cache")?;
         return Ok(false);
     }
     if state == TransactionState::Original {
-        wait_for_kernel(&disks, &journal.original, previous)?;
+        wait_for_kernel(|| verify_kernel(&disks, &journal.original, previous))?;
         skyward_sys::kmsg("Raphael GPT: operation not committed; original layout verified")?;
         return Ok(false);
     }
@@ -257,4 +318,30 @@ pub(crate) fn resume() -> Result<bool> {
     skyward_sys::kmsg("Raphael GPT: interrupted commit; restored original GPT, restarting Recovery")?;
     skyward_sys::power(Power::Recovery)?;
     Ok(true)
+}
+
+fn resume_static_switch(disks: &[Disk; 2], journal: &Journal) -> Result<bool> {
+    let next = raphael_gpt::plan_static_switch(&journal.original)?.context("missing saved Raphael userdata type change")?;
+    let files = [disks[0].open(false)?, disks[1].open(false)?];
+    // This transaction never writes the OS LUN; require it to be intact before doing any further work.
+    ensure!(Gpt::read(&files[1], disks[1].sector, disks[1].bytes)?.same(&journal.original[1]), "Raphael OS GPT changed during the static switch");
+    match raphael_gpt::transaction_state([&files[0], &files[1]], &journal.original, &next)? {
+        TransactionState::Target => {
+            wait_for_kernel(|| verify_static_kernel(disks, &next))?;
+            skyward_sys::kmsg("Raphael GPT: verified OEM userdata type; initializing static layout")?;
+            raphael_layout::initialize(false, journal.reset_cust, |_| {})?;
+            Ok(false)
+        }
+        TransactionState::Original => {
+            wait_for_kernel(|| verify_static_kernel(disks, &journal.original))?;
+            skyward_sys::kmsg("Raphael GPT: static switch not committed; original GPT verified")?;
+            Ok(false)
+        }
+        TransactionState::Interrupted => {
+            journal.original[0].write(&disks[0].open(true)?)?;
+            skyward_sys::kmsg("Raphael GPT: interrupted static switch; restored original Data GPT")?;
+            skyward_sys::power(Power::Recovery)?;
+            Ok(true)
+        }
+    }
 }

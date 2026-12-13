@@ -20,7 +20,7 @@ use crate::package::{self, Package, RetrofitScript};
 #[cfg(feature = "ab")]
 use crate::package::{Build, Phone, Update};
 use crate::script::{self, Bar, Request};
-use crate::script_stage::{ExecutableStage, InstallScratch};
+use crate::script_stage::{ExecutableStage, InstallScratch, RecoveryShell};
 use crate::signature::{self, Verdict};
 use crate::{Command, Event, Failure, Options, Outcome, RaphaelSystem, Refusal, Stage, SCRIPT_LOG};
 #[cfg(feature = "ab")]
@@ -66,6 +66,7 @@ const RETRY: &str = "retry";
 /// here, and look for programs where those recoveries keep them.
 const SBIN_SHELL: &str = "/sbin/sh";
 const SHELL: &str = "/system/bin/sh";
+const WIDE_SHELL: &str = "/system/bin/bash";
 const SCRIPT_PATH: &str = "/sbin:/system/bin:/system/xbin";
 
 /// How long what an install script leaves running may keep its output open
@@ -95,7 +96,10 @@ impl Installer {
     /// Install the file at `path`, from a thread of its own; `detach` and
     /// `options` as for [`Installer::start`].
     pub fn open(path: PathBuf, detach: Detach, options: Options) -> Result<Installer> {
-        Installer::spawn(Origin::File, detach, options, move |ctx| run_file(ctx, &path))
+        Installer::spawn(Origin::File, detach, options, move |ctx| {
+            ctx.source_path = Some(path.clone());
+            run_file(ctx, &path)
+        })
     }
 
     /// Install the package the system asked for, from a thread of its own,
@@ -131,7 +135,7 @@ impl Installer {
         let write_guard = Arc::new(Mutex::new(None));
         let guard = write_guard.clone();
         let worker = Worker::start("installer", move |events| {
-            let mut ctx = Context { events, commands: command_rx, shared: theirs, detach: Some(detach), options, origin, write_guard: guard };
+            let mut ctx = Context { events, commands: command_rx, shared: theirs, detach: Some(detach), options, origin, write_guard: guard, source_path: None };
             let outcome = work(&mut ctx);
             let _ = kmsg(&format!("install: {outcome:?}"));
             ctx.send(Event::Finished(outcome));
@@ -206,6 +210,7 @@ struct Context {
     options: Options,
     write_guard: Arc<Mutex<Option<Box<dyn Send>>>>,
     origin: Origin,
+    source_path: Option<PathBuf>,
 }
 
 impl Context {
@@ -475,13 +480,22 @@ fn install<S>(ctx: &mut Context, _mount: &Mount<S>, size: u64, file_name: Option
         }))),
         Package::Image(image) => flash_image(ctx, &image, file_name),
         Package::Script => {
-            let (dynamic, script) = if retrofit || ctx.options.check_raphael_static.is_some() {
+            let raphael = ctx.options.raphael_ota_keys;
+            if raphael {
                 let file = File::open(fuse::PACKAGE).context("open the script package")?;
-                package::raphael_script(BufReader::with_capacity(1 << 16, file))?
+                let requirements = package::raphael_script_requirements(BufReader::with_capacity(1 << 16, file))?;
+                ensure!(!requirements.raw_disk_restore,
+                    "this ZIP writes a raw GPT to a whole UFS disk; use Raphael Partition Management to restore a supported layout instead");
+                ensure!(!requirements.twrp || script_tool_exists("twrp"),
+                    "the package requires the twrp command before checking partition layout; use the recovery specified by the package author or a Skyward-compatible ZIP");
+            }
+            let hints = if retrofit || ctx.options.check_raphael_static.is_some() {
+                let file = File::open(fuse::PACKAGE).context("open the script package")?;
+                package::raphael_script(BufReader::with_capacity(1 << 16, file))
             } else {
-                (false, RetrofitScript::Ordinary)
+                Ok((false, RetrofitScript::Ordinary))
             };
-            run_script(ctx, dynamic, script)
+            run_script(ctx, hints)
         }
         #[cfg(feature = "ab")]
         Package::System(contents) => install_system(ctx, &contents),
@@ -1016,6 +1030,9 @@ fn flash_raphael_image(ctx: &mut Context, image: &Image, dynamic: bool, named: O
             write_raphael_logical(ctx, &metadata, &devices, &partition, &mut file, layout)?;
         }
         RaphaelImageDestination::Physical { path, number, .. } => {
+            if let Some(prepare) = ctx.options.prepare_raphael_physical {
+                prepare(&partition, number, ctx.source_path.as_deref())?;
+            }
             ensure_no_raphael_holders(number)?;
             write_unmounted(ctx, &mut file, layout, &[path], partition != "persist")?;
         }
@@ -1187,9 +1204,27 @@ fn write_unmounted<R: Read + io::Seek>(ctx: &Context, file: &mut R, layout: &Lay
 /// user agrees, or at once where the system asked for it, as Android's
 /// recovery runs one, among what the recoveries such scripts are written
 /// for give them: their shell at /sbin and the phone's block devices.
-fn run_script(ctx: &mut Context, dynamic: bool, script: RetrofitScript) -> Result<Done> {
-    ensure!(!matches!(script, RetrofitScript::LegacyCustResize),
-        "this legacy CUST ZIP rewrites fixed GPT slots; use Partition Management > CUST expansion or restore instead (requires erasing Data)");
+fn external_script_source(origin: Origin, source: Option<&Path>) -> bool {
+    match origin {
+        Origin::Computer => true,
+        Origin::File => {
+            let usb = Path::new("/mnt/usb");
+            source.and_then(|path| path.canonicalize().ok()).is_some_and(|path| path.starts_with(usb))
+                && skyward_block::mount::is_mount_point(usb).unwrap_or(false)
+        }
+        Origin::Asked { .. } => false,
+    }
+}
+
+fn script_tool_exists(tool: &str) -> bool {
+    SCRIPT_PATH.split(':').any(|directory| {
+        fs::metadata(Path::new(directory).join(tool)).is_ok_and(|metadata| {
+            metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+        })
+    })
+}
+
+fn run_script(ctx: &mut Context, hints: Result<(bool, RetrofitScript)>) -> Result<Done> {
     if let Some(refusal) = short_of_charge(ctx.origin)? {
         return Ok(Done::Decided(Outcome::Refused(refusal)));
     }
@@ -1199,7 +1234,9 @@ fn run_script(ctx: &mut Context, dynamic: bool, script: RetrofitScript) -> Resul
     }
     // A script may write over any partition, so whoever is at the screen
     // agrees to it first; the system agreed to what it asked for.
-    let cust_pool = matches!(script, RetrofitScript::CustPool(_));
+    let dynamic = hints.as_ref().is_ok_and(|(dynamic, _)| *dynamic);
+    let cust_pool = matches!(&hints, Ok((_, RetrofitScript::CustPool(_))));
+    let external = external_script_source(ctx.origin, ctx.source_path.as_deref());
     if cust_pool || !matches!(ctx.origin, Origin::Asked { .. }) {
         ctx.send(Event::Script { dynamic, cust_pool });
         match ctx.commands.recv() {
@@ -1208,9 +1245,28 @@ fn run_script(ctx: &mut Context, dynamic: bool, script: RetrofitScript) -> Resul
             Ok(other) => bail!("a script waiting to be agreed to was told {other:?}"),
         }
     }
+    let (_, script) = hints?;
+    ensure!(!matches!(script, RetrofitScript::LegacyCustResize),
+        "this ZIP rewrites GPT; use Partition Management to change the partition layout");
     if cust_pool {
         ensure!(ctx.options.prepare_raphael_cust_pool.is_some(), "switch to the Raphael dynamic partition mode before installing this CUST pool ROM");
     }
+    let legacy_pool = match &script {
+        RetrofitScript::Static(required) => {
+            let capacities = ctx.options.check_raphael_static
+                .context("switch to the Raphael static partition layout before installing this ROM")?()?;
+            package::check_raphael_static(*required, capacities)?;
+            None
+        }
+        RetrofitScript::Dynamic(plan) => {
+            let pool = crate::RaphaelLegacyPool { group: plan.group.clone(), limit: plan.limit,
+                partitions: plan.partitions.clone(), cust_bytes: plan.cust_bytes };
+            ctx.options.check_raphael_legacy_ota
+                .context("switch to the Raphael dynamic partition layout before installing this ROM")?(&pool)?;
+            Some(pool)
+        }
+        _ => None,
+    };
     #[cfg(feature = "ab")]
     let slot = skyward_vab::current_slot()?;
     #[cfg(not(feature = "ab"))]
@@ -1240,11 +1296,10 @@ fn run_script(ctx: &mut Context, dynamic: bool, script: RetrofitScript) -> Resul
                 prepare(template).context("prepare Raphael system/vendor/cust LP backing devices")?;
                 None
             }
-            RetrofitScript::Dynamic(ref plan) => {
+            RetrofitScript::Dynamic(_) => {
                 detach_system(ctx)?;
                 let prepare = ctx.options.prepare_raphael_legacy_ota.context("no Raphael dynamic OTA handler")?;
-                prepare(&crate::RaphaelLegacyPool { group: plan.group.clone(), limit: plan.limit,
-                    partitions: plan.partitions.clone(), cust_bytes: plan.cust_bytes })
+                prepare(legacy_pool.as_ref().context("no preflight plan for the Raphael dynamic OTA")?)
                     .context("prepare the Raphael system/vendor pool for the dynamic installer")?;
                 None
             }
@@ -1263,7 +1318,13 @@ fn run_script(ctx: &mut Context, dynamic: bool, script: RetrofitScript) -> Resul
     let (code, wipe_cache) = match slot {
         #[cfg(feature = "ab")]
         Some(slot) => run_slotted_script(ctx, slot)?,
-        _ => run_binary(ctx, true, system, matches!(script, RetrofitScript::Magisk), scratch.as_ref())?,
+        _ => {
+            let magisk = matches!(script, RetrofitScript::Magisk);
+            if external && !magisk && let Some(prepare) = ctx.options.prepare_external_raphael_script {
+                prepare().context("release empty Recovery staging for the external installer")?;
+            }
+            run_binary(ctx, true, system, magisk, scratch.as_ref(), ctx.options.raphael_ota_keys && !magisk)?
+        }
     };
     Ok(Done::Script { code, wipe_cache })
 }
@@ -1283,7 +1344,7 @@ fn run_slotted_script(ctx: &mut Context, slot: Slot) -> Result<(i32, bool)> {
         }
     };
     let mounted = skyward_block::mount::mount_ids()?;
-    let ran = run_binary(ctx, false, None, false, None);
+    let ran = run_binary(ctx, false, None, false, None, false);
     if let Err(e) = clean_up(&mounted, &mapped) {
         let _ = kmsg(&format!("install: not all the script left behind was taken away: {e:#}"));
     }
@@ -1347,14 +1408,23 @@ impl Drop for Group {
 /// keep all it asks for and writes in the log, and give how it ended and
 /// whether it asked for the cache partition to be erased after. What it
 /// leaves running is ended with it.
-fn run_binary(ctx: &Context, private_mounts: bool, system: Option<RaphaelSystem>, magisk: bool, scratch: Option<&InstallScratch>) -> Result<(i32, bool)> {
+fn run_binary(ctx: &Context, private_mounts: bool, system: Option<RaphaelSystem>, magisk: bool, scratch: Option<&InstallScratch>, wide_sh: bool) -> Result<(i32, bool)> {
     let system = system.map(|system| -> Result<_> {
         let logical = CString::new(system.logical.as_os_str().as_encoded_bytes())?;
         let backing = CString::new(system.backing.as_os_str().as_encoded_bytes())?;
         Ok((logical, backing))
     }).transpose()?;
     let mut log = File::create(SCRIPT_LOG).with_context(|| format!("create {SCRIPT_LOG}"))?;
-    ensure!((!magisk && scratch.is_none()) || private_mounts, "legacy installer staging requires a private mount namespace");
+    ensure!((!magisk && scratch.is_none() && !wide_sh) || private_mounts, "legacy installer staging requires a private mount namespace");
+    let shell = if wide_sh {
+        // Bash invoked as sh enters POSIX mode. Binding the interpreter also
+        // covers nested scripts without changing their shebangs or arguments.
+        let shell = RecoveryShell::prepare(Path::new(WIDE_SHELL), Path::new(SHELL), Path::new(SBIN_SHELL))?;
+        writeln!(log, "[installer-only recovery sh: POSIX Bash with wide integer comparisons]")?;
+        Some(shell)
+    } else {
+        None
+    };
     let stage = if magisk {
         let mounted = |name: &'static str| -> Result<Option<&'static Path>> {
             let path = Path::new(name);
@@ -1372,6 +1442,9 @@ fn run_binary(ctx: &Context, private_mounts: bool, system: Option<RaphaelSystem>
     let fd = requests_write.as_raw_fd();
     let scratch_mount = scratch.map(InstallScratch::mount);
     let mut command = std::process::Command::new(BINARY);
+    if wide_sh {
+        command.env("SHELL", SHELL).env_remove("BASH_ENV").env_remove("ENV");
+    }
     command.args([API_VERSION, &fd.to_string(), fuse::PACKAGE]);
     // A script started again after a restart cut it off is told so, as
     // Android's own recovery tells it, to pick up where it was.
@@ -1411,6 +1484,9 @@ fn run_binary(ctx: &Context, private_mounts: bool, system: Option<RaphaelSystem>
                     std::ptr::null(),
                 ) == -1 {
                     return Err(io::Error::last_os_error());
+                }
+                if let Some(shell) = &shell {
+                    shell.enter()?;
                 }
                 // Magisk finds system through the unsuffixed by-name links.
                 // Bind over their common target inside this namespace only.
@@ -1598,33 +1674,33 @@ mod tests {
 
         let (events, told) = skyward_sys::worker::telling()?;
         let (_send, commands) = mpsc::channel();
-        let ctx = Context { events, commands, shared: Arc::new(Shared::default()), detach: None, options: Options::default(), origin: Origin::File, write_guard: Arc::default() };
+        let ctx = Context { events, commands, shared: Arc::new(Shared::default()), detach: None, options: Options::default(), origin: Origin::File, write_guard: Arc::default(), source_path: None };
         let write_script = |script| -> Result<()> {
             fs::write(BINARY, script)?;
             fs::set_permissions(BINARY, fs::Permissions::from_mode(0o755))?;
             Ok(())
         };
         write_script("#!/system/bin/sh\nmkdir -p /data/adb || exit 10\ncp /system/bin/toybox /data/adb/toybox || exit 11\nexec /data/adb/toybox true\n")?;
-        assert_eq!(run_binary(&ctx, true, None, false, None)?, (126, false));
+        assert_eq!(run_binary(&ctx, true, None, false, None, false)?, (126, false));
         assert!(!fs::read_to_string(SCRIPT_LOG)?.contains("installer-only executable view"));
 
         fs::copy("/system/bin/toybox", "/data/toybox")?;
         write_script("#!/system/bin/sh\n[ \"$KEEPFORCEENCRYPT\" = true ] || exit 12\n/data/adb/toybox true || exit 13\n/data/toybox true\n[ \"$?\" -eq 126 ]\n")?;
-        assert_eq!(run_binary(&ctx, true, None, true, None)?, (0, false));
+        assert_eq!(run_binary(&ctx, true, None, true, None, false)?, (0, false));
         assert!(fs::read_to_string(SCRIPT_LOG)?.contains("[installer-only executable view: /data/adb]"));
         assert_eq!(std::process::Command::new("/data/adb/toybox").arg("true").status().unwrap_err().raw_os_error(), Some(libc::EACCES));
 
         assert_eq!(unsafe { libc::mount(null(), c"/data".as_ptr(), null(), libc::MS_REMOUNT | libc::MS_RDONLY | noexec, null()) }, 0);
         assert!(!Path::new("/cache/data_adb").exists());
         write_script("#!/system/bin/sh\n[ \"$KEEPFORCEENCRYPT\" = true ] || exit 14\ncp /system/bin/toybox /cache/data_adb/toybox || exit 15\nexec /cache/data_adb/toybox true\n")?;
-        let cache_outcome = run_binary(&ctx, true, None, true, None)?;
+        let cache_outcome = run_binary(&ctx, true, None, true, None, false)?;
         let cache_log = fs::read_to_string(SCRIPT_LOG)?;
         assert_eq!(cache_outcome, (0, false), "{cache_log}");
         assert!(cache_log.contains("[installer-only executable view: /cache/data_adb]"));
         assert_eq!(std::process::Command::new("/cache/data_adb/toybox").arg("true").status().unwrap_err().raw_os_error(), Some(libc::EACCES));
 
         mount_fixture(c"/data", c"tmpfs", noexec)?;
-        assert_eq!(run_binary(&ctx, true, None, true, None)?, (0, false));
+        assert_eq!(run_binary(&ctx, true, None, true, None, false)?, (0, false));
         assert!(fs::read_to_string(SCRIPT_LOG)?.contains("[installer-only executable view: /cache/data_adb]"));
         assert!(!Path::new("/data/adb").exists());
         assert!(told.take().contains(&Event::Running));

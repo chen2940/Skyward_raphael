@@ -6,6 +6,8 @@
 
 Skyward 是使用 Rust 编写的 recovery，从零开始编写。
 
+Redmi K20 Pro（Raphael）只提供一个 Skyward 版本。同一个镜像自动适配设备当前的分区布局，不需要选包，也不会在安装 Skyward 时转换布局。参见 [OTA 发布规范](docs/raphael-ota.zh-CN.md)。
+
 <p align="center">
   <img src="assets/home.png" width="30%" alt="首页">
   <img src="assets/settings-dark.png" width="30%" alt="深色模式下的设置">

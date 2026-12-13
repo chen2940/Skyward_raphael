@@ -22,6 +22,10 @@ use zip::ZipArchive;
 mod raphael;
 #[cfg(any(target_os = "android", test))]
 pub(crate) use raphael::RetrofitScript;
+#[cfg(target_os = "android")]
+pub(crate) use raphael::check_static as check_raphael_static;
+#[cfg(any(target_os = "android", test))]
+pub(crate) use raphael::ScriptRequirements;
 
 #[cfg(any(feature = "ab", test))]
 const PAYLOAD: &str = "payload.bin";
@@ -35,6 +39,11 @@ pub const UPDATE_BINARY: &str = "META-INF/com/google/android/update-binary";
 const UPDATER_SCRIPT: &str = "META-INF/com/google/android/updater-script";
 #[cfg(any(target_os = "android", test))]
 const MAX_UPDATER_SCRIPT: u64 = 1 << 20;
+
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn raphael_script_requirements<R: Read + Seek>(file: R) -> Result<ScriptRequirements> {
+    raphael::script_requirements(&mut open_zip(file).context("read the installer ZIP directory")?)
+}
 
 #[cfg(test)]
 pub(crate) fn retrofit_script<R: Read + Seek>(file: R) -> Result<RetrofitScript> {

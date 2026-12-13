@@ -11,6 +11,7 @@ const TEST154: &str = "4bf9079c29a2c3284d5e6d9a4a7c94e7f0635aa5859f176930e62b6dd
 const DISPLAY: &str = "Skyward for Raphael 0.5.2.raphael.test154 (ramdisk 1)";
 const VALIDATED_TEST154: &str = "57c723b049168af1d49eafaf127e085f781c2b151c3e65b4d37fe7d74ad1e576";
 const TEST155_VERSION: &str = "0.5.2.raphael.test155";
+const RELEASE_BASE: &str = "b59efb4de61eba534c37616fe2eb43f102721a8f00153bb6a842f225c2a150dd";
 const TEST155_UBUNTU_FIX: &str = "17626c4359799883b7b440a1780cf35a3b73895daf43a2addd83f495608b4f66";
 const ICE_KERNEL: &str = "a2409a4613b8792a6642c8bd153257bbd185e9749f57eec6794c1b214ad6bedc";
 const JAIL: &str = "system/bin/skyward-aera-browser-jail";
@@ -43,6 +44,51 @@ pub(super) fn pack_test155(reference: &Path, binary: &Path, out: &Path) -> Resul
     repack(reference, VALIDATED_TEST154, true, out, |rd| set_release(rd, DISPLAY, TEST155_VERSION, binary))
 }
 
+pub(super) fn pack_release(reference: &Path, binary: &Path, jail: &Path, version: &str, out: &Path) -> Result<()> {
+    ensure!(!version.is_empty() && version.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'.'),
+        "invalid Raphael release version");
+    let binary = recovery_binary(binary, version)?;
+    let jail = fs::read(jail).context("read the built AERA browser launcher")?;
+    ensure!(is_arm64_elf(&jail), "expected an ARM64 AERA launcher");
+    let (reference, mut image) = read_reference(reference, RELEASE_BASE)?;
+    let mut rd = Ramdisk::decode(&image.ramdisk)?;
+    for path in ["prop.default", skyward_config::ramdisk::RECOVERY, skyward_config::ramdisk::CONFIG, JAIL] {
+        ensure!(rd.entries.iter().filter(|entry| entry.name == path).count() == 1,
+            "expected exactly one ramdisk entry for {path}");
+    }
+    set_release(&mut rd, "Skyward for Raphael 0.5.2.raphael.test156", version, binary)?;
+    let config = rd.find(skyward_config::ramdisk::CONFIG).context("missing Raphael device profile")?;
+    let config = with_raphael_standby(std::str::from_utf8(&config.data)?)?;
+    rd.replace(skyward_config::ramdisk::CONFIG, config.into_bytes())?;
+    rd.replace(JAIL, jail)?;
+    image.ramdisk = rd.encode_lzma_compact()?;
+    write_image(&reference, &image, out)?;
+    let packed = Ramdisk::decode(&BootImage::read_recovery(out)?.ramdisk)?;
+    verify_entries(&rd, &packed)
+}
+
+fn verify_entries(expected: &Ramdisk, actual: &Ramdisk) -> Result<()> {
+    ensure!(expected.entries.len() == actual.entries.len(), "unexpected number of entries in the release ramdisk");
+    for (expected, actual) in expected.entries.iter().zip(&actual.entries) {
+        ensure!(expected == actual, "release ramdisk entry differs: expected {}, got {}", expected.name, actual.name);
+    }
+    Ok(())
+}
+
+fn with_raphael_standby(config: &str) -> Result<String> {
+    let mut config: toml::Table = toml::from_str(config).context("parse the pinned Raphael device profile")?;
+    let display = config.get_mut("display").and_then(toml::Value::as_table_mut).context("missing display settings")?;
+    ensure!(display.get("keep_kms_active").and_then(toml::Value::as_bool) == Some(true),
+        "expected the pinned Raphael display workaround");
+    let source = skyward_config::DeviceConfig::parse(include_str!("../../../devices/local/raphael-dynamic.toml"))?;
+    display.insert("suspend_with_kms_active".into(), toml::Value::Boolean(source.display.suspend_with_kms_active));
+    let config = toml::to_string(&config)?;
+    let parsed = skyward_config::DeviceConfig::parse(&config)?;
+    ensure!(parsed.raphael_dual_layout && parsed.display.can_suspend(true, true, false),
+        "expected a dual-layout Raphael profile with standby enabled");
+    Ok(config)
+}
+
 pub(super) fn pack_ice_release(reference: &Path, binary: &Path, artifacts: &Path, version: &str, out: &Path) -> Result<()> {
     let binary = recovery_binary(binary, version)?;
     let (bytes, mut image) = read_reference(reference, TEST155_UBUNTU_FIX)?;
@@ -57,9 +103,13 @@ pub(super) fn pack_ice_release(reference: &Path, binary: &Path, artifacts: &Path
 
 fn recovery_binary(binary: &Path, version: &str) -> Result<Vec<u8>> {
     let binary = fs::read(binary).context("read the built Raphael Recovery binary")?;
-    ensure!(binary.starts_with(b"\x7fELF\x02\x01\x01") && binary.get(18..20) == Some(&[0xb7, 0]), "expected a little-endian ARM64 Recovery executable");
+    ensure!(is_arm64_elf(&binary), "expected a little-endian ARM64 Recovery executable");
     ensure!(binary.windows(version.len()).any(|part| part == version.as_bytes()), "Recovery binary was not built with {version}");
     Ok(binary)
+}
+
+fn is_arm64_elf(binary: &[u8]) -> bool {
+    binary.starts_with(b"\x7fELF\x02\x01\x01") && binary.get(18..20) == Some(&[0xb7, 0])
 }
 
 fn set_release(rd: &mut Ramdisk, previous: &str, version: &str, binary: Vec<u8>) -> Result<()> {
@@ -147,6 +197,20 @@ fn recovery_properties(props: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn release_enables_standby_without_replacing_the_pinned_profile() -> Result<()> {
+        let profile = format!("raphael_dual_layout = true\n{}", include_str!("../../../devices/local/raphael-dynamic.toml"));
+        let mut original: toml::Table = toml::from_str(&profile)?;
+        original.get_mut("display").unwrap().as_table_mut().unwrap().remove("suspend_with_kms_active");
+        let profile = toml::to_string(&original)?;
+        let mut updated: toml::Table = toml::from_str(&with_raphael_standby(&profile)?)?;
+        assert_eq!(updated.get_mut("display").unwrap().as_table_mut().unwrap().remove("suspend_with_kms_active"),
+            Some(toml::Value::Boolean(true)));
+        assert_eq!(updated, original);
+        assert!(with_raphael_standby(&profile.replace("keep_kms_active = true", "keep_kms_active = false")).is_err());
+        Ok(())
+    }
 
     #[test]
     fn test155_replaces_only_the_verified_display_property() -> Result<()> {

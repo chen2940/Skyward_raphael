@@ -59,6 +59,50 @@ fn read<R: Read + Seek>(zip: &mut ZipArchive<R>, name: &str, limit: u64) -> Resu
     Ok(bytes)
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct ScriptRequirements {
+    pub(crate) twrp: bool,
+    pub(crate) raw_disk_restore: bool,
+}
+
+pub(super) fn script_requirements<R: Read + Seek>(zip: &mut ZipArchive<R>) -> Result<ScriptRequirements> {
+    const LIMIT: u64 = 64 << 10;
+    let binary = zip.by_name(super::UPDATE_BINARY)?;
+    if binary.size() > LIMIT || !binary.is_file() || binary.is_symlink() {
+        return Ok(ScriptRequirements::default());
+    }
+    drop(binary);
+    let bytes = read(zip, super::UPDATE_BINARY, LIMIT)?;
+    let Ok(script) = std::str::from_utf8(&bytes) else { return Ok(ScriptRequirements::default()) };
+    if !script.starts_with("#!") {
+        return Ok(ScriptRequirements::default());
+    }
+    let twrp = script.lines().any(|line| {
+        let line = line.trim();
+        line.starts_with("command -v twrp >/dev/null || fail ")
+            || line.starts_with("command -v twrp >/dev/null 2>&1 || fail ")
+    });
+    // These files have .gz names, but contain raw GPT sectors. Only match
+    // literal whole-LUN redirection of a matching raw GPT payload.
+    let mut raw_disk_restore = false;
+    for line in script.lines() {
+        let Some((input, target)) = line.trim().split_once('>') else { continue };
+        let Some(path) = input.trim().strip_prefix("cat /tmp/") else { continue };
+        if !matches!(target.trim(), "/dev/block/sda" | "/dev/block/sde")
+            || path.is_empty() || path.contains(['/', '\\']) || !path.as_bytes().iter().all(|&b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) {
+            continue;
+        }
+        if let Ok(mut payload) = zip.by_name(path) {
+            let mut prefix = [0; 4104];
+            if payload.is_file() && !payload.is_symlink() && payload.size() >= prefix.len() as u64 {
+                payload.read_exact(&mut prefix)?;
+                raw_disk_restore |= [512, 4096].into_iter().any(|offset| &prefix[offset..offset + 8] == b"EFI PART");
+            }
+        }
+    }
+    Ok(ScriptRequirements { twrp, raw_disk_restore })
+}
+
 pub(super) fn cust_pool<R: Read + Seek>(zip: &mut ZipArchive<R>) -> Result<Option<Metadata>> {
     const TEMPLATE: &str = "unsparse_super_empty.img";
     if zip.index_for_name(OP_LIST).is_none() || zip.index_for_name(TEMPLATE).is_none() || zip.index_for_name(UPDATER_SCRIPT).is_none() {
@@ -180,7 +224,7 @@ fn dynamic(bytes: &[u8]) -> Result<Dynamic> {
     let ["add_group", group, limit] = header.as_slice() else { bail!("expected a single Raphael dynamic group") };
     ensure!(matches!(*group, "raphael_dynamic_partitions" | "qti_dynamic_partitions"), "unrecognized Raphael dynamic group {group}");
     let limit: u64 = limit.parse().context("invalid Raphael dynamic group capacity")?;
-    ensure!(limit > 0 && limit.is_multiple_of(BLOCK) && limit <= raphael::EXPANDED_CAPACITIES.iter().sum(),
+    ensure!(limit > 0 && limit.is_multiple_of(BLOCK),
         "invalid Raphael dynamic group capacity {limit}");
     let mut added = Vec::new();
     let mut partitions = Vec::new();
@@ -210,41 +254,25 @@ fn dynamic(bytes: &[u8]) -> Result<Dynamic> {
 
 #[cfg(test)]
 impl Dynamic {
-    fn check_allocation(&self, mut planned: Metadata) -> Result<Metadata> {
-        planned.groups = vec![Group { name: self.group.clone(), maximum_size: self.limit }];
-        planned.partitions.clear();
-        for (name, size) in &self.partitions {
-            planned.partitions.push(Partition { name: name.clone(), attributes: ATTR_READONLY, group: 0, extents: Vec::new() });
-            planned.resize(name, *size).with_context(|| format!("Raphael logical {name}: need {size} bytes on this layout"))?;
-        }
-        Ok(planned)
+    fn check_allocation(&self, current: Metadata) -> Result<Metadata> {
+        raphael::allocate_full_ota(current, &self.group, self.limit, &self.partitions)
     }
 
     pub(crate) fn check(&self, current: Metadata, capacities: [u64; 2]) -> Result<()> {
-        let bootstrap = raphael::is_empty_layout(&current, capacities);
-        if !bootstrap {
-            raphael::validate(&current, capacities)?;
-        }
-        ensure!(current.geometry.metadata_slot_count == 2 && u64::from(current.geometry.logical_block_size) == BLOCK
-            && current.damaged.is_empty(), "unexpected or damaged Raphael LP geometry");
-        let planned = match capacities {
-            raphael::LEGACY_CAPACITIES => {
-                ensure!(raphael::legacy_backing_sizes(&current), "unrecognized Raphael legacy logical partition table");
-                current
-            }
-            raphael::EXPANDED_CAPACITIES => raphael::expand_legacy_backing_sizes(&current, capacities)?.unwrap_or(current),
-            _ => bail!("unsupported Raphael backing capacities: system {} bytes, vendor {} bytes", capacities[0], capacities[1]),
+        let planned = if capacities == raphael::EXPANDED_CAPACITIES {
+            raphael::expand_legacy_backing_sizes(&current, capacities)?.unwrap_or(current)
+        } else {
+            current
         };
-        raphael::validate(&self.check_allocation(planned)?, capacities)
+        raphael::check_legacy_ota_allocation(&planned, capacities, &self.group, self.limit, &self.partitions)
     }
 }
 
-#[cfg(test)]
-fn check_static(required: [u64; 2], capacities: [u64; 2]) -> Result<()> {
-    ensure!(matches!(capacities, raphael::LEGACY_CAPACITIES | raphael::EXPANDED_CAPACITIES),
-        "unsupported Raphael backing capacities: system {} bytes, vendor {} bytes", capacities[0], capacities[1]);
+pub(crate) fn check_static(required: [u64; 2], capacities: [u64; 2]) -> Result<()> {
     for ((name, required), capacity) in ["system", "vendor"].into_iter().zip(required).zip(capacities) {
-        ensure!(required <= capacity, "Raphael physical {name}: ZIP addresses {required} bytes, device has only {capacity} bytes");
+        ensure!(required <= capacity,
+            "Raphael physical {name}: ZIP needs {required} bytes, partition has {capacity} bytes (short by {} bytes)",
+            required.saturating_sub(capacity));
     }
     Ok(())
 }
@@ -291,6 +319,77 @@ fn transfer<R: Read + Seek>(zip: &mut ZipArchive<R>, path: &str) -> Result<u64> 
 mod tests {
     use super::*;
     use skyward_lp::{BlockDevice, Extent, Geometry};
+
+    #[test]
+    fn shell_requirements_distinguish_real_gpt_payloads_and_required_commands() -> Result<()> {
+        use std::io::{Cursor, Write};
+        use zip::write::SimpleFileOptions;
+
+        let inspect = |script: &str, payload: &[u8]| -> Result<ScriptRequirements> {
+            let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            zip.start_file(super::super::UPDATE_BINARY, SimpleFileOptions::default())?;
+            zip.write_all(script.as_bytes())?;
+            zip.start_file("disk.img.gz", SimpleFileOptions::default())?;
+            zip.write_all(payload)?;
+            super::super::raphael_script_requirements(zip.finish()?)
+        };
+        let mut raw = vec![0; 8192];
+        for offset in [512, 4096] {
+            raw.fill(0);
+            raw[offset..offset + 8].copy_from_slice(b"EFI PART");
+            assert!(inspect("#!/sbin/sh\ncat /tmp/disk.img.gz > /dev/block/sda\n", &raw)?.raw_disk_restore);
+        }
+        assert!(!inspect("#!/sbin/sh\ncat /tmp/disk.img.gz >/dev/block/sda31\n", &raw)?.raw_disk_restore);
+        assert!(!inspect("#!/sbin/sh\ncat /tmp/disk.img.gz >/dev/block/sda\n", &[0; 8192])?.raw_disk_restore);
+        assert!(inspect("#!/system/bin/sh\ncommand -v twrp >/dev/null || fail 'Boot TWRP'\n", &[])?.twrp);
+        assert!(!inspect("#!/system/bin/sh\n# command -v twrp >/dev/null || fail\nif command -v twrp; then true; fi\n", &[])?.twrp);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires original ZIPs, opened read-only"]
+    fn original_zip_shell_requirements() -> Result<()> {
+        let base = std::path::PathBuf::from(std::env::var_os("SKYWARD_RAPHAEL_ROM_DIR").context("set SKYWARD_RAPHAEL_ROM_DIR")?);
+        let downloads = std::path::PathBuf::from(std::env::var_os("SKYWARD_TEST_DOWNLOADS").context("set SKYWARD_TEST_DOWNLOADS")?);
+        let inspect = |path| super::super::raphael_script_requirements(std::io::BufReader::new(std::fs::File::open(path)?));
+        for name in ["Flyme_9.3.1.0A_raphael_Recovery.zip", "Raphael_Layout_5GiB_System_1p5GiB_Vendor_r2.zip"] {
+            assert_eq!(inspect(downloads.join(name))?, ScriptRequirements { twrp: true, raw_disk_restore: false }, "{name}");
+        }
+        for name in ["K20PRO还原官方分区(128GB).zip", "K20PRO还原官方分区(512GB).zip"] {
+            assert_eq!(inspect(base.join(name))?, ScriptRequirements { twrp: false, raw_disk_restore: true }, "{name}");
+        }
+        for name in ["K20PRO还原官方分区（64GB).zip", "K20PRO还原官方分区(256GB).zip"] {
+            let error = inspect(base.join(name)).expect_err("these archives declare the updater encrypted");
+            assert!(error.to_string().contains("Password required"), "{name}: {error:#}");
+        }
+        for name in ["K20PRO扩容SYSTEM至6GB.zip", "K20P扩容cust至8GB.zip"] {
+            assert_eq!(inspect(base.join(name))?, ScriptRequirements::default(), "{name}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the original MIUI 10 ZIP, opened read-only"]
+    fn miui_10_official_ota_signature_and_static_profile() -> Result<()> {
+        use crate::signature::{self, Verdict};
+        use std::{fs::File, io::BufReader, path::PathBuf};
+
+        let root = std::env::var_os("SKYWARD_RAPHAEL_ROM_DIR").context("set SKYWARD_RAPHAEL_ROM_DIR")?;
+        let path = PathBuf::from(root).join("miui_RAPHAELS_V10.4.1.0.PFKCNXM_ff9fc7e2a8_9.0.zip");
+        let open = || File::open(&path).map(BufReader::new);
+        assert!(matches!(super::super::identify_for(open()?, false)?, super::super::Package::Script));
+        let (dynamic, script) = super::super::raphael_script(open()?)?;
+        assert!(!dynamic);
+        script.check_profile(false, true)?;
+        script.check_waiting_for_rom(true)?;
+        let RetrofitScript::Static(required) = script else { bail!("MIUI 10 did not select the static profile") };
+        assert_eq!(required, raphael::LEGACY_CAPACITIES);
+        check_static(required, raphael::LEGACY_CAPACITIES)?;
+        let keys = signature::raphael_keys()?;
+        let size = std::fs::metadata(&path)?.len();
+        assert_eq!(signature::verify(open()?, size, &keys, |_, _| true)?, Verdict::Signed);
+        Ok(())
+    }
 
     fn fixture() -> Metadata {
         Metadata {
@@ -364,7 +463,7 @@ mod tests {
         let plan = dynamic(b"remove_all_groups\nadd_group raphael_dynamic_partitions 5364514816\nadd system raphael_dynamic_partitions\nadd vendor raphael_dynamic_partitions\nresize system 3980472320\nresize vendor 692764672\n").unwrap();
         assert!(plan.check(fixture(), raphael::LEGACY_CAPACITIES).is_ok());
         assert!(plan.check(fixture(), raphael::EXPANDED_CAPACITIES).is_ok());
-        assert!(plan.check(fixture(), [raphael::LEGACY_CAPACITIES[0], raphael::EXPANDED_CAPACITIES[1]]).is_err());
+        assert!(plan.check(fixture(), [raphael::LEGACY_CAPACITIES[0], raphael::EXPANDED_CAPACITIES[1]]).is_ok());
         let too_large = Dynamic { limit: 6 << 30, partitions: vec![("system".into(), 5 << 30), ("vendor".into(), 1 << 20)], ..plan };
         assert!(too_large.check(fixture(), raphael::LEGACY_CAPACITIES).is_err());
         assert!(too_large.check(fixture(), raphael::EXPANDED_CAPACITIES).is_ok());
@@ -393,11 +492,65 @@ mod tests {
     }
 
     #[test]
-    fn static_rom_fits_only_recognized_layouts() {
-        let bigger = [4 << 30, 1 << 30];
-        assert!(check_static(bigger, raphael::LEGACY_CAPACITIES).is_err());
-        assert!(check_static(bigger, raphael::EXPANDED_CAPACITIES).is_ok());
-        assert!(check_static(bigger, [raphael::EXPANDED_CAPACITIES[0], raphael::LEGACY_CAPACITIES[1]]).is_err());
+    fn static_rom_uses_each_actual_capacity() -> Result<()> {
+        let smaller = [3 << 30, 1 << 30];
+        let flyme = [5 << 30, 1536 << 20];
+        for capacities in [raphael::LEGACY_CAPACITIES, flyme, raphael::EXPANDED_CAPACITIES] {
+            check_static(smaller, capacities)?;
+        }
+        check_static(flyme, flyme)?;
+        assert!(check_static(flyme, raphael::LEGACY_CAPACITIES).unwrap_err().to_string().contains("physical system"));
+        let error = check_static(flyme, [6 << 30, flyme[1] - BLOCK]).unwrap_err().to_string();
+        assert!(error.contains("physical vendor") && error.contains("short by 4096 bytes"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn transfer_capacity_uses_the_highest_address_even_for_erase() -> Result<()> {
+        use std::io::{Cursor, Write};
+        use zip::write::SimpleFileOptions;
+
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        zip.start_file("system.transfer.list", SimpleFileOptions::default())?;
+        zip.write_all(b"4\n2\n0\n0\nnew 2,3,4\nzero 2,200,201\nerase 2,4095,4096\n")?;
+        zip.start_file("system.new.dat", SimpleFileOptions::default())?;
+        zip.write_all(&[0; BLOCK as usize])?;
+        let mut zip = ZipArchive::new(zip.finish()?)?;
+        let required = transfer(&mut zip, "system")?;
+        assert_eq!(required, 4096 * BLOCK);
+        assert!(check_static([required, BLOCK], [required - BLOCK, 4 * BLOCK]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn dynamic_rom_allocation_uses_lp_sizes_not_the_gpt_total() -> Result<()> {
+        let capacities = [5 << 30, 2 << 30];
+        let mut current = fixture();
+        current.block_devices[0].size = 4 << 30;
+        current.block_devices[1].size = 1536 << 20;
+        let mut plan = Dynamic { group: "qti_dynamic_partitions".into(), limit: 12 << 30,
+            partitions: vec![("system".into(), 4 << 30), ("vendor".into(), 1 << 30)],
+            cust_bytes: None, install_scratch: None };
+        plan.check(current.clone(), capacities)?;
+        plan.partitions[1].1 = 2 << 30;
+        assert!(plan.check(current.clone(), capacities).unwrap_err().to_string().contains("logical vendor"));
+        plan.partitions[1].1 = 1 << 30;
+        current.partitions[1].extents = current.partitions[0].extents.clone();
+        assert!(plan.check(current, capacities).unwrap_err().to_string().contains("extents overlap"));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the original Flyme ZIP, opened read-only"]
+    fn flyme_9_uses_actual_static_transfer_sizes() -> Result<()> {
+        let path = std::env::var_os("SKYWARD_RAPHAEL_FLYME_ZIP").context("set SKYWARD_RAPHAEL_FLYME_ZIP")?;
+        let (dynamic, script) = super::super::raphael_script(std::io::BufReader::new(std::fs::File::open(path)?))?;
+        assert!(!dynamic);
+        let RetrofitScript::Static(required) = script else { bail!("Flyme did not select the static profile") };
+        assert_eq!(required, [5 << 30, 1536 << 20]);
+        check_static(required, required)?;
+        assert!(check_static(required, raphael::LEGACY_CAPACITIES).is_err());
+        Ok(())
     }
 
     #[test]

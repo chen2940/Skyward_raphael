@@ -181,6 +181,9 @@ pub(crate) fn battery_ready() -> Result<bool> {
 pub fn switch(current: &skyward_config::DeviceConfig, dynamic: bool, mut stage: impl FnMut(usize)) -> Result<()> {
     ensure!(current.raphael_retrofit != dynamic, "choose a different Raphael layout first");
     stage(0);
+    if !dynamic {
+        return crate::raphael_resize::switch_to_static(current, stage);
+    }
     let reset_cust = release(current)?;
     initialize(dynamic, reset_cust, &mut stage)
 }
@@ -199,7 +202,8 @@ pub(crate) fn release(current: &skyward_config::DeviceConfig) -> Result<bool> {
     } else {
         crate::standalone::release_for_install()?;
     }
-    crate::wipe::release_data()?;
+    // Layout preflight must not kill unknown programs holding the source.
+    crate::raphael_unmount::release_data()?;
     Ok(reset_cust)
 }
 
@@ -222,10 +226,8 @@ pub(crate) fn initialize(dynamic: bool, reset_cust: bool, mut stage: impl FnMut(
     if metadata.is_some() {
         tools::find("mke2fs")?;
     }
-    if let Some(metadata) = &metadata
-        && let Some(visible) = mount::visible(Path::new("/metadata"))? {
-        ensure!(visible.device == devnum(metadata)? && visible.root == Path::new("/"), "unexpected mount at /metadata");
-        mount::umount(Path::new("/metadata"))?;
+    if let Some(metadata) = &metadata {
+        crate::raphael_unmount::release_physical("metadata", devnum(metadata)?, None)?;
     }
     let system_device = claim(&system_path)?;
     let vendor_device = claim(&vendor_path)?;
@@ -233,14 +235,18 @@ pub(crate) fn initialize(dynamic: bool, reset_cust: bool, mut stage: impl FnMut(
     if let Some(metadata) = &metadata {
         drop(claim(metadata)?);
     }
-    if reset_cust {
+    let cust_device = if reset_cust {
         let cust = device("cust")?;
         ensure!(numbers.insert(devnum(&cust)?), "cust aliases another Raphael partition");
-        verified_prefix(&claim(&cust)?, &vec![0; BOOTSTRAP_BYTES]).context("clear the old cust filesystem header")?;
-    }
+        crate::raphael_unmount::release_physical("cust", devnum(&cust)?, None)?;
+        Some(claim(&cust)?)
+    } else { None };
 
     let headers = LayoutHeaders::read(&system_device, &vendor_device)?;
     stage(1);
+    if let Some(cust) = cust_device {
+        verified_prefix(&cust, &vec![0; BOOTSTRAP_BYTES]).context("clear the old cust filesystem header")?;
+    }
     erase::discard(&data).context("erase old Data")?;
     let raw_data = claim(&data)?;
     raw_data.write_all_at(&[0; 16_384], data_bytes - 16_384).context("clear old Data encryption footer")?;

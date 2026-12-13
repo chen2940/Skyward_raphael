@@ -1,6 +1,12 @@
 #!/usr/bin/env python3
+import argparse
 import gzip
+import hashlib
+from pathlib import Path
+import re
+import ssl
 import struct
+import subprocess
 import sys
 
 
@@ -8,9 +14,13 @@ RECOVERY_SIZE = 64 << 20
 KERNEL_WINDOW = 0x05680000
 PAGE = 4096
 DT_RESERVE = 2 << 20
+RELEASE_BASE = "b59efb4de61eba534c37616fe2eb43f102721a8f00153bb6a842f225c2a150dd"
+KERNEL_AND_DTB = "58de1df49371afb506cc5952067551b9a7dd511f885420f6f7f542c6d0781198"
+RECOVERY_DTBO = "8332027395f97ea37647544d9e4d3c2ccccd3e89474daf95621d946e63b21c98"
+MIUI_CERT_DER = "d45f076fe23a1a5b7f486e3ff41547a2023dbfe1fe73353b1e48ebdfed72cc6f"
 
 
-def check(path):
+def check(path, require_release_kernel=False):
     with open(path, "rb") as image:
         image.seek(0, 2)
         if image.tell() != RECOVERY_SIZE:
@@ -30,6 +40,14 @@ def check(path):
         text_offset, runtime_size = struct.unpack_from("<QQ", arm64, 8)
         if text_offset != 0x80000 or not runtime_size:
             raise ValueError("unexpected ARM64 Image geometry")
+        if require_release_kernel:
+            image.seek(PAGE)
+            if hashlib.sha256(image.read(kernel_size)).hexdigest() != KERNEL_AND_DTB:
+                raise ValueError("expected the pinned Raphael 5.4 kernel and base DTB")
+            dtbo_size, dtbo_offset = struct.unpack_from("<IQ", header, 1632)
+            image.seek(dtbo_offset)
+            if hashlib.sha256(image.read(dtbo_size)).hexdigest() != RECOVERY_DTBO:
+                raise ValueError("expected the pinned Raphael recovery DTBO")
 
     aligned_ramdisk = (ramdisk_size + PAGE - 1) // PAGE * PAGE
     budget = KERNEL_WINDOW - aligned_ramdisk - DT_RESERVE - 2 * PAGE
@@ -38,10 +56,48 @@ def check(path):
     print(f"ARM64 runtime fits before DTB: {runtime_size} bytes <= {budget} bytes")
 
 
+def check_ota_ramdisk(path, packer):
+    listing = subprocess.check_output([packer, "list", path], text=True, encoding="utf-8")
+    entries = {}
+    for row in listing.splitlines()[1:-1]:
+        mode, _, size, name = row.split(maxsplit=3)
+        entries[name] = (int(mode, 8), int(size))
+    executable = [f"system/bin/{name}" for name in (
+        "recovery", "sh", "bash", "vold_prepare_subdirs", "skyward-aera-browser-jail", "skyward-wpa_supplicant",
+        "skyward-ffmpeg", "skyward-ffprobe", "skyward-tinyplay",
+    )] + ["skyward/raphael-radio/bin/cnss-daemon"]
+    data = ["skyward/device.toml", "skyward/raphael-stock.fstab", "skyward/MiSansVF.ttf"] + [
+        f"system/etc/firmware/{name}" for name in
+        ["tfa98xx.cnt", "adsp.mdt", *(f"adsp.b{i:02}" for i in range(14))]
+    ]
+    for name in executable + data:
+        mode, size = entries.get(name, (0, 0))
+        if not size or mode & 0o170000 != 0o100000 or (name in executable and not mode & 0o111):
+            raise ValueError(f"missing or invalid required ramdisk file: {name}")
+    recovery = subprocess.check_output([packer, "cat", path, "system/bin/recovery"])
+    certificates = re.findall(
+        rb"-----BEGIN CERTIFICATE-----\r?\n[A-Za-z0-9+/=\r\n]+-----END CERTIFICATE-----", recovery,
+    )
+    if not any(hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem.decode("ascii"))).hexdigest() == MIUI_CERT_DER
+               for pem in certificates):
+        raise ValueError("the Recovery binary does not include the official Raphael MIUI verification certificate")
+    print("Required OTA ramdisk files and official MIUI certificate verified")
+
+
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
-        sys.exit(f"usage: {sys.argv[0]} RECOVERY_IMG")
+    parser = argparse.ArgumentParser()
+    parser.add_argument("image", type=Path)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--release-base", action="store_true")
+    mode.add_argument("--ota-packer", type=Path)
+    args = parser.parse_args()
     try:
-        check(sys.argv[1])
-    except (OSError, ValueError, EOFError) as error:
+        if args.release_base:
+            with args.image.open("rb") as reference:
+                if hashlib.file_digest(reference, "sha256").hexdigest() != RELEASE_BASE:
+                    raise ValueError("expected the pinned Skyward test156 ramdisk base, not a TWRP or stock image")
+        check(args.image, bool(args.release_base or args.ota_packer))
+        if args.ota_packer:
+            check_ota_ramdisk(args.image, args.ota_packer)
+    except (OSError, ValueError, EOFError, subprocess.CalledProcessError) as error:
         sys.exit(str(error))

@@ -1122,6 +1122,7 @@ pub enum Glyph {
     Done,
     /// A circular arrow: read the page's data again.
     Refresh,
+    Close,
 }
 
 /// The centre and radius of the round button at the right end of the bar,
@@ -1164,6 +1165,10 @@ fn glyph_at(c: &mut Canvas, t: &Theme, glyph: Glyph, dx: f32, dy: f32, color: Rg
         Glyph::Done => {
             stroke(at(-8.0, 0.0), at(-2.5, 5.5));
             stroke(at(-2.5, 5.5), at(8.0, -5.5));
+        }
+        Glyph::Close => {
+            stroke(at(-6.0, -6.0), at(6.0, 6.0));
+            stroke(at(-6.0, 6.0), at(6.0, -6.0));
         }
         Glyph::Refresh => {
             stroke(at(7.15, -7.6), at(7.15, -1.6));

@@ -41,7 +41,7 @@ mod android {
         let mut capacities = Vec::new();
         let mut backings = Vec::new();
         for name in raphael::installed_backing_names(metadata)? {
-            let path = crate::standalone::device(name)?;
+            let path = crate::raphael_parts::device(name)?;
             let number = devnum(&path)?;
             ensure!(numbers.insert(number), "Raphael backing device {name} aliases another backing device");
             capacities.push(size_bytes(&path)?);
@@ -353,24 +353,59 @@ mod android {
         raphael::expanded_legacy_ota_changes(&primary, &secondary, capacities)
     }
 
-    pub fn prepare_legacy_ota(plan: &skyward_install::RaphaelLegacyPool) -> Result<()> {
-        let ([system, vendor], capacities) = legacy_ota_devices()?;
-        let cust = if let Some(required) = plan.cust_bytes {
-            let cust = crate::raphael_parts::device("cust")?;
-            ensure!(size_bytes(&cust)? >= required, "physical cust needs {required} bytes; use Partition Management to expand it before installing");
-            Some(cust)
+    fn legacy_ota_cust(plan: &skyward_install::RaphaelLegacyPool, pool_uses_cust: bool) -> Result<Option<PathBuf>> {
+        if plan.cust_bytes.is_none() && !pool_uses_cust {
+            return Ok(None);
+        }
+        let cust = crate::raphael_parts::device("cust")?;
+        if let Some(required) = plan.cust_bytes {
+            let capacity = size_bytes(&cust)?;
+            ensure!(capacity >= required, "Raphael physical cust: ZIP needs {required} bytes, partition has {capacity} bytes (short by {} bytes)",
+                required.saturating_sub(capacity));
+        }
+        Ok(Some(cust))
+    }
+
+    pub fn check_legacy_ota(plan: &skyward_install::RaphaelLegacyPool) -> Result<()> {
+        let ([system, _], capacities) = crate::standalone::raphael_rom_devices()?;
+        ensure!(crate::raphael_keys::old_userdata_targets()?.is_none(), "dynamic OTA would overlap old userdata");
+        let system = File::open(system)?;
+        let primary = skyward_lp::read_from(&system, 0)?;
+        let secondary = skyward_lp::read_from(&system, 1);
+        let pool_uses_cust = primary.block_devices.len() == 3
+            || secondary.as_ref().is_ok_and(|slot| slot.block_devices.len() == 3);
+        let cust = legacy_ota_cust(plan, pool_uses_cust)?;
+        if pool_uses_cust {
+            let capacity = size_bytes(cust.context("missing physical cust for the Raphael LP pool")?)?;
+            raphael::independent_cust_ota_changes([&primary, &secondary?], [capacities[0], capacities[1], capacity],
+                &plan.group, plan.limit, &plan.partitions)?;
+            return Ok(());
+        }
+        let update = if capacities == raphael::EXPANDED_CAPACITIES && crate::raphael_keys::is_expanded_layout()? {
+            let [primary_update, _] = raphael::expanded_legacy_ota_changes(&primary, &secondary?, capacities)?;
+            primary_update
         } else {
             None
         };
+        raphael::check_legacy_ota_allocation(update.as_ref().unwrap_or(&primary), capacities,
+            &plan.group, plan.limit, &plan.partitions)
+    }
+
+    pub fn prepare_legacy_ota(plan: &skyward_install::RaphaelLegacyPool) -> Result<()> {
+        check_legacy_ota(plan)?;
+        let ([system, vendor], capacities) = crate::standalone::raphael_rom_devices()?;
         let active = skyward_lp::read(&system, 0)?;
-        if active.block_devices.len() == 3 || skyward_lp::read(&system, 1).is_ok_and(|slot| slot.block_devices.len() == 3) {
-            let cust = match cust { Some(cust) => cust, None => crate::raphael_parts::device("cust")? };
+        let pool_uses_cust = active.block_devices.len() == 3
+            || skyward_lp::read(&system, 1).is_ok_and(|slot| slot.block_devices.len() == 3);
+        let cust = legacy_ota_cust(plan, pool_uses_cust)?;
+        if pool_uses_cust {
+            let cust = cust.context("missing physical cust for the Raphael LP pool")?;
             return prepare_independent_cust([&system, &vendor, &cust], plan);
         }
         if let Some(cust) = cust.as_ref() {
             let _claim = claim_free_backing(cust)?;
         }
-        if capacities == raphael::LEGACY_CAPACITIES {
+        if capacities != raphael::EXPANDED_CAPACITIES || !crate::raphael_keys::is_expanded_layout()? {
             return Ok(());
         }
         for device in [&system, &vendor] {
@@ -701,6 +736,8 @@ mod android {
 
 #[cfg(target_os = "android")]
 pub use android::{backup_devices, change, filesystem_rows, physical_entries, physical_entries_without_fallback, prepare_cust_pool, prepare_fstab_partitions, prepare_info_partitions, prepare_legacy_ota, prepare_script_system, release_for_install, rows, standard_cache_entries};
+#[cfg(target_os = "android")]
+pub use android::check_legacy_ota;
 #[cfg(target_os = "android")]
 pub(crate) use android::{installed_backings, is_pending_cust_pool, system_backings};
 #[cfg(target_os = "android")]

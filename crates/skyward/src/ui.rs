@@ -833,11 +833,12 @@ fn rescue_wipe(app: &mut App, cfg: &DeviceConfig, interlock: Option<wlan::Interl
 /// where the system asked for that filesystem; `logs` are the phone's own
 /// log folders. `asked` when the system asked for it.
 fn parts_wipe(
-    app: &mut App, steps: Vec<Step>, logs: &[String], asked: bool, reformat: Option<String>, interlock: Option<wlan::Interlock>,
+    app: &mut App, cfg: &DeviceConfig, steps: Vec<Step>, asked: bool, reformat: Option<String>, interlock: Option<wlan::Interlock>,
 ) -> Result<Eraser> {
     let retrofit = app.state.raphael_retrofit;
+    let raphael = reset_layout(cfg) != wipe::ResetLayout::Generic;
     let data_step = steps.iter().copied().find(|step| *step != Step::Cache);
-    match wipe::parts(steps, logs, reformat) {
+    match wipe::parts(steps, &cfg.wipe.logs, reformat) {
         Ok(parts) => {
             app.erase_started(false, asked, parts.steps().into_iter().map(part).collect());
             Eraser::start(move |tell| {
@@ -845,7 +846,7 @@ fn parts_wipe(
                     Some(step) => pause_wlan(interlock, step)?,
                     None => None,
                 };
-                parts.carry_out(retrofit, tell)
+                parts.carry_out(retrofit, raphael, tell)
             })
         }
         Err(stop) => {
@@ -1501,6 +1502,8 @@ struct Pages<'a> {
     blanked: bool,
     /// When the panel gone dark began to rest.
     rested_at: Option<Instant>,
+    /// Last standby decision logged while the panel was dark.
+    standby_status: Option<&'static str>,
     /// Started for fastboot, the port goes to the phone's own fastbootd. The
     /// page says whether it came up and how far a computer has the port;
     /// why it did not come up goes to the kernel log and on screen.
@@ -1868,6 +1871,7 @@ impl<'a> Pages<'a> {
             asked: None,
             blanked: false,
             rested_at: None,
+            standby_status: None,
             fastboot,
             port_at,
             transfer: None,
@@ -1961,7 +1965,7 @@ impl<'a> Pages<'a> {
             }
             Work::WipeCache { reformat } => {
                 self.eraser = Some(parts_wipe(
-                    &mut self.app, vec![Step::Cache], &cfg.wipe.logs, true, reformat.clone(), None,
+                    &mut self.app, cfg, vec![Step::Cache], true, reformat.clone(), None,
                 )?);
                 self.erase_leaves = true;
             }
@@ -2290,11 +2294,12 @@ impl<'a> Pages<'a> {
             if self.cfg.raphael_dual_layout && !self.surface.is_on() {
                 self.boot_frames = 12;
             }
-            // A display turned off comes on again with a frame drawn for it.
+            // A blanked display needs a whole frame, even if KMS stayed on.
+            let full = self.blanked || !self.surface.is_on();
             let browser_pixels = self.app.aera_pixels_pending() && self.app.screen() == Screen::Aera;
-            let damage = self.surface.is_on().then(|| self.app.aera_viewport_damage(now)).flatten();
-            let track_damage = self.surface.is_on().then(|| self.app.track_damage(now)).flatten();
-            if self.app.take_dirty() || !self.surface.is_on() {
+            let damage = (!full).then(|| self.app.aera_viewport_damage(now)).flatten();
+            let track_damage = (!full).then(|| self.app.track_damage(now)).flatten();
+            if self.app.take_dirty() || full {
                 let t0 = Instant::now();
                 let (compose_time, buffer_time, commit_time) = {
                     let _affinity = RenderAffinity::enter(&self.cfg.display.render_cpus);
@@ -2396,7 +2401,18 @@ impl<'a> Pages<'a> {
         let rest_left = self.rested_at.map(|at| REST.saturating_sub(at.elapsed()).as_millis() as i32);
         let browser_wait = self.aera_browser.as_ref().filter(|browser| browser.is_closing()).map(|_| 50);
         let timeout = if ahead { 0 } else { until_due.into_iter().chain(rest_left).chain(browser_wait).min().map_or(1000, |t| t.clamp(floor, 1000)) };
-        sleeper.allow(self.may_sleep()?);
+        if let Some(wlan) = &mut self.wlan {
+            wlan.set_telemetry(lit);
+        }
+        let blocker = self.standby_blocker(lit)?;
+        let status = (!lit).then_some(blocker.unwrap_or("ready to suspend"));
+        if self.standby_status != status {
+            self.standby_status = status;
+            if let Some(status) = status {
+                let _ = skyward_sys::kmsg(&format!("standby: {status}"));
+            }
+        }
+        sleeper.allow(blocker.is_none());
         let mut fds = vec![self.inputs.fd(), uevents.fd(), sleeper.fd()];
         if let Some(i) = &self.installer {
             fds.push(i.fd());
@@ -2463,41 +2479,51 @@ impl<'a> Pages<'a> {
             fds.push(s.fd());
         }
         fds.push(self.readings.fd());
-        wait(&fds, timeout)
+        let waiting = wait(&fds, timeout);
+        // Process input and newly started work before granting leave again.
+        sleeper.allow(false);
+        waiting
     }
 
-    /// Whether the phone may sleep. With the display off, it sleeps unless
-    /// something needs it awake: work under way, fastboot or sideload, a
-    /// restart on its way, a command running in the terminal, a network
-    /// being joined, the battery read after a uevent, or a computer on the
-    /// USB port, whose adb and file transfer stay up.
-    fn may_sleep(&self) -> Result<bool> {
-        let busy = self.installer.is_some()
-            || self.eraser.is_some()
-            || self.worker.is_some()
-            || self.backuper.is_some()
-            || self.decryptor.is_some()
-            || self.aera.is_some()
-            || self.aera_browser.is_some()
-            || self.part_worker.is_some()
-            || self.root_worker.is_some()
-            || self.skyward_checker.is_some()
-            || self.skyward_updater.is_some()
-            || self.ab_busy();
+    /// A reason to keep the phone awake, after `show` has settled any black
+    /// frame and applied the requested brightness.
+    fn standby_blocker(&self, lit: bool) -> Result<Option<&'static str>> {
+        if lit || !self.cfg.display.can_suspend(self.blanked, self.backlight.level == 0, self.surface.is_off()) {
+            return Ok(Some("waiting for the display to go dark"));
+        }
+        for (active, why) in [
+            (self.installer.is_some(), "installation in progress"),
+            (self.eraser.is_some(), "wipe in progress"),
+            (self.worker.is_some(), "file operation in progress"),
+            (self.backuper.is_some(), "backup or restore in progress"),
+            (self.decryptor.is_some(), "decryption in progress"),
+            (self.aera.is_some() || self.aera_browser.is_some(), "AERA session active"),
+            (self.part_worker.is_some(), "partition operation in progress"),
+            (self.root_worker.is_some(), "root operation in progress"),
+            (self.skyward_checker.is_some() || self.skyward_updater.is_some() || self.ab_busy(), "system or update operation in progress"),
+            (self.fastboot, "fastboot in use"),
+            (self.sideloading, "sideload in use"),
+            (self.leave_at.is_some(), "power action pending"),
+        ] {
+            if active {
+                return Ok(Some(why));
+            }
+        }
         let joining = self.app.state.wlan.as_ref().and_then(|w| w.joined.as_ref()).is_some_and(|j| matches!(j.stage, Joining::Joining | Joining::Addressing));
-        let running = match &self.shell {
-            Some(sh) => !sh.waiting()?,
-            None => false,
-        };
-        Ok(self.surface.is_off()
-            && !busy
-            && !self.fastboot
-            && !self.sideloading
-            && self.leave_at.is_none()
-            && !joining
-            && !running
-            && self.asked.is_none()
-            && usb_link()? != UsbLink::Connected)
+        if joining {
+            return Ok(Some("Wi-Fi connecting"));
+        }
+        if let Some(sh) = &self.shell && !sh.waiting()? {
+            return Ok(Some("terminal command running"));
+        }
+        if self.asked.is_some() {
+            return Ok(Some("battery reading pending after a device event"));
+        }
+        Ok(match usb_link() {
+            Ok(UsbLink::Connected) => Some("USB host connected"),
+            Err(_) => Some("USB connection state unavailable"),
+            Ok(_) => None,
+        })
     }
 
     fn ab_busy(&self) -> bool {
@@ -2579,6 +2605,14 @@ impl Pages<'_> {
                     skyward_sys::kmsg(&format!("Raphael ROM mounts and services not restored after installing: {error:#}"))?;
                 }
                 if self.raphael_rom_mounts() {
+                    if !self.cfg.raphael_retrofit && self.app.state.data.storage_open()
+                        && !mount::is_mount_point(Path::new(skyward_crypto::data::SDCARD))? {
+                        if mount::is_mount_point(Path::new(skyward_crypto::data::MOUNT))? {
+                            self.app.data_mounted();
+                        } else {
+                            self.app.data_unmounted();
+                        }
+                    }
                     self.read_at = Instant::now();
                     read_details(self.cfg, &mut self.info, &mut self.unread.details)?;
                     self.app.refresh();
@@ -2651,7 +2685,7 @@ impl Pages<'_> {
                 } else if cache_after && self.app.state.cache_partition {
                     ensure!(self.eraser.is_none(), "erasing is under way already");
                     self.eraser = Some(parts_wipe(
-                        &mut self.app, vec![Step::Cache], &self.cfg.wipe.logs, false, None, None,
+                        &mut self.app, self.cfg, vec![Step::Cache], false, None, None,
                     )?);
                     self.erase_leaves = leaves;
                 } else if leaves {
@@ -2732,6 +2766,12 @@ impl Pages<'_> {
                         self.leave_at = Some(now + LEAVE_AFTER_MS);
                     }
                     self.app.erase_ended(outcome.map_err(erase_stop), now);
+                    if self.cfg.raphael_image() && self.app.state.erase.reset && self.app.state.data != Data::Erased
+                        && !mount::is_mount_point(Path::new(skyward_crypto::data::MOUNT))?
+                    {
+                        self.closed.clear();
+                        self.app.data_unmounted();
+                    }
                     // Users of a data partition erased whole have no
                     // files left to open.
                     if self.app.state.data == Data::Erased {
@@ -2804,7 +2844,13 @@ impl Pages<'_> {
                 partwork::Event::Listed(names) => self.app.part_listed(names),
                 partwork::Event::At(index) => self.app.part_at(index),
                 partwork::Event::LayoutStage(stage) => self.app.layout_stage(stage),
-                partwork::Event::LayoutBlocked => self.layout_restart_required = false,
+                partwork::Event::LayoutBlocked => {
+                    self.layout_restart_required = false;
+                    if !mount::is_mount_point(Path::new(skyward_crypto::data::MOUNT))? {
+                        self.closed.clear();
+                        self.app.data_unmounted();
+                    }
+                }
                 partwork::Event::BootSwitchBlocked => self.app.state.boot_switch_recovery_only = true,
                 partwork::Event::Ended(index, item, said) => {
                     skyward_sys::kmsg(&format!("partition work: item {index} ended as {item:?}"))?;
@@ -2827,8 +2873,10 @@ impl Pages<'_> {
                             self.leave_at = Some(now + LEAVE_AFTER_MS);
                         }
                     }
-                    // Work on the data partition leaves it closed.
-                    if data || (switching && self.layout_restart_required) {
+                    let data_still_mounted = self.cfg.raphael_image() && !self.layout_restart_required
+                        && !whole && (data || switching) && mount::is_mount_point(Path::new(skyward_crypto::data::MOUNT))?;
+                    let previous_data = data_still_mounted.then(|| self.app.state.data.clone());
+                    if (data && !data_still_mounted) || (switching && self.layout_restart_required) {
                         self.closed.clear();
                     }
                     if switching && whole {
@@ -2843,6 +2891,10 @@ impl Pages<'_> {
                         self.layout_restart_required = false;
                     }
                     self.app.part_work_ended(done.map_err(part_stop), now);
+                    if let Some(previous_data) = previous_data {
+                        self.app.state.data = previous_data;
+                        self.app.refresh();
+                    }
                     parted = true;
                 }
             }
@@ -3560,7 +3612,7 @@ impl Pages<'_> {
     /// not follow, or whose service ended, stops, and the page says why.
     fn can_offer_storage(&self) -> bool {
         self.app.state.data.storage_open() && self.eraser.is_none() && self.installer.is_none()
-            && self.backuper.is_none() && !self.root_boot_active
+            && self.backuper.is_none() && self.part_worker.is_none() && !self.layout_restart_required && !self.root_boot_active
     }
 
     fn offer_storage(&mut self, now: u64) -> Result<()> {
@@ -3859,10 +3911,11 @@ impl Pages<'_> {
                     })
                 {
                     let started = (|| -> Result<_> {
-                        ensure!(!self.settings_busy() && self.decryptor.is_none() && self.skyward_updater.is_none()
-                            && !self.sideloading && self.pending.is_none() && self.worker.is_none()
-                            && self.shell.is_none() && self.aera.is_none() && self.aera_browser.is_none()
-                            && self.leave_at.is_none(), "another operation is active");
+                        // A queued Android install does not own Data until an
+                        // installer actually starts. Module markers need Data mounted.
+                        if let Some(reason) = self.storage_work_blocker(false) {
+                            anyhow::bail!("{reason}");
+                        }
                         crate::root_management::module_job(Some((id, action)))
                     })();
                     match started {
@@ -3922,6 +3975,11 @@ impl Pages<'_> {
             }
             Effect::Install => self.installer.as_ref().context("no installer holds an update")?.install(),
             Effect::StartShell(folder) => self.start_shell(&folder, now)?,
+            Effect::ForceCloseShell => {
+                if let Some(shell) = &mut self.shell && let Err(error) = shell.force_close() {
+                    self.app.report(&format!("{error:#}"), now);
+                }
+            }
             // A shell that will not take keys is the page's to report; the
             // recovery carries on.
             Effect::TermInput(bytes) => {
@@ -4316,17 +4374,22 @@ impl Pages<'_> {
 
     fn installer_options(&self) -> (Detach, Options) {
         let mut options = install_options(&self.app, self.cfg.device.codename == "raphael");
+        if self.cfg.raphael_image() {
+            options.prepare_raphael_physical = Some(crate::raphael_unmount::check_physical_write);
+        }
         if let Some(wifi) = self.wlan.as_ref().and_then(wlan::Worker::interlock) {
             options.before_raphael_write = Some(std::sync::Arc::new(move || Ok(Box::new(wifi.pause()?))));
         }
         let detach = if self.cfg.raphael_retrofit {
             options.prepare_raphael_system = Some(crate::retrofit::prepare_script_system);
+            options.check_raphael_legacy_ota = Some(crate::retrofit::check_legacy_ota);
             options.prepare_raphael_legacy_ota = Some(crate::retrofit::prepare_legacy_ota);
             options.prepare_raphael_cust_pool = Some(crate::retrofit::prepare_cust_pool);
             Box::new(crate::retrofit::release_for_install)
         } else if self.cfg.device.codename == "raphael" && crate::standalone::enabled(self.cfg) {
             options.check_raphael_static = Some(crate::standalone::check_raphael_static_install);
             options.prepare_raphael_static = Some(crate::standalone::release_for_install);
+            options.prepare_external_raphael_script = Some(crate::raphael_unmount::release_empty_install_staging);
             detach(self.programs.to_vec())
         } else {
             detach(self.programs.to_vec())
@@ -4628,17 +4691,9 @@ impl Pages<'_> {
         ensure!(self.cfg.raphael_dual_layout && (resize.is_some() || self.cfg.raphael_retrofit != dynamic), "{}", lang.among(
             "请选择不同的目标分区类型。", "請選擇不同的目標分割區類型。", "Choose a different target partition layout.",
         ));
-        ensure!(self.installer.is_none() && self.pending.is_none() && self.backuper.is_none() && self.eraser.is_none()
-            && self.part_worker.is_none() && self.decryptor.is_none() && self.skyward_updater.is_none()
-            && self.worker.is_none() && self.shell.is_none() && !self.ab_busy()
-            && !self.fastboot && !self.sideloading, "{}", lang.among(
-                "请等待恢复模式中的操作完成后再切换分区类型。", "請等待復原模式中的操作完成後再切換分割區類型。",
-                "Wait for current recovery operations to finish before switching layouts.",
-            ));
-        ensure!(!self.wlan.as_ref().is_some_and(wlan::Worker::uses_partitions), "{}", lang.among(
-            "请关闭 WLAN，并等待它完全停止后再切换分区类型。", "請關閉 WLAN，並等待它完全停止後再切換分割區類型。",
-            "Turn off WLAN and wait for it to stop before switching layouts.",
-        ));
+        if let Some(reason) = self.storage_work_blocker(true) {
+            anyhow::bail!("{reason}");
+        }
         ensure!(crate::raphael_layout::battery_ready()?, "{}", lang.among(
             "电量必须达到 40% 才能切换分区类型。", "電量必須達到 40% 才能切換分割區類型。",
             "At least 40% battery is required to switch partition layouts.",
@@ -4705,9 +4760,36 @@ impl Pages<'_> {
         )
     }
 
+    fn storage_work_blocker(&self, release_storage: bool) -> Option<&'static str> {
+        let l = self.app.state.lang;
+        [
+            (self.fastboot, l.among("请先退出 Fastboot。", "請先退出 Fastboot。", "Exit Fastboot first.")),
+            (self.installer.is_some() || self.sideloading, l.pick(INSTALL_UNFINISHED)),
+            (release_storage && self.pending.is_some(), l.among("请先完成或取消系统请求的安装。", "請先完成或取消系統請求的安裝。", "Complete or cancel the system-requested install first.")),
+            (self.decryptor.is_some(), l.pick(DATA_OPENING)),
+            (self.backuper.is_some(), l.among("备份或恢复正在运行。", "備份或還原正在執行。", "Backup or restore is running.")),
+            (self.eraser.is_some() || self.part_worker.is_some() || self.ab_busy(), self.raphael_partition_notice()),
+            (self.root_worker.is_some(), l.among("Root 任务正在运行。", "Root 工作正在執行。", "A Root task is running.")),
+            (release_storage && self.raphael_rom_mounts() && self.wlan.as_ref().is_some_and(wlan::Worker::uses_partitions),
+                l.among("请先关闭依赖系统分区的 WLAN。", "請先關閉依賴系統分割區的 WLAN。", "Turn off WLAN first; it holds the ROM partitions.")),
+            (self.skyward_updater.is_some(), l.among("Skyward 更新正在运行。", "Skyward 更新正在執行。", "A Skyward update is running.")),
+            (self.worker.is_some(), l.among("文件操作正在运行。", "檔案操作正在執行。", "A file operation is running.")),
+            (self.shell.is_some(), l.among("请先退出终端会话。", "請先退出終端機工作階段。", "Exit the terminal session first.")),
+            (self.aera.is_some() || self.aera_browser.is_some(), l.among("请先关闭 AERA 会话。", "請先關閉 AERA 工作階段。", "Close the AERA session first.")),
+            (release_storage && self.media.is_some(), l.among("请先停止媒体播放。", "請先停止媒體播放。", "Stop media playback first.")),
+            (self.leave_at.is_some() || self.layout_restart_required, l.among("正在等待重启。", "正在等待重新啟動。", "A reboot is pending.")),
+        ].into_iter().find_map(|(active, reason)| active.then_some(reason))
+    }
+
     /// Whether an install may start: none runs, and file transfer has let
     /// internal storage go, which the page is told otherwise.
     fn may_install(&mut self, now: u64) -> Result<bool> {
+        if self.cfg.raphael_image() && let Some(reason) = self.storage_work_blocker(true) {
+            self.app.install(skyward_install::Event::Finished(skyward_install::Outcome::Failed(
+                skyward_install::Failure::Error(reason.into()),
+            )), now);
+            return Ok(false);
+        }
         ensure!(self.installer.is_none(), "an installer is running already");
         if self.backuper.is_some() {
             self.app.install(skyward_install::Event::Finished(skyward_install::Outcome::Failed(
@@ -4726,16 +4808,6 @@ impl Pages<'_> {
             )), now);
             return Ok(false);
         }
-        if self.raphael_rom_mounts() && self.wlan.as_ref().is_some_and(wlan::Worker::uses_partitions) {
-            let reason = self.app.state.lang.among(
-                "请关闭 Wi-Fi，等无线服务停止后再安装。",
-                "請關閉 Wi-Fi，等無線服務停止後再安裝。",
-                "Turn off Wi-Fi and wait for it to stop before installing.",
-            );
-            let outcome = skyward_install::Outcome::Failed(skyward_install::Failure::Error(reason.into()));
-            self.app.install(skyward_install::Event::Finished(outcome), now);
-            return Ok(false);
-        }
         if self.decryptor.is_some() {
             self.app.report(self.app.state.lang.pick(DATA_OPENING), now);
             return Ok(false);
@@ -4751,6 +4823,10 @@ impl Pages<'_> {
 
     /// Erase all user data, as the page the system's request showed asks.
     fn reset_asked(&mut self, now: u64) -> Result<()> {
+        if self.cfg.raphael_image() && let Some(reason) = self.storage_work_blocker(true) {
+            self.app.report(reason, now);
+            return Ok(());
+        }
         if self.wait_for_raphael_partition(now) {
             return Ok(());
         }
@@ -4770,6 +4846,10 @@ impl Pages<'_> {
     /// erasing it are not to cross; the page says to wait for the one under
     /// way.
     fn wipe(&mut self, chosen: Vec<Wipe>, cache_on_reset: bool, now: u64) -> Result<()> {
+        if self.cfg.raphael_image() && let Some(reason) = self.storage_work_blocker(chosen.iter().any(|&w| w != Wipe::Cache)) {
+            self.app.report(reason, now);
+            return Ok(());
+        }
         if self.wait_for_raphael_partition(now) {
             return Ok(());
         }
@@ -4792,7 +4872,7 @@ impl Pages<'_> {
         } else {
             let steps = chosen.into_iter().map(step).collect();
             let interlock = self.wlan.as_ref().and_then(wlan::Worker::interlock);
-            self.eraser = Some(parts_wipe(&mut self.app, steps, &self.cfg.wipe.logs, false, None, interlock)?);
+            self.eraser = Some(parts_wipe(&mut self.app, self.cfg, steps, false, None, interlock)?);
         }
         Ok(())
     }
@@ -4914,6 +4994,11 @@ impl Pages<'_> {
     /// partition. Opening the data partition and working on it are not to
     /// cross, and file transfer lets internal storage go first.
     fn filesystem(&mut self, name: &str, action: FsAction, now: u64) -> Result<()> {
+        let raphael = self.cfg.raphael_image();
+        if raphael && let Some(reason) = self.storage_work_blocker(name != "cache") {
+            self.app.report(reason, now);
+            return Ok(());
+        }
         if self.wait_for_raphael_partition(now) {
             return Ok(());
         }
@@ -4923,29 +5008,24 @@ impl Pages<'_> {
             self.app.report(self.app.state.lang.pick(DATA_OPENING), now);
             return Ok(());
         }
-        if self.protect_old_userdata(now)? || (name == DATA_PARTITION && !withhold(&mut self.transfer, &mut self.app, now)?) {
+        if self.protect_old_userdata(now)? || ((raphael || name == DATA_PARTITION) && !withhold(&mut self.transfer, &mut self.app, now)?) {
             return Ok(());
         }
-        let extra = self.cfg.raphael_image() && !matches!(name, DATA_PARTITION | "metadata" | "cache");
-        if self.cfg.raphael_image() && name == "metadata" {
-            ensure!(mount::visible(Path::new("/data"))?.is_none() && !mount::is_mount_point(Path::new("/metadata"))?,
-                "unmount Data and metadata before repairing or formatting metadata");
-            crate::raphael_unmount::prepare_data()?;
-        }
+        let wifi = self.wlan.as_ref().and_then(wlan::Worker::interlock);
+        let extra = raphael && !matches!(name, DATA_PARTITION | "metadata" | "cache");
         if extra {
             let part = partwork::Part::RaphaelFormat { name: name.into(), dynamic: self.cfg.raphael_retrofit };
-            let (kind, task) = match action {
-                FsAction::Repair if crate::raphael_parts::extra_filesystem(name) =>
-                    (PartKind::Repair, partwork::Task::Repair(part)),
+            let (kind, format) = match action {
+                FsAction::Repair if crate::raphael_parts::extra_filesystem(name) => (PartKind::Repair, None),
                 FsAction::Repair => anyhow::bail!("{name} cannot be repaired here"),
                 FsAction::Remake(filesystem) => {
                     ensure!(crate::raphael_parts::formats(self.cfg.raphael_retrofit).contains(&filesystem.as_str())
                         && crate::raphael_parts::format_allowed(self.cfg.raphael_retrofit, name)?, "{name} cannot be formatted here");
-                    (PartKind::Remake(filesystem.clone()), partwork::Task::Remake(part, filesystem))
+                    (PartKind::Remake(filesystem.clone()), Some(filesystem))
                 }
             };
             self.app.part_work_started(kind, false);
-            self.part_worker = Some(partwork::Worker::start(task)?);
+            self.part_worker = Some(partwork::Worker::start(partwork::Task::Filesystem { part, format, raphael, wifi })?);
             return Ok(());
         }
         let mut part = fs_part(self.cfg, name)?;
@@ -4962,7 +5042,7 @@ impl Pages<'_> {
                 part = partwork::Part::Entry(entry);
             }
         }
-        let (kind, task) = match action {
+        let (kind, format) = match action {
             FsAction::Remake(filesystem) if name == DATA_PARTITION => {
                 self.erase_leaves = false;
                 let interlock = self.wlan.as_ref().and_then(wlan::Worker::interlock);
@@ -4971,12 +5051,12 @@ impl Pages<'_> {
                 )?);
                 return Ok(());
             }
-            FsAction::Repair => (PartKind::Repair, partwork::Task::Repair(part)),
-            FsAction::Remake(filesystem) => (PartKind::Remake(filesystem.clone()), partwork::Task::Remake(part, filesystem)),
+            FsAction::Repair => (PartKind::Repair, None),
+            FsAction::Remake(filesystem) => (PartKind::Remake(filesystem.clone()), Some(filesystem)),
         };
         skyward_sys::kmsg(&format!("{kind:?} the filesystem of {name}, as the filesystem page asked"))?;
         self.app.part_work_started(kind, false);
-        self.part_worker = Some(partwork::Worker::start(task)?);
+        self.part_worker = Some(partwork::Worker::start(partwork::Task::Filesystem { part, format, raphael, wifi })?);
         Ok(())
     }
 
@@ -4984,6 +5064,10 @@ impl Pages<'_> {
     /// yet write; a backup waits for it.
     fn back_up(&mut self, parts: [bool; 5], images: Vec<String>, place: Place, compress: bool, verify: bool,
         password: Option<skyward_ui::app::BackupPassword>, now: u64) -> Result<()> {
+        if self.cfg.raphael_image() && let Some(reason) = self.storage_work_blocker(false) {
+            self.app.report(reason, now);
+            return Ok(());
+        }
         if self.wait_for_raphael_partition(now) {
             return Ok(());
         }
@@ -5030,6 +5114,10 @@ impl Pages<'_> {
     /// still stopping may yet write; a restore waits for it.
     fn restore(&mut self, place: Place, name: &str, parts: [bool; 5], images: Vec<String>,
         password: Option<skyward_ui::app::BackupPassword>, now: u64) -> Result<()> {
+        if self.cfg.raphael_image() && let Some(reason) = self.storage_work_blocker(true) {
+            self.app.report(reason, now);
+            return Ok(());
+        }
         if self.wait_for_raphael_partition(now) {
             return Ok(());
         }

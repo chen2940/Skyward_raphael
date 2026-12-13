@@ -868,19 +868,16 @@ fn restore(t: RestoreTask, tell: &dyn Fn(Event), cancel: &AtomicBool, guard: &Mu
         }
         (t.detach)().context("take the slot's partitions off before writing over them")?;
     }
-    let mut auxiliary_mounts = Vec::new();
-    for (&name, target) in &physical {
-        let name = name.strip_prefix("image-").unwrap_or(name);
-        if crate::raphael_parts::aux_name(name) {
-            auxiliary_mounts.extend(crate::raphael_unmount::auxiliary_mounts(name, target.number)?);
+    if t.layout.only_a() {
+        let targets = physical.iter().filter_map(|(name, target)| {
+            name.strip_prefix("image-").map(|part| (part, target.number))
+        }).collect::<Vec<_>>();
+        for &(part, number) in &targets {
+            crate::raphael_unmount::physical_mounts(part, number, Some(&t.folder))?;
         }
-    }
-    for point in auxiliary_mounts {
-        crate::raphael_unmount::unmount(&point)?;
-    }
-    if physical.contains_key("image-metadata") {
-        ensure!(mount::visible(Path::new(DATA))?.is_none(), "unmount Data before restoring metadata");
-        crate::raphael_unmount::prepare_data()?;
+        for (part, number) in targets {
+            crate::raphael_unmount::release_physical(part, number, Some(&t.folder))?;
+        }
     }
     // The boot partitions are restored as the installed system's, whose
     // boot set goes back into them first, so that the second system's is

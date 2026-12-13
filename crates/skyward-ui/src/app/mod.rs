@@ -380,6 +380,7 @@ pub enum Action {
     Type(Cap),
     /// A key of the row above the keyboard, the terminal's or the editor's.
     TermKey(TermKey),
+    ForceCloseTerminal,
     /// Empty the search field.
     ClearSearch,
     /// Leave the search, by the round button beside its field.
@@ -606,6 +607,7 @@ pub enum Effect {
     /// the size [`App::term_size`] gives, telling of it with
     /// [`App::term_started`].
     StartShell(String),
+    ForceCloseShell,
     /// Have the terminal page's shell go to this folder if it waits for a
     /// command; one running a command is left to it, and [`App::report`]
     /// says so.
