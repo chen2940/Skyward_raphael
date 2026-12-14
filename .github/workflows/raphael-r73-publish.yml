@@ -1,0 +1,84 @@
+name: Publish Raphael R7.3
+
+on:
+  push:
+    branches: [codex/publish-raphael-r73]
+
+permissions:
+  actions: read
+  contents: write
+
+concurrency: publish-raphael-r73
+
+jobs:
+  publish:
+    if: github.repository == 'chen2940/Skyward_rapheal'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: chen2940/Skyward_rapheal
+      TAG: v0.6.1.raphael.r73
+      SOURCE: 9a986bc7dad73cbfbf939ceb7c9aa90adc2d1bb0
+      CI_RUN: '49267643561'
+      ASSET: skyward-v0.6.1.raphael.r73-raphael-dual-ota-b215.zip
+      TITLE: Skyward for Redmi K20 Pro R7.3
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: 9a986bc7dad73cbfbf939ceb7c9aa90adc2d1bb0
+          persist-credentials: false
+      - name: Verify source and CI artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          gh api "repos/$GH_REPO/commits/$TAG" | jq -e --arg sha "$SOURCE" '.sha == $sha' >/dev/null
+          gh api "repos/$GH_REPO/actions/runs/$CI_RUN" | jq -e --arg sha "$SOURCE" --arg tag "$TAG" \
+            '.head_sha == $sha and .head_branch == $tag and .name == "Raphael Recovery" and .event == "push" and .status == "completed" and .conclusion == "success"' >/dev/null
+          out="$RUNNER_TEMP/raphael-release"
+          gh run download "$CI_RUN" --name raphael-recovery-assets --dir "$out"
+          cd "$out"
+          test "$(find . -maxdepth 1 -type f | wc -l)" -eq 3
+          grep -Fx "Source commit: $SOURCE" BUILD-PROVENANCE.txt
+          grep -Fx 'Version: 0.6.1.raphael.r73' BUILD-PROVENANCE.txt
+          grep -Fx 'OTA build number: 215' BUILD-PROVENANCE.txt
+          sha256sum -- "$ASSET" > SHA256SUMS
+          cmp SHA256SUMS SHA256SUMS.release
+          python3 - <<'PY'
+          import hashlib
+          import os
+          from pathlib import Path
+          import zipfile
+
+          asset = os.environ['ASSET']
+          with zipfile.ZipFile(asset) as archive:
+              entries = archive.infolist()
+              assert len(entries) == 1
+              assert entries[0].filename == asset.removesuffix('.zip') + '.img'
+              assert entries[0].file_size == 64 * 1024 * 1024
+              with archive.open(entries[0]) as image:
+                  digest = hashlib.file_digest(image, 'sha256').hexdigest()
+          assert f'{digest}  recovery.img' in Path('BUILD-PROVENANCE.txt').read_text().splitlines()
+          PY
+      - name: Publish verified assets as a prerelease
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/raphael-release"
+          notes=docs/raphael-r73-release-notes.zh-CN.md
+          gh release create "$TAG" --verify-tag --title "$TITLE" --notes-file "$notes" --draft --prerelease --latest=false
+          gh release upload "$TAG" "$out/$ASSET" "$out/SHA256SUMS"
+          release_id=$(gh release view "$TAG" --json databaseId --jq .databaseId)
+          release=$(gh api "repos/$GH_REPO/releases/$release_id")
+          jq -e --arg tag "$TAG" --arg notes "$(<"$notes")" \
+            '.tag_name == $tag and .draft and .prerelease and (.body | gsub("[\r\n]+$";"")) == $notes and (.assets | length) == 2' <<< "$release" >/dev/null
+          for file in "$ASSET" SHA256SUMS; do
+            bytes=$(stat -c %s "$out/$file")
+            digest=$(sha256sum "$out/$file" | cut -d ' ' -f 1)
+            jq -e --arg name "$file" --argjson bytes "$bytes" --arg digest "sha256:$digest" \
+              'any(.assets[]; .name == $name and .size == $bytes and .digest == $digest and .state == "uploaded")' <<< "$release" >/dev/null
+          done
+          gh release edit "$TAG" --draft=false --prerelease --latest=false
+          gh api "repos/$GH_REPO/releases/tags/$TAG" | jq -e --arg tag "$TAG" \
+            '.tag_name == $tag and (.draft | not) and .prerelease and (.assets | length) == 2' >/dev/null
