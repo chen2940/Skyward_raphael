@@ -45,6 +45,18 @@ pub(crate) fn raphael_script_requirements<R: Read + Seek>(file: R) -> Result<Scr
     raphael::script_requirements(&mut open_zip(file).context("read the installer ZIP directory")?)
 }
 
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn uses_block_ota<R: Read + Seek>(zip: &ZipArchive<R>) -> bool {
+    // Full OTAs can create a stash directory even when ota-required-cache=0
+    // and the transfer lists have no stash commands.
+    zip.index_for_name(UPDATER_SCRIPT).is_some()
+        && zip.file_names().flatten().any(|name| {
+            let Some(prefix) = name.strip_suffix(".transfer.list") else { return false };
+            [".new.dat", ".new.dat.br", ".patch.dat"].iter()
+                .any(|suffix| zip.index_for_name(&format!("{prefix}{suffix}")).is_some())
+        })
+}
+
 #[cfg(test)]
 pub(crate) fn retrofit_script<R: Read + Seek>(file: R) -> Result<RetrofitScript> {
     let mut zip = open_zip(file).context("read the installer ZIP directory")?;
@@ -337,6 +349,43 @@ METADATA_SIZE=1024
             w.write_all(data).unwrap();
         }
         w.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn full_block_ota_uses_cache_even_with_no_stash_blocks() -> Result<()> {
+        let stored = CompressionMethod::Stored;
+        let binary = (UPDATE_BINARY, &b"updater"[..], stored);
+        let script = (UPDATER_SCRIPT, &b"block_image_update(...)"[..], stored);
+        let metadata = (METADATA, &b"ota-required-cache=0\nota-type=BLOCK\n"[..], stored);
+        let transfer = ("images/vendor.transfer.list", &b"4\n180\n0\n0\n"[..], stored);
+        for payload in ["images/vendor.new.dat.br", "images/vendor.new.dat", "images/vendor.patch.dat"] {
+            let zip = zip_with(&[binary, script, metadata, transfer, (payload, b"", stored)]);
+            assert!(uses_block_ota(&open_zip(Cursor::new(zip))?), "{payload}");
+        }
+        for entries in [vec![binary], vec![binary, script], vec![binary, script, transfer],
+            vec![binary, transfer, ("images/vendor.new.dat", b"", stored)]] {
+            assert!(!uses_block_ota(&open_zip(Cursor::new(zip_with(&entries)))?));
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the locally available original MIUI OTA ZIPs, opened read-only"]
+    fn official_miui_block_otas() -> Result<()> {
+        use crate::signature::{self, Verdict};
+        use std::{fs::File, io::BufReader, path::PathBuf};
+
+        let root = PathBuf::from(std::env::var_os("SKYWARD_RAPHAEL_ROM_DIR").context("set SKYWARD_RAPHAEL_ROM_DIR")?);
+        let keys = signature::raphael_keys()?;
+        for name in ["miui_RAPHAELS_V10.4.1.0.PFKCNXM_ff9fc7e2a8_9.0.zip", "miui_RAPHAEL_V12.5.6.0.RFKCNXM_f5fe3b4a6f_11.0.zip"] {
+            let path = root.join(name);
+            let open = || File::open(&path).map(|file| BufReader::with_capacity(1 << 16, file));
+            assert!(uses_block_ota(&open_zip(open()?)?), "{name}");
+            let (dynamic, script) = raphael_script(open()?)?;
+            assert!(!dynamic && matches!(script, RetrofitScript::Static(_)), "{name}: {script:?}");
+            assert_eq!(signature::verify(open()?, std::fs::metadata(&path)?.len(), &keys, |_, _| true)?, Verdict::Signed, "{name}");
+        }
+        Ok(())
     }
 
     #[test]

@@ -39,6 +39,7 @@ const ZOOM_STEP: u32 = 10;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AeraBrowser {
+    pub retro: bool,
     pub frame: Option<BrowserFrame>,
     pub stopped: bool,
     pub address: String,
@@ -87,9 +88,23 @@ impl AeraBrowser {
             .into_iter().filter(|text| !text.is_empty())
     }
 
+    pub(crate) fn retro_fullscreen(&self) -> bool {
+        self.retro && !self.stopped && self.frame.is_some()
+    }
+
     pub fn viewport(&self, theme: &Theme) -> Rect {
+        if self.retro_fullscreen() {
+            let (width, height) = (theme.m.w as f32, theme.m.h as f32);
+            let scale = (width / 720.0).min(height / 1584.0);
+            let (w, h) = (720.0 * scale, 1584.0 * scale);
+            return Rect::new((width - w) / 2.0, (height - h) / 2.0, w, h);
+        }
         let toolbar = Self::toolbar(theme);
         let top = (toolbar.y + toolbar.h + theme.m.dp(4.0)).ceil();
+        if self.retro {
+            let scale = (toolbar.w / 720.0).min((theme.m.h as f32 - top).max(1.0) / 1584.0);
+            return Rect::new((toolbar.w - 720.0 * scale) / 2.0, top, 720.0 * scale, 1584.0 * scale);
+        }
         let bottom = Self::address_row_at(theme, false).y - theme.m.dp(4.0);
         let height = (bottom - top).max(1.0);
         let width = theme.m.w as f32;
@@ -99,6 +114,7 @@ impl AeraBrowser {
 
     pub fn visible_viewport(&self, theme: &Theme) -> Rect {
         let mut viewport = self.viewport(theme);
+        if self.retro { return viewport; }
         viewport.h = viewport.h.min((self.footer_top(theme) - viewport.y).max(0.0));
         viewport
     }
@@ -124,6 +140,15 @@ fn bilibili_player_url(url: &str) -> Option<String> {
 }
 
 impl App {
+    pub(super) fn retro_fullscreen(&self) -> bool {
+        self.screen() == Screen::Aera && self.state.aera_browser.as_ref().is_some_and(AeraBrowser::retro_fullscreen)
+    }
+
+    pub fn begin_aera_retro(&mut self, notice: String) {
+        self.begin_aera_browser(notice);
+        if let Some(surface) = self.state.aera_browser.as_mut() { surface.retro = true; }
+    }
+
     pub fn begin_aera_browser(&mut self, notice: String) {
         if self.screen() != Screen::Aera { return; }
         self.state.aera_browser = Some(AeraBrowser { notice, zoom: DEFAULT_ZOOM, ..Default::default() });
@@ -274,6 +299,7 @@ impl App {
 
     pub(super) fn aera_browser_action(&mut self, action: BrowserAction) -> Vec<Effect> {
         let Some(browser) = self.state.aera_browser.as_mut() else { return Vec::new(); };
+        if browser.retro { return Vec::new(); }
         match action {
             BrowserAction::Manager => {
                 browser.manager = !browser.manager;
@@ -385,12 +411,14 @@ impl App {
         if self.screen() != Screen::Aera { return None; }
         let browser = self.state.aera_browser.as_mut()?;
         let frame = browser.frame.as_ref()?;
-        if browser.manager || browser.draft.is_some() || frame.size() != (1080, 2100) { return None; }
+        let (w, h) = if browser.retro { (720, 1584) } else { (360, 700) };
+        let expected = if browser.retro { (w, h) } else { (1080, 2100) };
+        if browser.manager || browser.draft.is_some() || frame.size() != expected { return None; }
         let viewport = browser.viewport(theme);
         let visible = browser.visible_viewport(theme);
         let at = |x: f32, y: f32| (
-            ((x - viewport.x) * 360.0 / viewport.w).clamp(0.0, 359.0) as u32,
-            ((y - viewport.y) * 700.0 / viewport.h).clamp(0.0, 699.0) as u32,
+            ((x - viewport.x) * w as f32 / viewport.w).clamp(0.0, (w - 1) as f32) as u32,
+            ((y - viewport.y) * h as f32 / viewport.h).clamp(0.0, (h - 1) as f32) as u32,
         );
         let (kind, (x, y)) = match event {
             Touch::Down(x, y) if visible.contains(x, y) && x >= theme.m.dp(20.0) && x < theme.m.w as f32 - theme.m.dp(20.0) => {
@@ -433,6 +461,74 @@ mod tests {
         let frame = BrowserFrame::bgrx((1, 1), vec![0, 0, 0, 255]).unwrap();
         app.aera_browser_update(Some(frame), Some("https://example.org".into()), None, None);
         app
+    }
+
+    fn starting_retro() -> App {
+        let mut app = App::new(Screen::AeraCatalog, 1080, 2340, 440.0 / 160.0);
+        app.open_aera(crate::app::AeraPage { title: "RetroArch".into(), ..Default::default() });
+        app.begin_aera_retro("Starting...".into());
+        app
+    }
+
+    fn retro_frame(color: [u8; 4]) -> BrowserFrame {
+        BrowserFrame::bgrx((720, 1584), color.repeat(720 * 1584)).unwrap()
+    }
+
+    #[test]
+    fn retro_fullscreen_uses_full_height_and_preserves_portrait_touch_coordinates() {
+        let mut app = starting_retro();
+        let (fonts, info) = (super::super::testing::fonts(), super::super::testing::info());
+        let mut out = crate::Canvas::new(1080, 2340);
+        app.compose(&mut out, &fonts, &info, "12:00", 5000);
+        assert!(!app.retro_fullscreen());
+        assert!(app.frame.as_ref().unwrap().hits.iter().any(|hit| hit.action == Action::Browser(BrowserAction::Close)));
+
+        app.aera_browser_update(Some(retro_frame([13, 22, 35, 0])), None, None, None);
+        app.compose(&mut out, &fonts, &info, "12:00", 5016);
+        assert!(app.retro_fullscreen());
+        assert!(app.frame.as_ref().unwrap().hits.is_empty());
+        let theme = app.theme();
+        let viewport = app.state.aera_browser.as_ref().unwrap().viewport(&theme);
+        assert_eq!(viewport.centre(), (540.0, 1170.0));
+        assert!((viewport.y).abs() < 0.01 && (viewport.h - 2340.0).abs() < 0.01);
+        assert!((viewport.w / viewport.h - 720.0 / 1584.0).abs() < 0.001);
+        let pixel = |x: usize, y: usize| &out.data[(y * 1080 + x) * 4..][..4];
+        assert_eq!(pixel(0, 1170), [0, 0, 0, 255]);
+        assert_eq!(pixel(540, 0), [35, 22, 13, 255]);
+        assert_eq!(pixel(540, 2339), [35, 22, 13, 255]);
+        assert_eq!(app.touch(Touch::Down(540.0, 1170.0), &fonts, 5020),
+            vec![Effect::WebInput(WebInput::Touch(6, 360, 792))]);
+        assert_eq!(app.touch(Touch::Up, &fonts, 5024),
+            vec![Effect::WebInput(WebInput::Touch(8, 360, 792))]);
+        assert_eq!(app.key(Key::Back, 5030), vec![Effect::CloseAera]);
+        assert_eq!(app.screen(), Screen::AeraCatalog);
+        assert!(!app.retro_fullscreen());
+    }
+
+    #[test]
+    fn retro_fullscreen_keeps_recovery_edge_swipes() {
+        let (fonts, info) = (super::super::testing::fonts(), super::super::testing::info());
+        for (start, direction) in [(25.0, 1.0), (1055.0, -1.0)] {
+            let mut app = starting_retro();
+            app.aera_browser_update(Some(retro_frame([0, 0, 0, 0])), None, None, None);
+            app.frame(&fonts, &info);
+            assert!(app.touch(Touch::Down(start, 1170.0), &fonts, 5000).is_empty());
+            assert!(app.touch(Touch::Move(start + direction * 70.0, 1170.0), &fonts, 5008).is_empty());
+            app.touch(Touch::Move(start + direction * 200.0, 1170.0), &fonts, 5016);
+            assert_eq!(app.touch(Touch::Up, &fonts, 5024), vec![Effect::CloseAera]);
+            assert_eq!(app.screen(), Screen::AeraCatalog);
+        }
+    }
+
+    #[test]
+    fn retro_worker_exit_restores_close_button() {
+        let mut app = starting_retro();
+        let (fonts, info) = (super::super::testing::fonts(), super::super::testing::info());
+        app.aera_browser_update(Some(retro_frame([0, 0, 0, 0])), None, None, None);
+        app.end_aera_browser("RetroArch stopped.".into());
+        assert!(!app.retro_fullscreen());
+        assert_eq!(tap(&mut app, &fonts, &info, Action::Browser(BrowserAction::Close)), vec![Effect::CloseAera]);
+        assert_eq!(app.screen(), Screen::AeraCatalog);
     }
 
     #[test]

@@ -20,10 +20,22 @@ const PACKET: usize = 2072;
 const WIDTH: u32 = 1080;
 const HEIGHT: u32 = 2100;
 const FRAME: usize = (WIDTH * HEIGHT * 4) as usize;
+#[cfg(target_os = "android")]
 const SHARED: usize = 2 * FRAME;
 const GRACE: Duration = Duration::from_millis(350);
 const STARTUP: Duration = Duration::from_secs(25);
 const WEB_PROCESS_STOPPED: &str = "Browser process stopped.";
+const RETRO_MAGIC: u32 = 0x41525241;
+const RETRO_SIZE: (u32, u32) = (720, 1584);
+const RETRO_PACKET: usize = 152;
+#[cfg(target_os = "android")]
+const RETRO_UID: u32 = 99092;
+
+fn retro_packet(kind: u32, sequence: u32, x: u32, y: u32, value: u32) -> [u8; PACKET] {
+    let mut bytes = packet(kind, sequence, x, y, value, "");
+    bytes[..4].copy_from_slice(&RETRO_MAGIC.to_le_bytes());
+    bytes
+}
 
 fn syscall(result: i32) -> io::Result<i32> {
     if result < 0 { Err(io::Error::last_os_error()) } else { Ok(result) }
@@ -64,44 +76,63 @@ fn parse(bytes: &[u8; PACKET], previous: u32) -> Result<Update> {
     })
 }
 
+fn parse_retro(bytes: &[u8; PACKET], previous: u32) -> Result<Update> {
+    let [magic, kind, seq, x, y, size] = std::array::from_fn(|i| {
+        u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap())
+    });
+    let text = &bytes[24..RETRO_PACKET];
+    let end = text.iter().position(|&b| b == 0).context("unterminated RetroArch packet")?;
+    ensure!(magic == RETRO_MAGIC, "invalid RetroArch packet magic");
+    let label = || String::from_utf8_lossy(&text[..end]).chars().filter(|ch| !ch.is_control()).collect();
+    Ok(match kind {
+        32 if seq == previous.wrapping_add(1) && (x, y) == RETRO_SIZE && size == x * y * 4 => Update::Pixels(seq),
+        33 => Update::Ignore,
+        34 => Update::Error(label()),
+        _ => anyhow::bail!("invalid RetroArch worker message ({kind})"),
+    })
+}
+
 struct Frames {
     shared: *mut libc::c_void,
     snapshots: [Arc<Vec<u8>>; 2],
+    size: (u32, u32),
 }
 
 impl Frames {
-    fn new() -> Result<(Self, OwnedFd)> {
+    fn new(size: (u32, u32)) -> Result<(Self, OwnedFd)> {
+        let shared = (size.0 * size.1 * 8) as usize;
         let fd = syscall(unsafe { libc::syscall(libc::SYS_memfd_create, c"skyward-aera-frame".as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) } as i32)?;
         let fd = unsafe { OwnedFd::from_raw_fd(fd) };
         let raw = fd.as_raw_fd();
-        syscall(unsafe { libc::ftruncate(raw, SHARED as libc::off_t) })?;
+        syscall(unsafe { libc::ftruncate(raw, shared as libc::off_t) })?;
         syscall(unsafe { libc::fcntl(raw, libc::F_ADD_SEALS, libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL) })?;
-        let ptr = unsafe { libc::mmap(std::ptr::null_mut(), SHARED, libc::PROT_READ, libc::MAP_SHARED, raw, 0) };
+        let ptr = unsafe { libc::mmap(std::ptr::null_mut(), shared, libc::PROT_READ, libc::MAP_SHARED, raw, 0) };
         ensure!(ptr != libc::MAP_FAILED, "map browser frame buffer: {}", io::Error::last_os_error());
-        Ok((Self { shared: ptr, snapshots: [Arc::default(), Arc::default()] }, fd))
+        Ok((Self { shared: ptr, snapshots: [Arc::default(), Arc::default()], size }, fd))
     }
 
     fn copy(&mut self, seq: u32) -> Result<BrowserFrame> {
+        let len = (self.size.0 * self.size.1 * 4) as usize;
         let slot = seq as usize % 2;
         let snapshot = &mut self.snapshots[slot];
         if Arc::get_mut(snapshot).is_none() {
             *snapshot = Arc::default();
         }
         let pixels = Arc::get_mut(snapshot).expect("private snapshot");
-        if pixels.len() < FRAME {
-            pixels.reserve_exact(FRAME - pixels.len());
+        if pixels.len() < len {
+            pixels.reserve_exact(len - pixels.len());
         }
         unsafe {
-            let source = self.shared.cast::<u8>().add(slot * FRAME);
-            std::ptr::copy_nonoverlapping(source, pixels.as_mut_ptr(), FRAME);
-            pixels.set_len(FRAME);
+            let source = self.shared.cast::<u8>().add(slot * len);
+            std::ptr::copy_nonoverlapping(source, pixels.as_mut_ptr(), len);
+            pixels.set_len(len);
         }
-        BrowserFrame::shared_bgrx((WIDTH, HEIGHT), Arc::clone(snapshot))
+        BrowserFrame::shared_bgrx(self.size, Arc::clone(snapshot))
     }
 }
 
 impl Drop for Frames {
-    fn drop(&mut self) { unsafe { libc::munmap(self.shared, SHARED); } }
+    fn drop(&mut self) { unsafe { libc::munmap(self.shared, (self.size.0 * self.size.1 * 8) as usize); } }
 }
 
 #[derive(Default)]
@@ -130,6 +161,7 @@ impl ExitReport {
 }
 
 pub struct BrowserSession {
+    retro: bool,
     channel: OwnedFd,
     frames: Frames,
     _root: tempfile::TempDir,
@@ -207,7 +239,7 @@ impl BrowserSession {
             }
         } };
         let audio = speaker_volume.filter(|_| package.plugin.official && package.plugin.audio_output
-            && std::path::Path::new(crate::media::PLAYER).is_file()).and_then(|volume| match audio::AudioBridge::start(volume) {
+            && std::path::Path::new(crate::media::PLAYER).is_file()).and_then(|volume| match audio::AudioBridge::start(volume, downloads::BROWSER_UID) {
             Ok(bridge) => Some(bridge),
             Err(error) => {
                 let _ = skyward_sys::kmsg(&format!("AERA audio: cannot start bridge: {error}"));
@@ -222,7 +254,42 @@ impl BrowserSession {
     }
 
     fn launch(mut command: Command, root: tempfile::TempDir, downloads: Option<Downloads>) -> Result<Self> {
-        let (frames, memfd) = Frames::new()?;
+        Self::launch_isolated(&mut command, root, downloads, false)
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn start_retro(mut package: super::Package, speaker_volume: Option<u8>) -> Result<Self> {
+        const JAIL: &str = "/system/bin/skyward-aera-browser-jail";
+        ensure!(package.plugin.kind == super::Kind::RetroArch && package.plugin.official, "expected official RetroArch package");
+        ensure!(std::path::Path::new(JAIL).is_file(), "AERA isolation is not packaged in this Recovery");
+        let meminfo = std::fs::read_to_string("/proc/meminfo")?;
+        let available = meminfo.lines().find_map(|line| line.strip_prefix("MemAvailable:")?
+            .split_whitespace().next()?.parse::<u64>().ok()).unwrap_or(0);
+        ensure!(available >= (package.plugin.expanded + (128 << 20)).div_ceil(1024), "not enough available RAM for RetroArch");
+        let root = tempfile::Builder::new().prefix("skyward-aera-retro-")
+            .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700)).tempdir_in("/tmp")?;
+        package.stage(root.path()).context("stage signed RetroArch runtime")?;
+        let mut command = Command::new(JAIL);
+        command.arg("--retroarch").arg(root.path());
+        if package.plugin.read_only_storage { command.arg("--roms"); }
+        let audio = speaker_volume.filter(|_| package.plugin.audio_output && std::path::Path::new(crate::media::PLAYER).is_file())
+            .and_then(|volume| audio::AudioBridge::start(volume, RETRO_UID).ok());
+        let mut session = Self::launch_isolated(&mut command, root, None, true)?;
+        session.audio = audio;
+        Ok(session)
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn is_retro(&self) -> bool { self.retro }
+
+    fn packet_size(&self) -> usize { if self.retro { RETRO_PACKET } else { PACKET } }
+
+    fn parse(&self, bytes: &[u8; PACKET]) -> Result<Update> {
+        if self.retro { parse_retro(bytes, self.sequence) } else { parse(bytes, self.sequence) }
+    }
+
+    fn launch_isolated(command: &mut Command, root: tempfile::TempDir, downloads: Option<Downloads>, retro: bool) -> Result<Self> {
+        let (frames, memfd) = Frames::new(if retro { RETRO_SIZE } else { (WIDTH, HEIGHT) })?;
         let mut pair = [-1; 2];
         syscall(unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0, pair.as_mut_ptr()) })?;
         let (channel, peer) = unsafe { (OwnedFd::from_raw_fd(pair[0]), OwnedFd::from_raw_fd(pair[1])) };
@@ -258,7 +325,7 @@ impl BrowserSession {
             Ok(())
         }); }
         let child = command.spawn().context("start trusted AERA Browser launcher")?;
-        Ok(Self { channel, frames, _root: root, child, reaped: false, closing: None,
+        Ok(Self { retro, channel, frames, _root: root, child, reaped: false, closing: None,
             forced: false, started: Instant::now(), framed: false, sequence: 0,
             report: ExitReport::default(), retry_address: None, awaiting_retry_uri: false, downloads,
             #[cfg(target_os = "android")]
@@ -267,8 +334,9 @@ impl BrowserSession {
     }
 
     fn send(&self, bytes: [u8; PACKET]) -> io::Result<()> {
-        let count = unsafe { libc::send(self.channel.as_raw_fd(), bytes.as_ptr().cast(), PACKET, libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL) };
-        if count == PACKET as isize { Ok(()) }
+        let size = self.packet_size();
+        let count = unsafe { libc::send(self.channel.as_raw_fd(), bytes.as_ptr().cast(), size, libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL) };
+        if count == size as isize { Ok(()) }
         else if count < 0 { Err(io::Error::last_os_error()) }
         else { Err(io::Error::other("short AERA Browser packet")) }
     }
@@ -276,7 +344,15 @@ impl BrowserSession {
     pub fn input(&self, input: WebInput) -> Result<()> {
         if self.is_closing() { return Ok(()); }
         let discardable = matches!(input, WebInput::Touch(7, ..));
-        let bytes = match input {
+        let bytes = if self.retro {
+            match input {
+                WebInput::Touch(kind, x, y) => {
+                    ensure!((6..=8).contains(&kind) && x < RETRO_SIZE.0 && y < RETRO_SIZE.1, "invalid RetroArch touch");
+                    retro_packet(kind - 5, 0, x, y, 0)
+                }
+                _ => return Ok(()),
+            }
+        } else { match input {
             WebInput::Back => packet(2, 0, 0, 0, 0, ""),
             WebInput::Forward => packet(3, 0, 0, 0, 0, ""),
             WebInput::Reload => packet(4, 0, 0, 0, 0, ""),
@@ -295,7 +371,7 @@ impl BrowserSession {
                 ensure!(uri.len() < 2048 && !uri.contains('\0'), "invalid browser address");
                 packet(1, 0, 0, 0, 0, &uri)
             }
-        };
+        } };
         if let Err(error) = self.send(bytes) {
             if discardable && error.kind() == io::ErrorKind::WouldBlock { return Ok(()); }
             return Err(error.into());
@@ -314,13 +390,13 @@ impl BrowserSession {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
                 Err(error) => return Err(error.into()),
             };
-            match parse(&bytes, self.sequence)? {
+            match self.parse(&bytes)? {
                 Update::Pixels(sequence) => {
                     let copy_at = Instant::now();
                     view.frame = Some(self.frames.copy(sequence)?);
                     view.copy_us = copy_at.elapsed().as_micros() as u64;
-                    self.send(packet(10, sequence, 0, 0, 0, ""))?;
-                    if !self.framed {
+                    self.send(if self.retro { retro_packet(6, sequence, 0, 0, 0) } else { packet(10, sequence, 0, 0, 0, "") })?;
+                    if !self.framed && !self.retro {
                         self.input(WebInput::Zoom(skyward_ui::app::AERA_BROWSER_DEFAULT_ZOOM))?;
                         if let Some(address) = self.retry_address.take() {
                             self.input(WebInput::Navigate(address))?;
@@ -353,7 +429,7 @@ impl BrowserSession {
                 Update::Ignore => (),
             }
         }
-        ensure!(self.framed || self.is_closing() || self.started.elapsed() < STARTUP, "AERA Browser first frame timed out");
+        ensure!(self.framed || self.is_closing() || self.started.elapsed() < STARTUP, "AERA runtime first frame timed out");
         Ok(view)
     }
 
@@ -393,11 +469,12 @@ impl BrowserSession {
 
     fn receive(&self) -> io::Result<Option<[u8; PACKET]>> {
         let mut bytes = [0; PACKET];
-        let count = unsafe { libc::recv(self.channel.as_raw_fd(), bytes.as_mut_ptr().cast(), PACKET, libc::MSG_DONTWAIT | libc::MSG_TRUNC) };
+        let size = self.packet_size();
+        let count = unsafe { libc::recv(self.channel.as_raw_fd(), bytes.as_mut_ptr().cast(), size, libc::MSG_DONTWAIT | libc::MSG_TRUNC) };
         match count {
             -1 => Err(io::Error::last_os_error()),
             0 => Ok(None),
-            n if n == PACKET as isize => Ok(Some(bytes)),
+            n if n == size as isize => Ok(Some(bytes)),
             _ => Err(io::Error::new(io::ErrorKind::InvalidData, "invalid AERA Browser packet size")),
         }
     }
@@ -415,7 +492,7 @@ impl BrowserSession {
         for _ in 0..128 {
             match self.receive() {
                 Ok(Some(bytes)) => {
-                    if let Ok(Update::Error(message)) = parse(&bytes, self.sequence) {
+                    if let Ok(Update::Error(message)) = self.parse(&bytes) {
                         self.report.worker_error(&message);
                     }
                 }
@@ -435,7 +512,7 @@ impl BrowserSession {
         self.closing = Some(Instant::now());
         #[cfg(target_os = "android")]
         if let Some(audio) = &self.audio { audio.stop(); }
-        let _ = self.send(packet(11, 0, 0, 0, 0, ""));
+        let _ = self.send(if self.retro { retro_packet(5, 0, 0, 0, 0) } else { packet(11, 0, 0, 0, 0, "") });
     }
 
     fn force(&mut self) -> io::Result<()> {
@@ -472,6 +549,21 @@ impl Drop for BrowserSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retro_frames_require_the_exact_geometry_and_sequence() -> Result<()> {
+        let (w, h) = RETRO_SIZE;
+        let message = retro_packet(32, 1, w, h, w * h * 4);
+        assert!(matches!(parse_retro(&message, 0)?, Update::Pixels(1)));
+        assert!(parse_retro(&message, 1).is_err());
+        assert!(parse_retro(&retro_packet(32, 1, w, h, w * h), 0).is_err());
+        assert!(parse_retro(&packet(32, 1, w, h, w * h * 4, ""), 0).is_err());
+        assert!(parse_retro(&retro_packet(3, 0, 0, 0, 0), 0).is_err());
+        let (mut frames, fd) = Frames::new(RETRO_SIZE)?;
+        assert_eq!(unsafe { libc::lseek(fd.as_raw_fd(), 0, libc::SEEK_END) }, i64::from(w * h * 8));
+        assert_eq!(frames.copy(1)?.size(), RETRO_SIZE);
+        Ok(())
+    }
 
     #[test]
     fn stages_selected_font_and_escaped_generic_family_aliases() -> Result<()> {
@@ -540,7 +632,7 @@ mod tests {
 
     #[test]
     fn shared_buffer_has_two_fixed_readable_slots() -> Result<()> {
-        let (mut frames, fd) = Frames::new()?;
+        let (mut frames, fd) = Frames::new((WIDTH, HEIGHT))?;
         assert_eq!(unsafe { libc::ftruncate(fd.as_raw_fd(), 0) }, -1);
         let raw = [0x33_u8, 0x22, 0x11, 0x01];
         assert_eq!(unsafe { libc::pwrite(fd.as_raw_fd(), raw.as_ptr().cast(), 4, FRAME as libc::off_t) }, 4);

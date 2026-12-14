@@ -86,6 +86,7 @@ pub struct Options {
     pub prepare_raphael_cust_pool: Option<fn(&skyward_lp::Metadata) -> anyhow::Result<()>>,
     pub check_raphael_static: Option<fn() -> anyhow::Result<[u64; 2]>>,
     pub prepare_raphael_static: Option<fn() -> anyhow::Result<()>>,
+    pub release_raphael_static_script_mounts: Option<fn(Option<&std::path::Path>) -> anyhow::Result<()>>,
     pub prepare_external_raphael_script: Option<fn() -> anyhow::Result<()>>,
     pub prepare_raphael_physical: Option<fn(&str, (u32, u32), Option<&std::path::Path>) -> anyhow::Result<()>>,
     pub before_raphael_write: Option<std::sync::Arc<dyn Fn() -> anyhow::Result<Box<dyn Send>> + Send + Sync>>,

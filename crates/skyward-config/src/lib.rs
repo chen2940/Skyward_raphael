@@ -1058,12 +1058,23 @@ mod tests {
         assert!(!default.can_suspend(true, true, false));
         let kept = Display { keep_kms_active: true, ..default };
         assert!(!kept.can_suspend(true, true, false));
+        let opted_in = Display { keep_kms_active: true, suspend_with_kms_active: true, ..Display::default() };
+        assert!(opted_in.can_suspend(true, true, false));
+        assert!(!opted_in.can_suspend(false, true, false));
+        assert!(!opted_in.can_suspend(true, false, false));
         for profile in [include_str!("../../../devices/local/raphael.toml"), include_str!("../../../devices/local/raphael-dynamic.toml")] {
             let display = DeviceConfig::parse(profile).unwrap().display;
             assert!(display.keep_kms_active);
-            assert!(display.can_suspend(true, true, false));
-            assert!(!display.can_suspend(false, true, false));
-            assert!(!display.can_suspend(true, false, false));
+            assert!(!display.can_suspend(true, true, false));
+        }
+    }
+
+    #[test]
+    fn raphael_touch_feedback_has_a_light_setting_in_both_profile_sources() {
+        for profile in [include_str!("../../../devices/local/raphael.toml"), include_str!("../../../devices/local/raphael-dynamic.toml")] {
+            let haptics = DeviceConfig::parse(profile).unwrap().haptics.unwrap();
+            assert_eq!(haptics.qti_waveform, Some(3));
+            assert_eq!(haptics.strength, Strength { lightest: 0.25, strongest: 1.0 });
         }
     }
 

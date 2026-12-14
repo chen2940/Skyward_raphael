@@ -54,8 +54,8 @@ pub struct Protector {
     /// What the secret that opens the blob takes besides what the user
     /// knows.
     pub bound: Bound,
-    /// What the phone recorded about the screen lock the user set, where
-    /// one is set. A user who has set none has nothing recorded.
+    /// Password data, which older Android releases also record for users
+    /// without a screen lock.
     pub lock: Option<Lock>,
 }
 
@@ -75,6 +75,20 @@ impl Protector {
 
     pub fn key_alias(&self) -> String {
         format!("synthetic_password_{}", self.id.trim_start_matches('0'))
+    }
+
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn legacy_gatekeeper_input(&self, credential: Option<&[u8]>) -> Result<(Vec<u8>, Option<&[u8]>)> {
+        ensure!(credential.is_some() == self.credential_lock().is_some(), "the credential does not match the recorded screen-lock type");
+        let Some(lock) = &self.lock else {
+            return Ok((stretched_without_credential(), None));
+        };
+        // Android 9 and 10 also enrolled the default credential for
+        // secdiscardable protectors. Only records without an enrolment can
+        // omit the auth token.
+        ensure!(credential.is_none() || !lock.enrolled.is_empty(), "the screen lock has no Gatekeeper enrolment");
+        let enrolled = (!lock.enrolled.is_empty()).then_some(lock.enrolled.as_slice());
+        Ok((lock.stretched(credential.unwrap_or_default())?, enrolled))
     }
 }
 
@@ -128,6 +142,8 @@ pub struct Lock {
 impl Lock {
     pub const NONE: i32 = -1;
     pub const PATTERN: i32 = 1;
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) const LEGACY_PASSWORD: i32 = 2;
     pub const PIN: i32 = 3;
     pub const PASSWORD: i32 = 4;
 
@@ -349,6 +365,43 @@ mod tests {
         assert_eq!(hex::encode(lock.stretched(&[]).unwrap()), "cf8b040fa463a150629b66dfd6d283ca0d8eb6a96206078b9129ed09f31cc388");
         let protector = Protector { id: "1".into(), blob: vec![], bound: Bound::Weaver(0), lock: Some(lock) };
         assert!(protector.credential_lock().is_none());
+    }
+
+    #[test]
+    fn legacy_none_with_enrolment_uses_the_default_password_and_still_requires_a_token() {
+        // An upgrade can retain v2; Android 10 also creates v3 protectors.
+        for (layout, version) in [(2, PasswordVersion::V2), (3, PasswordVersion::V3)] {
+            let lock = Lock::of(&recorded(Lock::NONE, &[0xCD; 16], b"enrolled")).unwrap();
+            let protector = Protector { id: "1".into(), blob: vec![layout, 0, 1], bound: Bound::Secdiscardable(vec![]), lock: Some(lock) };
+            assert_eq!(content(&protector.blob).unwrap().0, version);
+            assert!(protector.credential_lock().is_none());
+            let (stretched, enrolled) = protector.legacy_gatekeeper_input(None).unwrap();
+            assert_eq!(hex::encode(stretched), "cf8b040fa463a150629b66dfd6d283ca0d8eb6a96206078b9129ed09f31cc388");
+            assert_eq!(enrolled, Some(b"enrolled".as_slice()));
+            assert!(protector.legacy_gatekeeper_input(Some(b"1234")).is_err());
+        }
+    }
+
+    #[test]
+    fn legacy_none_without_enrolment_does_not_require_a_token() {
+        let mut protector = Protector { id: "1".into(), blob: vec![], bound: Bound::Secdiscardable(vec![]), lock: None };
+        assert_eq!(protector.legacy_gatekeeper_input(None).unwrap(), (stretched_without_credential(), None));
+        protector.lock = Some(Lock::of(&recorded(Lock::NONE, &[0xCD; 16], &[])).unwrap());
+        let (stretched, enrolled) = protector.legacy_gatekeeper_input(None).unwrap();
+        assert_eq!(hex::encode(stretched), "cf8b040fa463a150629b66dfd6d283ca0d8eb6a96206078b9129ed09f31cc388");
+        assert_eq!(enrolled, None);
+    }
+
+    #[test]
+    fn legacy_screen_lock_requires_both_a_user_credential_and_enrolment() {
+        for kind in [Lock::PATTERN, Lock::LEGACY_PASSWORD, Lock::PIN, Lock::PASSWORD] {
+            let lock = Lock::of(&recorded(kind, &[0xCD; 16], b"enrolled")).unwrap();
+            let mut protector = Protector { id: "1".into(), blob: vec![], bound: Bound::Secdiscardable(vec![]), lock: Some(lock) };
+            assert!(protector.legacy_gatekeeper_input(None).is_err());
+            assert_eq!(protector.legacy_gatekeeper_input(Some(b"1234")).unwrap().1, Some(b"enrolled".as_slice()));
+            protector.lock.as_mut().unwrap().enrolled.clear();
+            assert!(protector.legacy_gatekeeper_input(Some(b"1234")).is_err());
+        }
     }
 
     #[test]

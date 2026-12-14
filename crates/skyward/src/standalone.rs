@@ -388,6 +388,21 @@ pub fn check_raphael_static_install() -> Result<[u64; 2]> {
 #[cfg(target_os = "android")]
 pub fn release_for_install() -> Result<()> {
     check_raphael_static_install()?;
+    release_rom_mounts(None, true)
+}
+
+#[cfg(target_os = "android")]
+pub fn release_script_mounts(source: Option<&Path>) -> Result<()> {
+    release_rom_mounts(source, false)
+}
+
+#[cfg(target_os = "android")]
+fn release_rom_mounts(source: Option<&Path>, whole_rom: bool) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let source_device = source.map(|path| fs::metadata(path).map(|info| {
+        let device = info.dev() as libc::dev_t;
+        (libc::major(device) as u32, libc::minor(device) as u32)
+    })).transpose().context("locate the install script's ZIP filesystem")?;
     let mut devices = Vec::new();
     for (name, expected) in [("system", "/system_root"), ("vendor", "/vendor"), ("cust", "/cust")] {
         if !present(name)? {
@@ -402,6 +417,7 @@ pub fn release_for_install() -> Result<()> {
         ensure!(points.len() <= 1 && points.iter().all(|at| at == point), "{name} is mounted outside {expected}");
         if let Some(visible) = &visible {
             ensure!((visible.device == number || old.is_some()) && visible.root == Path::new("/"), "unexpected mount at {expected}");
+            ensure!(source_device != Some(visible.device), "{name} contains the install ZIP; move it to Data or USB storage first");
         }
         if let Some(old) = &old {
             ensure!(mount::points_of(devnum(old)?)? == [point], "old system is mounted outside {expected}");
@@ -409,6 +425,9 @@ pub fn release_for_install() -> Result<()> {
         devices.push((path, point, visible.is_some(), old));
     }
     let points: Vec<_> = devices.iter().filter_map(|(_, point, mounted, _)| mounted.then_some(*point)).collect();
+    if points.is_empty() && !whole_rom {
+        return Ok(());
+    }
     let modem = crate::raphael_unmount::prepare_rom(&points)?;
     for (_, point, mounted, old) in &devices {
         if *mounted {
@@ -419,7 +438,8 @@ pub fn release_for_install() -> Result<()> {
         }
     }
     use std::os::unix::fs::OpenOptionsExt;
-    for path in devices.iter().map(|(path, _, _, _)| path).chain(modem.iter()) {
+    for path in devices.iter().filter(|(_, _, mounted, _)| whole_rom || *mounted)
+        .map(|(path, _, _, _)| path).chain(modem.iter()) {
         fs::OpenOptions::new().read(true).custom_flags(libc::O_EXCL).open(path)
             .with_context(|| format!("{} is still in use; do not run the static installer", path.display()))?;
     }

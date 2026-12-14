@@ -18,7 +18,12 @@ Recovery 界面缺字时仍由内置字体补齐，终端保留原等宽字体�
 
 `python3 scripts/package-aera-misans.py` 使用仓库中的原始 `MiSansVF.ttf` 生成 `target/aera-plugins/MiSans-VF-1.0.0.aerap`。整个原文件原样封装，不裁减字形或可变轴。该包未签名，测试时需要打开「允许非官方 AERA 插件」。
 
-SysInfo 使用 Host API 2 的握手、页面、按钮、指标分组、状态和退出。Browser 1.5.6 使用 [上游独立浏览器帧协议](https://github.com/AERA-Plugins/browser/blob/v1.5.6/source/protocol.hpp)，不走 API 2 的 root 会话，也不会在隔离失败时退回 root。浏览器以专用 UID/GID、只读运行时、私有挂载和 seccomp 启动，仅开放联网及渲染需要的 GPU 与分配器设备。支持页面、触控、地址栏、前进、后退、刷新、基本键盘及下文所述的受限下载；不开放音频、一般共享存储或持久浏览数据。RetroArch、Telegram 等其他专用包不受支持。
+SysInfo 使用 Host API 2 的握手、页面、按钮、指标分组、状态和退出。Browser 1.5.6 使用 [上游独立浏览器帧协议](https://github.com/AERA-Plugins/browser/blob/v1.5.6/source/protocol.hpp)，不走 API 2 的 root 会话，也不会在隔离失败时退回 root。浏览器以专用 UID/GID、只读运行时、私有挂载和 seccomp 启动，仅开放联网及渲染需要的 GPU 与分配器设备。支持页面、触控、地址栏、前进、后退、刷新、基本键盘及下文所述的受限下载和音频；不开放一般共享存储或持久浏览数据。
+
+### 独立应用运行时
+
+- RetroArch：`test209` 接入官方签名包 `1.1.2` 的软件帧、触控和 PCM 音频协议。打开后可先用包内 2048 测试；如需读取自己的 ROM，将其放在 `/sdcard/Skyward/ROMs`，插件内对应 `/storage/ROMs` 且只读。没有开放 GPU、原始输入、声卡、互联网或整个共享存储；存档和即时存档仍在临时目录，退出后不保留。
+- Telegram：能识别官方签名包 `1.3.5`，暂不可启动。它需要独立的登录状态机、凭据输入、加密会话和附件代理，不能套用浏览器的共享帧模式，也不会回退到 root 执行。
 
 官方浏览器包声明 `download-storage` 后可下载普通 HTTP(S) 附件。从 `test35` 起，复用原有 `Skyward` 目录，完成文件保存到 `/sdcard/Skyward/Download`，同名文件追加编号，不覆盖原件；旧的小写目录及文件不会自动迁移或删除。浏览器只能写入本次会话的暂存目录，不能读取已有下载。关闭浏览器会中断未完成的下载并清理暂存目录。验证并挂载磁盘上的下载暂存目录后，启动器不再额外限制单文件为 256 MiB；下载仍受存储可用空间及文件系统上限约束，浏览器的 RAM 临时目录配额不变。
 

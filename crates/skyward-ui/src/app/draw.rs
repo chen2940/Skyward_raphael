@@ -447,8 +447,10 @@ impl App {
                 widgets::indeterminate_bar(out, &t, Rect { y, ..track }, now);
             }
         }
-        widgets::status_bar(out, &t, f, &self.bar(clock, info), t.pal.status);
-        self.paint_clock_badges(out, &t, f);
+        if !self.retro_fullscreen() {
+            widgets::status_bar(out, &t, f, &self.bar(clock, info), t.pal.status);
+            self.paint_clock_badges(out, &t, f);
+        }
         if let Some((text, _)) = &self.toast {
             widgets::toast(out, &t, f, text);
         }
@@ -483,7 +485,7 @@ impl App {
             }
         };
         let frame = self.frame.as_ref().expect("a page is drawn from its frame");
-        let backdrop = self.state.wallpaper.as_ref().filter(|_| frame.hero.is_none()).map(|(_, wallpaper)| {
+        let backdrop = self.state.wallpaper.as_ref().filter(|_| frame.hero.is_none() && !self.retro_fullscreen()).map(|(_, wallpaper)| {
             crate::wallpaper::Backdrop::get(&mut self.wallpaper_backdrop, wallpaper, out, frame.bg, t.dark)
         });
         let strip = frame.pinned.as_ref().map(|pinned| (pinned, pinned_top(t, pinned, offset).round()));

@@ -61,6 +61,9 @@ enum Cmd {
         binary: PathBuf,
         #[arg(long)]
         aera_browser_jail: PathBuf,
+        /// Known Raphael Android 11 SQE firmware, for a local test image only.
+        #[arg(long)]
+        test_gpu_firmware: Option<PathBuf>,
         #[arg(long)]
         version: String,
         #[arg(long)]
@@ -218,8 +221,8 @@ fn main() -> Result<()> {
             raphael_ramdisk::pack(&reference, &aera_browser_jail, compact, prune_legacy_metadata, &out)
         }
         Cmd::RaphaelTest155 { reference, binary, out } => raphael_ramdisk::pack_test155(&reference, &binary, &out),
-        Cmd::RaphaelRelease { reference, binary, aera_browser_jail, version, build_number, out } =>
-            raphael_ramdisk::pack_release(&reference, &binary, &aera_browser_jail, &version, build_number, &out),
+        Cmd::RaphaelRelease { reference, binary, aera_browser_jail, test_gpu_firmware, version, build_number, out } =>
+            raphael_ramdisk::pack_release(&reference, &binary, &aera_browser_jail, &version, build_number, test_gpu_firmware.as_deref(), &out),
         Cmd::RaphaelTest156 { reference, binary, artifacts, version, out } => raphael_ramdisk::pack_ice_release(&reference, &binary, &artifacts, &version, &out),
         Cmd::List { image } => list(&image),
         Cmd::Cat { image, path } => {

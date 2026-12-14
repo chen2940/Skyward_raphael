@@ -50,11 +50,19 @@ trap 'rm -f -- "$stage/recovery.img" "$stage/VERSION" "$stage/BUILD_NUMBER" "$st
 packer="$CARGO_TARGET_DIR/release/skyward-pack"
 binary="$CARGO_TARGET_DIR/aarch64-linux-android/release/skyward"
 jail="$browser/skyward-aera-browser-jail"
+local_options=()
+if [[ -n ${SKYWARD_RAPHAEL_TEST_GPU_FIRMWARE:-} ]]; then
+    [[ $revision == test* ]] || { echo 'GPU firmware override is only for local test images' >&2; exit 2; }
+    local_options+=(--test-gpu-firmware "$SKYWARD_RAPHAEL_TEST_GPU_FIRMWARE")
+fi
 "$packer" raphael-release --reference "$reference" --binary "$binary" \
-    --aera-browser-jail "$jail" --version "$SKYWARD_BUILD_VERSION" --build-number "$build_number" --out "$stage/recovery.img"
+    --aera-browser-jail "$jail" --version "$SKYWARD_BUILD_VERSION" --build-number "$build_number" --out "$stage/recovery.img" "${local_options[@]}"
 python3 scripts/check-raphael-helium-image.py "$stage/recovery.img" --ota-packer "$packer"
 "$packer" cat "$stage/recovery.img" system/bin/recovery | cmp - "$binary"
 "$packer" cat "$stage/recovery.img" system/bin/skyward-aera-browser-jail | cmp - "$jail"
+if (( ${#local_options[@]} )); then
+    "$packer" cat "$stage/recovery.img" system/etc/firmware/a630_sqe.fw | cmp - "$SKYWARD_RAPHAEL_TEST_GPU_FIRMWARE"
+fi
 printf '%s\n' "$SKYWARD_BUILD_VERSION" > "$stage/VERSION"
 printf '%s\n' "$build_number" > "$stage/BUILD_NUMBER"
 (cd -- "$stage" && sha256sum recovery.img > SHA256SUMS)

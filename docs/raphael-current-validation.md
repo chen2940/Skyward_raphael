@@ -2,6 +2,22 @@
 
 范围：标准分区和 retrofit 动态分区共用一份 Recovery。这里只记录当前修复和验证，不扩展 TWRP 分区操作、标准分区扩容、多系统或工具功能。
 
+## Data 解密回归要求
+
+- 未设置锁屏凭据：启动后应自动打开用户 0 的 CE 文件和内部存储，不提示输入密码。覆盖旧版 Android 有 `NONE` 记录且在 Gatekeeper 登记默认凭据，以及无登记的情况。还应检查在系统中移除锁屏后能否自动打开原有文件。
+- 已设置 PIN、图案或密码：必须要求正确凭据；错误凭据不能打开 CE 或内部存储，也不能回退到无密码路径。
+- 仅挂载 `/data` 或打开设备加密（DE）目录不算通过。真机检查应确认 `/data/media/0` 可读，并区分只读探针与完整 Recovery 启动验证。
+
+`test202`：MIUI `V10.4.1.0.PFKCNXM`（Android 9，静态布局，无锁屏）真机只读探针通过，用户 0 的 CE 目录与 `/data/media/0` 均可访问。未刷入镜像，未验证完整 Recovery 启动后的 `/sdcard` 绑定、MTP 或有锁屏真机路径。66 项 `skyward-crypto` 单元测试通过。
+
+`test204`：MIUI `V11.0.5.0.QFKCNXM`（Android 10，静态布局）真机用新运行库启动逻辑加载了 `com.android.runtime.release` 和 VNDK 29。只读探针通过 Keymaster 初始化并打开 DE，正确识别出用户 0 有锁屏，未尝试自动解锁。解密回归测试覆盖 v2、v3 两种无密码保护器；完整 Recovery 的密码解锁、无锁屏自动打开 CE 和 MTP 仍待真机验证。
+
+## AERA 首帧排查
+
+MIUI Android 10、`test205`、AERA Browser 1.5.6：用原隔离启动器加载内置起始页即可重现，未请求公网网址。KGSL 报 GPU 写权限页错误和命令处理器初始化超时；Mesa 无法初始化 EGL，WebKit 未发送首帧。对比本地 MIUI `V12.5.6.0.RFKCNXM`：两者 `a640_gmu.bin` 一致，`a630_sqe.fw` 不同。`test207` 在同一内核的 Recovery ramdisk 内放入后者的 SQE 固件供冷启动对照，不改变 vendor 或浏览器隔离。该镜像只用于本地测试，尚未验证 KGSL 初始化及浏览器首帧，不能作为已修复版本发布。
+
+`test207` 真机未通过：ramdisk 中有 `/lib/firmware/a630_sqe.fw`，但内核直读失败（`-2`），随后 `ueventd` 成功提供固件，未记录源路径。检查时，已配置的回退目录中仅 `/vendor/firmware/` 有 SQE 文件，哈希对应 Android 10。`test208` 把已校验的 Android 11 SQE 固件移到 `ueventd` 优先查找的 `/etc/firmware/`（ramdisk 中的 `/system/etc/firmware/`）。两版均只用于本地对照，保留同一内核和浏览器隔离，不修改 vendor。验收须从冷启动确认加载来源，再检查内置页首帧、HTTPS 和反复开关后的进程清理。
+
 | 项目 | 已验证 | 仍需确认 |
 | --- | --- | --- |
 | Recovery WLAN | 动态布局、OS4 已安装的设备上，`test58` 从无线初始化到 `wlan0` 就绪 14.15 秒，首次扫描 15.14 秒，随后重复扫描成功。标准布局 `test61` 在安装原版 MIUI 后约 13 秒出现 `wlan0`，扫描、DHCP 和互联网探测通过；待刷时显示前置条件。 | 动态布局联网未验证。不据此判断 ROM 自身的 Wi-Fi。 |

@@ -53,7 +53,7 @@ pub fn report_legacy() -> Result<()> {
     Ok(())
 }
 
-pub fn probe_legacy_data(mount: &Path) -> Result<()> {
+pub fn probe_legacy_data(mount: &Path, check_ce: bool) -> Result<()> {
     use skyward_crypto::{keymaster::Keymaster, legacy_ice};
     anyhow::ensure!(mount.is_absolute() && mount != Path::new("/data"), "use a dedicated absolute mount point");
     let hardware = skyward_binder::driver::Binder::hardware()?;
@@ -63,6 +63,11 @@ pub fn probe_legacy_data(mount: &Path) -> Result<()> {
     let device = legacy_ice::mount_read_only(mount)?;
     let result = (|| {
         println!("Mounted {} read-only", device.display());
+        if check_ce {
+            legacy_ice::probe_owner_ce(&hardware, &service, mount)?;
+            println!("Owner's credential-encrypted files and internal storage are accessible");
+            return Ok(());
+        }
         legacy_ice::open_shared(&service, mount)?;
         println!("Installed the shared fscrypt v1 key matching the recorded descriptor");
         let users = legacy_ice::open_user_de(&service, mount)?;

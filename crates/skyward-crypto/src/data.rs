@@ -501,10 +501,9 @@ pub(crate) fn protector_at(at: &Path, user: u32) -> Result<crate::user::Protecto
             ),
         },
     };
-    // A user who has set a screen lock has what the phone recorded about
-    // it beside the blob; a user who has set none has nothing there.
+    // Older Android versions can record an explicit NONE with password data.
     let recorded = dir.join(format!("{id}.pwd"));
-    let lock = match recorded.exists() {
+    let lock = match recorded.try_exists()? {
         true => Some(crate::user::Lock::of(
             &std::fs::read(&recorded).with_context(|| format!("read {}", recorded.display()))?,
         )?),

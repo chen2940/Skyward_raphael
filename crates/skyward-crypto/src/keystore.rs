@@ -145,6 +145,17 @@ impl StoredKey {
             }
         }
     }
+
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn unwrap_legacy_ce<K: Decryptor>(&self, service: &K, secret: &[u8], no_screen_lock: bool) -> Result<Vec<u8>> {
+        if self.stretching == Stretching::NoPassword {
+            // Old vold binds this wrapping key to the directory alone,
+            // even if LockSettings already created a NONE protector.
+            anyhow::ensure!(no_screen_lock, "a screen-locked user has an unexpected nopassword CE key");
+            return self.unwrap(Unwrap::Hardware(service));
+        }
+        self.unwrap::<K>(Unwrap::Secret(secret))
+    }
 }
 
 /// Undo the software wrapping, whose key is `pre_key` hashed for that
@@ -240,6 +251,8 @@ mod tests {
         let key = StoredKey::load(&at).unwrap();
         assert_eq!(key.unwrap(Unwrap::Hardware(&Hardware)).unwrap(), b"fixture plaintext");
         assert!(key.unwrap(Unwrap::<Hardware>::Secret(b"secret")).is_err());
+        assert_eq!(key.unwrap_legacy_ce(&Hardware, b"SP-derived secret", true).unwrap(), b"fixture plaintext");
+        assert!(key.unwrap_legacy_ce(&Hardware, b"SP-derived secret", false).is_err());
 
         write(FN_STRETCHING, b"none");
         assert!(StoredKey::load(&at).is_err(), "inconsistent software mode with a Keymaster blob");
@@ -249,6 +262,9 @@ mod tests {
         write(FN_ENCRYPTED_KEY, &wrap(&pre_key, &[1; NONCE_BYTES], b"fixture plaintext"));
         let key = StoredKey::load(&at).unwrap();
         assert_eq!(key.unwrap(Unwrap::<Hardware>::Secret(b"secret")).unwrap(), b"fixture plaintext");
+        assert_eq!(key.unwrap_legacy_ce(&Hardware, b"secret", true).unwrap(), b"fixture plaintext");
+        assert_eq!(key.unwrap_legacy_ce(&Hardware, b"secret", false).unwrap(), b"fixture plaintext");
+        assert!(key.unwrap_legacy_ce(&Hardware, b"wrong secret", true).is_err());
         write(FN_STRETCHING, b"scrypt 15:3:1");
         assert!(StoredKey::load(&at).is_err());
         for name in [FN_STRETCHING, FN_ENCRYPTED_KEY, FN_SECDISCARDABLE, FN_VERSION] {

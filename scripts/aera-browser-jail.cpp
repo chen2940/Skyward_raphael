@@ -17,9 +17,13 @@
 #include <unistd.h>
 
 constexpr uid_t kUid = 99090;
+constexpr uid_t kRetroUid = 99092;
+constexpr gid_t kMediaRw = 1023;
 constexpr gid_t kInet = 3003;
 constexpr unsigned long kPrivate = MS_NOSUID | MS_NODEV | MS_NOEXEC;
 constexpr int kJailSetup = 79, kDeviceMissing = 80, kDeviceAccess = 81, kWorkerExec = 82;
+
+static bool retro_profile;
 
 static void Check(bool success, const char *operation, int code = kJailSetup) {
     if (success) return;
@@ -29,8 +33,10 @@ static void Check(bool success, const char *operation, int code = kJailSetup) {
     } message;
     static_assert(sizeof(message) == 2072);
     const int error = errno;
-    snprintf(message.text, sizeof(message.text), "Browser setup (%d): %s [errno %d]", code, operation, error);
-    send(4, &message, sizeof(message), MSG_DONTWAIT | MSG_NOSIGNAL);
+    if (retro_profile) message.header[0] = 0x41525241;
+    snprintf(message.text, retro_profile ? 128 : sizeof(message.text), "%s setup (%d): %s [errno %d]",
+             retro_profile ? "RetroArch" : "Browser", code, operation, error);
+    send(4, &message, retro_profile ? 152 : sizeof(message), MSG_DONTWAIT | MSG_NOSIGNAL);
     errno = error;
     perror(operation);
     _exit(code);
@@ -83,6 +89,26 @@ static bool DownloadSessionName(const std::string &name) {
 
 static bool IsRamFilesystem(const struct statfs &fs) {
     return fs.f_type == 0x01021994 || fs.f_type == 0x858458f6; // tmpfs or ramfs
+}
+
+static bool BindRetroRoms(const std::string &root) {
+    int directory = open("/sdcard", O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (directory < 0) return false;
+    for (const auto *name : {"Skyward", "ROMs"}) {
+        const int next = openat(directory, name, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        close(directory);
+        if (next < 0) return false;
+        directory = next;
+    }
+    const auto target = root + "/storage/ROMs";
+    Directory(target);
+    const auto source = "/proc/self/fd/" + std::to_string(directory);
+    // Non-recursive bind: nested host mounts must not enter the runtime.
+    Check(mount(source.c_str(), target.c_str(), nullptr, MS_BIND, nullptr) == 0 &&
+          mount(nullptr, target.c_str(), nullptr, MS_BIND | MS_REMOUNT | MS_RDONLY | kPrivate, nullptr) == 0,
+          "bind read-only RetroArch ROMs");
+    close(directory);
+    return true;
 }
 
 static bool BindDownloads(int inherited, const std::string &source, const std::string &dest) {
@@ -169,16 +195,19 @@ static void Supervise(bool downloads) {
 }
 
 int main(int argc, char **argv) {
-    const bool font = argc > 3 && strcmp(argv[3], "--font") == 0;
+    const bool retro = argc >= 3 && strcmp(argv[1], "--retroarch") == 0;
+    const bool roms = retro && argc == 4 && strcmp(argv[3], "--roms") == 0;
+    retro_profile = retro;
+    const bool font = !retro && argc > 3 && strcmp(argv[3], "--font") == 0;
     const int next = font ? 4 : 3;
-    const bool downloads = argc == next + 1 && DownloadSessionName(argv[next]);
-    if ((argc != next && !downloads) || getuid() != 0 || geteuid() != 0) return kJailSetup;
-    const std::string root = argv[1];
-    const std::string prefix = "/tmp/skyward-aera-web-";
+    const bool downloads = !retro && argc == next + 1 && DownloadSessionName(argv[next]);
+    if ((argc != next && !downloads && !roms) || getuid() != 0 || geteuid() != 0) return kJailSetup;
+    const std::string root = argv[retro ? 2 : 1];
+    const std::string prefix = retro ? "/tmp/skyward-aera-retro-" : "/tmp/skyward-aera-web-";
     if (root.compare(0, prefix.size(), prefix) || root.size() != prefix.size() + 6 ||
         root.find_first_not_of("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz", prefix.size()) != std::string::npos) return kJailSetup;
     struct in_addr resolver{};
-    if (inet_pton(AF_INET, argv[2], &resolver) != 1 || !resolver.s_addr) return kJailSetup;
+    if (!retro && (inet_pton(AF_INET, argv[2], &resolver) != 1 || !resolver.s_addr)) return kJailSetup;
     struct stat info{};
     struct statfs fs{};
     Check(lstat(root.c_str(), &info) == 0 && S_ISDIR(info.st_mode) && info.st_uid == 0 &&
@@ -187,32 +216,40 @@ int main(int argc, char **argv) {
     Supervise(downloads);
     umask(0022);
     for (const auto *name : {"/etc", "/proc", "/dev", "/tmp", "/run"}) Directory(root + name);
-    int dns = open((root + "/etc/resolv.conf").c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
-    Check(dns >= 0 && dprintf(dns, "nameserver %s\noptions timeout:2 attempts:2\n", argv[2]) > 0 && close(dns) == 0,
-          "configure browser DNS");
+    if (retro) {
+        Directory(root + "/storage");
+    } else {
+        int dns = open((root + "/etc/resolv.conf").c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
+        Check(dns >= 0 && dprintf(dns, "nameserver %s\noptions timeout:2 attempts:2\n", argv[2]) > 0 && close(dns) == 0,
+              "configure browser DNS");
+    }
+    const char *hostname = retro ? "skyward-retroarch" : "skyward-browser";
     Check(unshare(CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC) == 0 &&
           mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) == 0 &&
-          sethostname("skyward-browser", 15) == 0, "private browser namespace");
+          sethostname(hostname, strlen(hostname)) == 0, "private AERA namespace");
     Check(mount(root.c_str(), root.c_str(), nullptr, MS_BIND, nullptr) == 0, "bind verified runtime");
+    const bool mounted_roms = roms && BindRetroRoms(root);
     bool disk_downloads = false;
     if (downloads) {
         const auto dest = root + "/downloads";
         Directory(dest);
         disk_downloads = BindDownloads(5, std::string("/sdcard/Skyward/Download/") + argv[next] + "/incoming", dest);
     }
-    BindRecoveryFont(root);
-    MountTmp(root + "/tmp", kPrivate, "size=256M,mode=1777");
-    MountTmp(root + "/run", kPrivate, "size=16M,mode=0700,uid=99090,gid=99090");
+    if (!retro) BindRecoveryFont(root);
+    MountTmp(root + "/tmp", kPrivate, retro ? "size=64M,mode=1777" : "size=256M,mode=1777");
+    if (!retro) MountTmp(root + "/run", kPrivate, "size=16M,mode=0700,uid=99090,gid=99090");
     MountTmp(root + "/dev", MS_NOSUID | MS_NOEXEC, "size=1M,mode=0755");
     Directory(root + "/dev/shm");
     MountTmp(root + "/dev/shm", kPrivate, "size=128M,mode=1777");
     for (const auto *device : {"/dev/null", "/dev/zero", "/dev/random", "/dev/urandom"}) BindDevice(root, device);
-    BindDevice(root, "/dev/kgsl-3d0", true);
-    if (lstat("/dev/dma_heap/system", &info) == 0) {
-        Directory(root + "/dev/dma_heap");
-        BindDevice(root, "/dev/dma_heap/system", true);
-    } else {
-        BindDevice(root, "/dev/ion", true);
+    if (!retro) {
+        BindDevice(root, "/dev/kgsl-3d0", true);
+        if (lstat("/dev/dma_heap/system", &info) == 0) {
+            Directory(root + "/dev/dma_heap");
+            BindDevice(root, "/dev/dma_heap/system", true);
+        } else {
+            BindDevice(root, "/dev/ion", true);
+        }
     }
     Check(mount("proc", (root + "/proc").c_str(), "proc", kPrivate | MS_RDONLY, "hidepid=2") == 0, "private browser proc");
     int root_fd = open(root.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
@@ -234,14 +271,35 @@ int main(int argc, char **argv) {
         }
         Check(prctl(PR_CAPBSET_DROP, capability, 0, 0, 0) == 0, "drop browser capability bounds");
     }
-    Check(prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0 && setgroups(1, &kInet) == 0 &&
-          setresgid(kUid, kUid, kUid) == 0 && setresuid(kUid, kUid, kUid) == 0 &&
-          prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) == 0, "drop browser privileges");
-    Check(access("/dev/kgsl-3d0", R_OK | W_OK) == 0 &&
-          (access("/dev/dma_heap/system", R_OK) == 0 || access("/dev/ion", R_OK) == 0), "browser GPU permissions", kDeviceAccess);
+    const uid_t uid = retro ? kRetroUid : kUid;
+    const gid_t *group = retro ? (mounted_roms ? &kMediaRw : nullptr) : &kInet;
+    Check(prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0 && setgroups(group ? 1 : 0, group) == 0 &&
+          setresgid(uid, uid, uid) == 0 && setresuid(uid, uid, uid) == 0 &&
+          prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) == 0, "drop AERA privileges");
+    Check(retro || (access("/dev/kgsl-3d0", R_OK | W_OK) == 0 &&
+          (access("/dev/dma_heap/system", R_OK) == 0 || access("/dev/ion", R_OK) == 0)), "browser GPU permissions", kDeviceAccess);
+    if (retro) {
+        // Keep the Unix PCM bridge but reject other socket families before the shared filter.
+        sock_filter rules[] = {
+            BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(seccomp_data, nr)),
+            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_socket, 0, 3),
+            BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(seccomp_data, args[0])),
+            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AF_UNIX, 1, 0),
+            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
+            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+        };
+        sock_fprog offline{static_cast<unsigned short>(sizeof(rules) / sizeof(rules[0])), rules};
+        Check(prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &offline, 0, 0) == 0, "install offline AERA filter");
+    }
     auto policy = aera_jail::Policy();
     sock_fprog filter{static_cast<unsigned short>(policy.size()), policy.data()};
     Check(prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &filter, 0, 0) == 0, "install browser filter");
+    if (retro) {
+        const char *const args[] = {"/usr/bin/retroarch", "--config", "/etc/retroarch.cfg", "--menu", nullptr};
+        const char *const env[] = {"PATH=/usr/bin", "HOME=/tmp", "TMPDIR=/tmp", "LANG=C.UTF-8", "XDG_CONFIG_HOME=/tmp", nullptr};
+        execve(args[0], const_cast<char *const *>(args), const_cast<char *const *>(env));
+        Check(false, "exec verified RetroArch", kWorkerExec);
+    }
     const char *const args[] = {"/usr/bin/aera-browser-worker", "--isolated-ipc-v1", nullptr};
     const char *const environment[] = {
         "PATH=/usr/bin", "HOME=/tmp", "TMPDIR=/tmp", "LANG=C.UTF-8", "XDG_RUNTIME_DIR=/run",

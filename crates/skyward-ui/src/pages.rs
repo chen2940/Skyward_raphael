@@ -452,6 +452,11 @@ fn aera_browser(cx: &Ctx, browser: &crate::app::AeraBrowser) -> Frame {
     use crate::app::{AERA_BROWSER_MAX_ZOOM, AERA_BROWSER_MIN_ZOOM, AeraBrowser, BrowserAction};
     let (theme, fonts, lang) = (cx.t, cx.f, cx.state.lang);
     let metrics = &theme.m;
+    if browser.retro_fullscreen() {
+        let bg = Rgba::rgb(0, 0, 0);
+        let canvas = sheet(cx, metrics.h, bg);
+        return Frame { back: false, header: false, bg, ..Frame::new(theme, canvas, Vec::new(), "", 0.0) };
+    }
     let toolbar = AeraBrowser::toolbar(theme);
     let top = toolbar.y + toolbar.h + metrics.dp(4.0);
     let mut canvas = page(cx);
@@ -469,6 +474,7 @@ fn aera_browser(cx: &Ctx, browser: &crate::app::AeraBrowser) -> Frame {
         (lang.among("任务", "任務", "Tasks"), BrowserAction::Manager, true),
     ];
     for (index, (label, action, enabled)) in controls.into_iter().enumerate() {
+        if browser.retro && action != BrowserAction::Close { continue; }
         if (!running || browser.manager) && !matches!(action, BrowserAction::Close | BrowserAction::Manager) { continue; }
         let x = if index < 4 { inset + index as f32 * (size + gap) }
             else { toolbar.w - inset - (7 - index) as f32 * size - (6 - index) as f32 * gap };
@@ -480,6 +486,14 @@ fn aera_browser(cx: &Ctx, browser: &crate::app::AeraBrowser) -> Frame {
             else if enabled { theme.pal.text } else { theme.pal.placeholder };
         canvas.text_center_in(&fonts.heading, label, centre_x, centre_y, metrics.dp(if manager { 12.0 } else { 19.0 }), ink, rect.w);
         if enabled { actions.push(Hit { rect, action: Action::Browser(action) }); }
+    }
+    if browser.retro {
+        canvas.text_vc(&fonts.heading, "RetroArch", inset + size + gap, toolbar.y + toolbar.h / 2.0,
+            metrics.dp(16.0), theme.pal.text, Some(toolbar.w - 2.0 * inset - size - gap));
+        if !browser.notice.is_empty() {
+            widgets::paragraph(&mut canvas, theme, fonts, top, &browser.notice);
+        }
+        return Frame { back: false, header: false, ..Frame::new(theme, canvas, actions, "", top) };
     }
     if browser.manager {
         aera_load_manager(cx, browser, &mut canvas, &mut actions, top);

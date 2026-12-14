@@ -247,6 +247,10 @@ ColorOS Test16 使用双设备 LP 模板，但另外写入约 3.595 GiB 的实�
 
 test78 在 `ffa1ebd` 从动态切到标准并勾选 SYSTEM 扩容：写前保存现场主备 GPT，重启后日志确认 GPT 和内核边界一致、初始化完成，标准 Recovery 首页正常。实体 `system` 为 `/dev/block/sda31`（6 GiB），`vendor` 为 `/dev/block/sde53`（5 GiB），`userdata` 移到 `/dev/block/sda32`，`cust` 仍为 1 GiB。Boot 和 VBMeta 未被容量操作改写。证据见 `target/raphael-probe/test78-gpt/`。
 
+### Flyme 9.3.1.0A 的安装来源
+
+`Flyme_9.3.1.0A_raphael_Recovery.zip` 的全新安装分支要求 `userdata` 没有现有文件（仅允许 `lost+found`、`media` 和 `media/0` 目录），后续还要求卸载该分区后再检查或启用 ext4 的加密特性。内置存储属于 `userdata`，存放于其中的 ZIP 本身就会命中检查。实机 `/skyward/run/install-script.log` 确认是包内脚本报出的 `Existing files on userdata`，不是 ZIP 读取或分区容量校验失败。全新安装请先把包放在电脑或 OTG，备份后按包要求格式化 Data 为 ext4，再使用 ADB sideload 或 OTG 安装。包内另有保留可识别的原版加密数据的分支；本次未实测该分支的内置存储安装。Skyward 不为此包删除源文件、自动格式化 Data 或跳过包内检查。
+
 ### Flyme 10 解密和 SYSTEM 原厂容量回退（2026-12-05）
 
 - Flyme 10 在标准布局使用 Android 13 归档式 Runtime APEX 和对应 Vendor 的 VNDK 30。私有解密助手同时支持这类归档和 MIUI 展开式 APEX；归档负载在有容量上限的临时文件系统中展开并只读挂载。Keystore2 封装的硬件密钥交回 Keymaster 4.0；未创建合成密码的用户，仅在锁设置未记录保护器且硬件能够解包对应 CE 密钥时自动解锁。
@@ -254,6 +258,13 @@ test78 在 `ffa1ebd` 从动态切到标准并勾选 SYSTEM 扩容：写前保存
 - test82 修正同布局容量操作的入口，实机保持标准布局并回退 SYSTEM/VENDOR；这一步移除 Flyme 并清空 Data。回退后 `system` = `/dev/block/sde54`（3.5 GiB），`vendor` = `/dev/block/sde53`（1.5 GiB），`userdata` = `/dev/block/sda31`（503224184832 字节），`cust` 仍为 1 GiB。sda/sde 主备表共四份读回与扩容前逐字节一致；容量回退没有改写 Boot 或 VBMeta。
 - 64/128/256/512 GB 恢复包仅作边界参考。部分参考的 Data 终点不等于末尾可用 LBA，甚至 64 GB 包记录的盘长与名称不符。容量操作保留现场 GPT 的 Data 终点、盘长、原有 GUID 和无关条目，不写入参考包的整张表。四种容量的模拟回归覆盖不同终点和扩容/回退；目前只在 512 GB 机上做了实机回退。证据见 `target/raphael-probe/test78-gpt/`。
 - 原厂容量下，官方 MIUI V12.5.6.0.RFKCNXM 侧载并启动成功。系统报告 `ro.crypto.state=encrypted`、`ro.crypto.type=file`，并在内部存储写入验证文件。MIUI 启动后恢复了原厂 Recovery，故用 `fastboot boot` 临时启动 test82；`/data` 和 `/sdcard` 以 ext4 + `inlinecrypt` 挂载，MTP 建立会话，验证文件 SHA-256 与 MIUI 系统内一致。这只验证了文件访问，不证明该目录使用了文件加密策略。安装 MIUI 后重新读回 sda/sde 主备 GPT，四份仍与扩容前完全一致。证据见 `target/raphael-probe/test78-gpt/` 的 28–31 号记录。
+
+### 旧版 MIUI 固件与扩容后的 Recovery 启动
+
+- `ffa1ebd` 扩容后从实体 Recovery 启动时回到 bootloader fastboot。停在 fastboot 时已经读到 `system` 6 GiB、`vendor` 5 GiB；基于 test211、禁用 Recovery 服务的内存诊断镜像，无论是否保留 AVB 填充，均在上传成功后返回 `Failed to load/authenticate boot image: Load Error`。该报错定位的是内存启动路径，不能代替实体 Recovery 的启动错误。
+- 线刷 MIUI `V12.5.6.0.RFKCNXM` 后，原有扩容尺寸仍在，实体 Recovery 分区 SHA-256 与 Skyward test211 一致，ADB 确认运行 5.4 内核。回读的 ABL、XBL、DTBO、VBMeta 在对应镜像长度内与官方包完全一致。官方 `flash_all.bat` 不写 GPT，但会一起更换多个启动链路组件；此对照只排除了「6/5 GiB 布局必然无法启动」，不能隔离具体组件。
+- 本地官方 MIUI `V10.4.1.0.PFKCNXM`（Android 9）和 `V11.0.5.0.QFKCNXM`（Android 10）的顶层 `vbmeta` 有 `recovery` 哈希描述符，`V12.5.6.0.RFKCNXM` 没有。社区 `K20PRO扩容SYSTEM至6GB.zip` 不只是重写 GPT：它在重启 Recovery 前写入的 `vbmeta.img` 与 `V12.5.6.0.RFKCNXM` 原包逐字节相同（SHA-256 `eca67555b90d0cec5ed512f066a724dd59ddf536f3ab345693bb2e5a5141dfc5`）。三个官方镜像的 AVB flags 均为 0；该社区包不是通过设置禁用校验的标志来实现这一差异。这为排查提供了线索，不证明旧版故障只由 `vbmeta` 引起。
+- 验收应分别使用对应机型的 MIUI 10 和 MIUI 11，以同一套固件验证原容量和扩容后的实体 Recovery 冷启动；分别记录原厂 Recovery、同版本 Skyward 的结果，并区分镜像被拒绝和内核已启动两种阶段。在确认备份与回退路径前，不混刷旧新固件、不自动替换 `vbmeta` 或关闭 AVB。能进入 Recovery 不代表扩容后官方 MIUI 系统也能启动，应分开验收。
 
 ### 官方 MIUI 锁屏凭据回归
 

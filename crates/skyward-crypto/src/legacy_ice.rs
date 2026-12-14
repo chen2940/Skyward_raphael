@@ -52,12 +52,8 @@ pub fn open_uninitialized_userdata() -> Result<Option<Opening>> {
     if mount::is_mount_point(point)? || !has_userdata()? {
         return Ok(None);
     }
-    if mount_userdata(point, false).is_err() {
-        return Ok(None);
-    }
-    let inspected = uninitialized_layout(point, fscrypt::has_policy);
-    mount::umount(point)?;
-    if !matches!(inspected, Ok(true)) {
+    let (device, stock) = userdata_device()?;
+    if !probe_uninitialized_userdata(&device, &stock)? {
         return Ok(None);
     }
     let mapped = mount_userdata(point, true)?;
@@ -74,6 +70,33 @@ pub fn open_uninitialized_userdata() -> Result<Option<Opening>> {
             Err(error)
         }
     }
+}
+
+// A public read-only /data can acquire references from other startup
+// workers or their mount namespaces before it is unmounted. Keep the
+// temporary mount private and exit its namespace before opening /data rw.
+fn probe_uninitialized_userdata(device: &Path, stock: &[String]) -> Result<bool> {
+    let point = Path::new(data::MOUNT);
+    fs::create_dir_all(point)?;
+    std::thread::scope(|scope| {
+        let worker = std::thread::Builder::new().name("userdata-probe".into()).spawn_scoped(scope, || {
+            if unsafe { libc::unshare(libc::CLONE_NEWNS) } < 0 {
+                return Err(std::io::Error::last_os_error()).context("isolate the userdata probe mount namespace");
+            }
+            if unsafe { libc::mount(
+                std::ptr::null(), c"/".as_ptr(), std::ptr::null(), libc::MS_REC | libc::MS_PRIVATE, std::ptr::null(),
+            ) } < 0 {
+                return Err(std::io::Error::last_os_error()).context("make the userdata probe mounts private");
+            }
+            if mount::mount(device, point, "ext4", &mount_options(stock, false)).is_err() {
+                return Ok(false);
+            }
+            let empty = matches!(uninitialized_layout(point, fscrypt::has_policy), Ok(true));
+            mount::umount(point)?;
+            Ok(empty)
+        })?;
+        worker.join().map_err(|_| anyhow::anyhow!("the userdata probe worker panicked"))?
+    })
 }
 
 /// Recheck after ext4 may have replayed its journal, before exposing storage.
@@ -185,7 +208,13 @@ pub fn open_without_credential(hardware: &Binder, old_userdata: Option<[dm::Targ
         };
         Some(Opened { mapped, filesystem: "ext4".to_owned(), checked: None })
     };
-    match inspect_users(&service, at) {
+    let opened = inspect_users(hardware, &service, at).and_then(|closed| {
+        if user_files_readable(at, 0)? {
+            show_owner_storage(at)?;
+        }
+        Ok(closed)
+    });
+    match opened {
         Ok(closed) => Ok(Opening { closed, mounted }),
         Err(error) => {
             if mounted.is_some() && let Err(cleanup) = data::close() {
@@ -208,15 +237,16 @@ fn mount_old_userdata(at: &Path, targets: &[dm::Target]) -> Result<PathBuf> {
     Ok(mapped)
 }
 
-fn inspect_users(service: &Keymaster<'_>, at: &Path) -> Result<Vec<Closed>> {
+fn inspect_users(hardware: &Binder, service: &Keymaster<'_>, at: &Path) -> Result<Vec<Closed>> {
     open_shared(service, at)?;
     let mut closed = Vec::new();
+    let database = at.join("system/locksettings.db");
     for user in open_user_de(service, at)? {
         if user_files_readable(at, user)? {
             continue;
         }
         if !at.join("system_de").join(user.to_string()).join("spblob").try_exists()?
-            && crate::locksettings::current_protector(&at.join("system/locksettings.db"), user)?.is_none()
+            && crate::locksettings::current_protector(&database, user)?.is_none()
         {
             let key = hardware_storage_key(service, &ce_key_path(at, user))?;
             install_user_ce_key(at, user, &key)?;
@@ -224,15 +254,22 @@ fn inspect_users(service: &Keymaster<'_>, at: &Path) -> Result<Vec<Closed>> {
         }
         let protector = data::protector_at(at, user)?;
         if let Some(lock) = protector.credential_lock() {
-            closed.push(Closed { user, lock: lock.kind, protector: protector.fingerprint(), made_up: false, why: None });
+            let lock = crate::locksettings::prompt_kind(&database, user, lock.kind);
+            closed.push(Closed { user, lock, protector: protector.fingerprint(), made_up: false, why: None });
         } else {
-            open_user_ce(service, at, user, &protector, None, None)?;
+            open_user_ce(hardware, service, at, user, &protector, None)
+                .with_context(|| format!("automatically open the files for user {user} without a screen lock"))?;
         }
     }
-    if user_files_readable(at, 0)? {
-        show_owner_storage(at)?;
-    }
     Ok(closed)
+}
+
+/// Exercise the automatic unlock path without exposing this mount as /sdcard.
+pub fn probe_owner_ce(hardware: &Binder, service: &Keymaster<'_>, at: &Path) -> Result<()> {
+    let closed = inspect_users(hardware, service, at)?;
+    ensure!(!closed.iter().any(|entry| entry.user == 0), "the owner has a screen lock; automatic unlock was not attempted");
+    ensure!(user_files_readable(at, 0)?, "the owner's credential-encrypted directories did not open");
+    Ok(())
 }
 
 pub fn unlock(hardware: &Binder, closed: &[Closed], user: u32, credential: &[u8]) -> Result<Vec<Closed>> {
@@ -240,11 +277,10 @@ pub fn unlock(hardware: &Binder, closed: &[Closed], user: u32, credential: &[u8]
     let at = Path::new(data::MOUNT);
     ensure!(mount::is_mount_point(at)?, "legacy userdata is not mounted");
     let service = Keymaster::open(hardware)?;
-    let gatekeeper = Gatekeeper::open_hardware(hardware)?;
     let protector = data::protector_at(at, user)?;
     ensure!(protector.fingerprint() == expected.protector, "the screen lock changed; reopen Data before trying again");
     ensure!(protector.credential_lock().is_some(), "the screen-lock record for user {user} changed while waiting for verification");
-    open_user_ce(&service, at, user, &protector, Some(credential), Some(&gatekeeper))?;
+    open_user_ce(hardware, &service, at, user, &protector, Some(credential))?;
     if user == 0 {
         show_owner_storage(at)?;
     }
@@ -282,8 +318,8 @@ fn install_user_ce_key(at: &Path, user: u32, key: &[u8]) -> Result<()> {
 }
 
 fn open_user_ce(
-    service: &Keymaster<'_>, at: &Path, user: u32, protector: &Protector,
-    credential: Option<&[u8]>, gatekeeper: Option<&Gatekeeper<'_>>,
+    hardware: &Binder, service: &Keymaster<'_>, at: &Path, user: u32, protector: &Protector,
+    credential: Option<&[u8]>,
 ) -> Result<()> {
     let (version, content) = user::content(&protector.blob)?;
     ensure!(content.len() >= 12 + 16, "truncated encrypted synthetic password");
@@ -297,22 +333,15 @@ fn open_user_ce(
         let directory = at.join("misc/keystore").join(format!("user_{user}"));
         legacy_keystore::protector_key(&directory, &protector.key_alias())?
     };
-    let (stretched, token) = match protector.credential_lock() {
-        Some(lock) => {
-            let credential = credential.context("the user must enter their screen lock")?;
-            let gatekeeper = gatekeeper.context("Gatekeeper is required for this user")?;
-            let stretched = lock.stretched(credential)?;
+    let (stretched, enrolled) = protector.legacy_gatekeeper_input(credential)?;
+    let token = match enrolled {
+        Some(enrolled) => {
+            let gatekeeper = Gatekeeper::open_hardware(hardware)?;
             let slot = data::TYPED_SLOT.checked_add(user).context("invalid Gatekeeper user number")?;
-            let token = gatekeeper.verify(slot, &lock.enrolled, &user::gatekeeper_password(&stretched))?;
-            (stretched, Some(token))
+            Some(gatekeeper.verify(slot, enrolled, &user::gatekeeper_password(&stretched))
+                .context("verify the protector with Gatekeeper")?)
         }
-        None => {
-            let stretched = match &protector.lock {
-                Some(lock) => lock.stretched(&[])?,
-                None => user::stretched_without_credential(),
-            };
-            (stretched, None)
-        }
+        None => None,
     };
     let (nonce, body) = content.split_at(12);
     let inner = service.gcm_decrypt_authenticated(&held, &[], nonce, body, token.as_ref())
@@ -321,7 +350,8 @@ fn open_user_ce(
     let synthetic = user::open_inner(&app_id, &inner)?;
     let secret = user::file_secret(version, &synthetic);
     let stored = StoredKey::load(&ce_key_path(at, user))?;
-    let long_term = stored.unwrap(Unwrap::<Keymaster>::Secret(&secret))?;
+    let long_term = stored.unwrap_legacy_ce(service, &secret, protector.credential_lock().is_none())
+        .context("unwrap the user's credential-encrypted storage key")?;
     let key = service.export_storage_key(&long_term)?;
     install_user_ce_key(at, user, &key)
 }

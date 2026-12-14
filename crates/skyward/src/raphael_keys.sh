@@ -2,6 +2,8 @@
 # read-only mapping of the secure-storage partition to the QSEE listeners.
 set -eu
 modern=0
+pie=0
+runtime_apex=''
 keymaster=/vendor/bin/hw/android.hardware.keymaster@4.0-service-qti
 test "${1:-}" = --parent
 recovery_pid=$2
@@ -53,9 +55,21 @@ has_runtime() {
     [ -r "$system/build.prop" ] &&
     [ -d "$system/etc" ] &&
     [ -x "$system/bin/servicemanager" ] &&
-    [ -x "$hardware_manager" ] &&
-    { [ -x "$system/apex/com.android.runtime/bin/linker64" ] ||
-      [ -f "$system/apex/com.android.runtime.apex" ]; }
+    [ -x "$hardware_manager" ] || return 1
+    pie=0
+    runtime_apex=''
+    for name in com.android.runtime com.android.runtime.release; do
+        candidate="$system/apex/$name"
+        if [ -x "$candidate/bin/linker64" ] || [ -f "$candidate.apex" ]; then
+            runtime_apex=$candidate
+            return 0
+        fi
+    done
+    [ "$modern" = 0 ] && [ "$(property_from ro.build.version.sdk "$system/build.prop")" = 28 ] &&
+    [ -x "$system/bin/linker64" ] && [ -f "$system/lib64/libc.so" ] &&
+    [ -d "$system/lib64/vndk-28" ] && [ -d "$system/lib64/vndk-sp-28" ] &&
+    [ -x "$keymaster" ] || return 1
+    pie=1
 }
 mount_apex() {
     source=$1
@@ -120,8 +134,9 @@ else
         exit 1
     fi
 fi
+if [ "$pie" = 0 ]; then
 mount -t tmpfs -o mode=0755,nosuid,nodev tmpfs /apex
-mount_apex "$system/apex/com.android.runtime" /apex/com.android.runtime
+mount_apex "$runtime_apex" /apex/com.android.runtime
 if [ "$modern" = 1 ]; then
     mount_apex "$system/apex/com.android.i18n" /apex/com.android.i18n
 fi
@@ -153,6 +168,10 @@ vndk_lib="$vndk_base/$vndk/lib64"
 if [ -d "$vndk_base/$vndk" ] || [ -f "$vndk_base/$vndk.apex" ]; then
     mount_apex "$vndk_base/$vndk" "/apex/$vndk"
     vndk_lib="/apex/$vndk/lib64"
+elif [ -n "$vndk_version" ] && [ -d "$system/lib64/vndk-$vndk_version" ] &&
+     [ -d "$system/lib64/vndk-sp-$vndk_version" ]; then
+    vndk_lib="$system/lib64/vndk-$vndk_version:$system/lib64/vndk-sp-$vndk_version"
+fi
 fi
 stage='match ROM security patch properties'
 for property in ro.build.version.release ro.build.version.security_patch ro.vendor.build.security_patch; do
@@ -219,9 +238,16 @@ if [ "$expanded_system" = 1 ] && [ ! -s /system/etc/selinux/plat_hwservice_conte
     chmod 0644 /system/etc/selinux/plat_hwservice_contexts
 fi
 mount -t tmpfs -o mode=0755,size=16m,nosuid,nodev,noexec tmpfs /data
-linker=/apex/com.android.runtime/bin/linker64
-system_lib=/apex/com.android.runtime/lib64/bionic:$system/lib64:$system/lib64/bootstrap
-vendor_lib=/apex/com.android.runtime/lib64/bionic:/vendor/lib64:$vndk_lib:$system/lib64:$system/lib64/bootstrap
+if [ "$pie" = 1 ]; then
+    echo 'Raphael Keymaster runtime: Android 9 system linker and VNDK 28'
+    linker="$system/bin/linker64"
+    system_lib="$system/lib64"
+    vendor_lib="/vendor/lib64:$system/lib64/vndk-28:$system/lib64/vndk-sp-28:$system_lib"
+else
+    linker=/apex/com.android.runtime/bin/linker64
+    system_lib=/apex/com.android.runtime/lib64/bionic:$system/lib64:$system/lib64/bootstrap
+    vendor_lib=/apex/com.android.runtime/lib64/bionic:/vendor/lib64:$vndk_lib:$system/lib64:$system/lib64/bootstrap
+fi
 if [ "$modern" = 1 ]; then
     system_lib="$system_lib:/system_ext/lib64:/apex/com.android.i18n/lib64"
     vendor_lib="$vendor_lib:/system_ext/lib64:/apex/com.android.i18n/lib64"
@@ -229,7 +255,18 @@ fi
 start() {
     libraries=$1
     shift
-    LD_LIBRARY_PATH="$libraries" "$linker" "$@" &
+    if [ "$pie" = 1 ]; then
+        # Pie's linker only works as the ELF interpreter. Mount it in the
+        # service's namespace so the Recovery shell and tools keep their own.
+        unshare -m /system/bin/sh -ec '
+            mount --bind "$1" /system/bin/linker64
+            export LD_LIBRARY_PATH="$2"
+            shift 2
+            exec "$@"
+        ' pie-service "$linker" "$libraries" "$@" &
+    else
+        LD_LIBRARY_PATH="$libraries" "$linker" "$@" &
+    fi
     child=$!
     children="$children $child"
     echo "Raphael Keymaster helper: $1 (pid $child)"
@@ -240,7 +277,9 @@ start "$vendor_lib" /vendor/bin/vndservicemanager /dev/vndbinder
 sleep 1
 stage='wait for QSEE listeners'
 start "$vendor_lib" /vendor/bin/qseecomd
-start "$vendor_lib" /vendor/bin/hw/vendor.qti.hardware.qseecom@1.0-service
+if [ "$pie" = 0 ] || [ -x /vendor/bin/hw/vendor.qti.hardware.qseecom@1.0-service ]; then
+    start "$vendor_lib" /vendor/bin/hw/vendor.qti.hardware.qseecom@1.0-service
+fi
 for second in 1 2 3 4 5 6 7 8; do
     if [ "$(getprop vendor.sys.listeners.registered)" = true ]; then break; fi
     sleep 1

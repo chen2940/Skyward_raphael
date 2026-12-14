@@ -2488,8 +2488,13 @@ impl<'a> Pages<'a> {
     /// A reason to keep the phone awake, after `show` has settled any black
     /// frame and applied the requested brightness.
     fn standby_blocker(&self, lit: bool) -> Result<Option<&'static str>> {
-        if lit || !self.cfg.display.can_suspend(self.blanked, self.backlight.level == 0, self.surface.is_off()) {
+        if lit || !self.blanked || self.backlight.level != 0 {
             return Ok(Some("waiting for the display to go dark"));
+        }
+        let display = &self.cfg.display;
+        if !display.can_suspend(self.blanked, self.backlight.level == 0, self.surface.is_off()) {
+            return Ok(Some(if display.keep_kms_active { "system suspend disabled while KMS is active" }
+                else { "waiting for the display pipeline to power off" }));
         }
         for (active, why) in [
             (self.installer.is_some(), "installation in progress"),
@@ -3208,9 +3213,16 @@ impl Pages<'_> {
             match browser.reap() {
                 Ok(Some(status)) => {
                     let report = browser_visible.then(|| browser.exit_report());
+                    let retro = browser.is_retro();
                     self.aera_browser = None;
                     self.aera_frame_sample = None;
                     if let Some(report) = report {
+                        if retro {
+                            let notice = report.host_error.or(report.worker_error)
+                                .unwrap_or_else(|| format!("RetroArch: {status}"));
+                            self.app.end_aera_browser(notice);
+                            return;
+                        }
                         let lang = self.app.state.lang;
                         let notice = match status.code() {
                             Some(0) => lang.among("浏览器连接意外结束，运行时未报告退出原因。", "瀏覽器連線意外結束，執行階段未回報原因。", "Browser channel closed unexpectedly; no exit reason was reported."),
@@ -3724,9 +3736,11 @@ impl Pages<'_> {
                                 if !plugin.official {
                                     details.push_str(lang.among("  ·  非官方", "  ·  非官方", "  ·  Unofficial"));
                                 }
-                                let launchable = plugin.kind != crate::aera::Kind::Unsupported;
+                                let launchable = plugin.kind.launchable();
                                 if plugin.kind == crate::aera::Kind::Font {
                                     details.push_str(lang.among("  ·  字体", "  ·  字型", "  ·  Font"));
+                                } else if plugin.kind == crate::aera::Kind::Telegram {
+                                    details.push_str(lang.among("  ·  登录宿主未适配", "  ·  登入宿主未適配", "  ·  Login host not supported"));
                                 } else if !launchable {
                                     details.push_str(lang.among("  ·  当前不支持", "  ·  目前不支援", "  ·  Unsupported"));
                                 }
@@ -3772,6 +3786,22 @@ impl Pages<'_> {
                     self.app.open_aera(skyward_ui::app::AeraPage {
                         title: title.clone(), status: starting.into(), ..Default::default()
                     });
+                    if package.plugin.kind == crate::aera::Kind::RetroArch {
+                        let volume = self.cfg.raphael_image().then(|| (self.app.state.media_volume * 100.0).round() as u8);
+                        let launch = if self.aera_browser.is_none() {
+                            crate::aera::browser::BrowserSession::start_retro(package, volume)
+                        } else {
+                            Err(anyhow::anyhow!("{}", lang.among("上一次插件会话仍在关闭。", "上一次外掛工作階段仍在關閉。", "The previous plugin session is still closing.")))
+                        };
+                        match launch {
+                            Ok(session) => {
+                                self.aera_browser = Some(session);
+                                self.app.begin_aera_retro(starting.into());
+                            }
+                            Err(error) => self.app.aera_page(skyward_ui::app::AeraPage { title, status: format!("{error:#}"), ..Default::default() }),
+                        }
+                        return Ok(Vec::new());
+                    }
                     if package.plugin.kind == crate::aera::Kind::Browser {
                         let notice = if self.aera_browser.is_some() {
                             lang.among("上一次浏览器会话仍在释放资源，请退出本页后重试。", "上一次瀏覽器工作階段仍在釋放資源，請退出本頁後再試。", "The previous browser is still releasing resources. Leave this page and retry.").into()
@@ -4391,6 +4421,7 @@ impl Pages<'_> {
         } else if self.cfg.device.codename == "raphael" && crate::standalone::enabled(self.cfg) {
             options.check_raphael_static = Some(crate::standalone::check_raphael_static_install);
             options.prepare_raphael_static = Some(crate::standalone::release_for_install);
+            options.release_raphael_static_script_mounts = Some(crate::standalone::release_script_mounts);
             options.prepare_external_raphael_script = Some(crate::raphael_unmount::release_empty_install_staging);
             detach(self.programs.to_vec())
         } else {

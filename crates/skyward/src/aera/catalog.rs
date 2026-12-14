@@ -109,7 +109,7 @@ impl Catalog {
 
     pub fn select(&self, shared: &Path, index: usize, allow_unofficial: bool) -> Result<Package> {
         let entry = self.entries.get(index).context("unknown AERA plugin")?;
-        ensure!(entry.plugin.kind != super::Kind::Unsupported, "AERA package requires an unsupported host interface");
+        ensure!(entry.plugin.kind.launchable(), "AERA package requires an unsupported host interface");
         let dir = plugin_dir(shared)?;
         let package = Package::open(&fd_path(&dir).join(&entry.filename), allow_unofficial)?;
         ensure!(package.plugin == entry.plugin, "AERA package changed; rescan the plugin directory");

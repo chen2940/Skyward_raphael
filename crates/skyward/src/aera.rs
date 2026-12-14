@@ -22,18 +22,24 @@ const FONT_LIMIT: u64 = 32 << 20;
 const KEY: &str = "16ee367dd2d7ae19a0d162fb7166e0f7692de0ed28794d445eedad086e4873e9";
 const EXEC: &str = "usr/bin/aera-plugin";
 const BROWSER_EXEC: &str = "usr/bin/aera-browser-worker";
+const RETROARCH_EXEC: &str = "usr/bin/retroarch";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Kind { Ui, Browser, Font, Unsupported }
+pub enum Kind { Ui, Browser, RetroArch, Telegram, Font, Unsupported }
 
 impl Kind {
     fn executable(self) -> Option<&'static str> {
         match self {
             Self::Ui => Some(EXEC),
             Self::Browser => Some(BROWSER_EXEC),
-            Self::Font | Self::Unsupported => None,
+            Self::RetroArch => Some(RETROARCH_EXEC),
+            Self::Telegram | Self::Font | Self::Unsupported => None,
         }
     }
+
+    pub fn launchable(self) -> bool { !matches!(self, Self::Telegram | Self::Unsupported) }
+
+    fn isolated(self) -> bool { matches!(self, Self::Browser | Self::RetroArch) }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -46,6 +52,7 @@ pub struct Plugin {
     payload: &'static str,
     download_storage: bool,
     audio_output: bool,
+    read_only_storage: bool,
     manifest_hash: [u8; 32],
     payload_hash: [u8; 32],
     expanded_hash: [u8; 32],
@@ -91,6 +98,9 @@ fn parse(manifest: &[u8]) -> Result<Plugin> {
             && value["executable"].as_str() == Some(EXEC)
             && permits("display") && permits("touch-input") => Kind::Ui,
         ("browser-runtime", "browser", 1, "runtime.xz") if permits("network") && permits("display") => Kind::Browser,
+        ("app-runtime", "retroarch", 1, "runtime.xz") if permits("display") && permits("touch-input")
+            && permissions.iter().all(|item| matches!(item.as_str(), Some("display" | "touch-input" | "audio-output" | "read-only-storage"))) => Kind::RetroArch,
+        ("app-runtime", "telegram", 1, "runtime.xz") if permits("network") && permits("encrypted-private-storage") => Kind::Telegram,
         ("theme-extension", "font", 2, "font.ttf" | "font.otf") if permissions.is_empty()
             && value["protocol_version"].as_u64() == Some(1)
             && (value["executable"].is_null() || value["executable"].as_str() == Some("")) => Kind::Font,
@@ -113,7 +123,8 @@ fn parse(manifest: &[u8]) -> Result<Plugin> {
     };
     Ok(Plugin { id: id.into(), name: name.into(), version: version.into(), kind, official: false, payload,
         download_storage: kind == Kind::Browser && permits("download-storage"),
-        audio_output: kind == Kind::Browser && permits("audio-output"), manifest_hash: hash(manifest),
+        audio_output: kind.isolated() && permits("audio-output"),
+        read_only_storage: kind == Kind::RetroArch && permits("read-only-storage"), manifest_hash: hash(manifest),
         payload_hash: hex(text("payload_sha256")?)?, expanded_hash, packed, expanded, members })
 }
 
@@ -151,6 +162,9 @@ impl Package {
         ensure!(official || allow_unofficial, "AERA manifest signature is not trusted");
         let mut plugin = parse(&manifest)?;
         plugin.official = official;
+        if !official && matches!(plugin.kind, Kind::RetroArch | Kind::Telegram) {
+            plugin.kind = Kind::Unsupported;
+        }
         {
             let payload = zip.by_name(plugin.payload)?;
             ensure!(payload.is_file() && !payload.is_symlink() && payload.size() == plugin.packed, "invalid AERA payload member");
@@ -221,7 +235,7 @@ fn unpack(root: &Path, reader: &mut impl Read, members: u64, kind: Kind) -> Resu
     let mut prepare_parent = |path: &Path| -> Result<()> {
         let parent = path.parent().context("no member parent")?;
         fs::create_dir_all(parent)?;
-        if kind == Kind::Browser {
+        if kind.isolated() {
             for directory in parent.ancestors().take_while(|path| *path != root) {
                 if directories.insert(directory.to_owned()) {
                     fs::set_permissions(directory, Permissions::from_mode(0o755))?;
@@ -263,7 +277,7 @@ fn unpack(root: &Path, reader: &mut impl Read, members: u64, kind: Kind) -> Resu
         }
         io::copy(&mut body, &mut file)?;
         ensure!(body.limit() == 0, "truncated AERA file body");
-        if kind == Kind::Browser { file.set_permissions(Permissions::from_mode(u32::from(mode)))?; }
+        if kind.isolated() { file.set_permissions(Permissions::from_mode(u32::from(mode)))?; }
         files.insert(name);
     }
     ensure!(files.contains(exec), "AERA runtime lacks its exact executable");
@@ -322,9 +336,15 @@ mod tests {
         let path = std::env::var_os("SKYWARD_AERA_FIXTURE").context("missing official package fixture")?;
         let mut package = Package::open(Path::new(&path), false)?;
         let root = tempfile::Builder::new().permissions(Permissions::from_mode(0o700)).tempdir()?;
+        if package.plugin.kind == Kind::Telegram {
+            assert!(!package.plugin.kind.launchable());
+            assert!(!package.verified_payload()?.is_empty());
+            assert!(package.stage(root.path()).is_err());
+            return Ok(());
+        }
         let entry = package.stage(root.path())?;
         assert!(entry.is_file());
-        if package.plugin.kind == Kind::Browser {
+        if package.plugin.kind.isolated() {
             assert_eq!(root.path().metadata()?.permissions().mode() & 0o777, 0o700);
             assert_eq!(entry.metadata()?.permissions().mode() & 0o777, 0o755);
             for directory in entry.parent().unwrap().ancestors().take_while(|path| *path != root.path()) {

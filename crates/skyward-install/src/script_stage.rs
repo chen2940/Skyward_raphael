@@ -3,9 +3,92 @@ use std::ffi::{CStr, CString};
 use std::fs::DirBuilder;
 use std::fs;
 use std::io::{self, ErrorKind};
+#[cfg(any(target_os = "android", test))]
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+#[cfg(target_os = "android")]
+use std::os::unix::fs::FileTypeExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Component, Path};
 use std::ptr::null;
+
+#[cfg(target_os = "android")]
+pub(crate) struct BlockOtaCache {
+    mount: Option<(CString, CString)>,
+}
+
+#[cfg(target_os = "android")]
+impl BlockOtaCache {
+    pub(crate) fn prepare() -> Result<Self> {
+        let target = Path::new("/cache");
+        let device = Path::new(skyward_block::BY_NAME).join("cache");
+        let meta = device.metadata().with_context(|| format!("inspect {}", device.display()))?;
+        ensure!(meta.file_type().is_block_device(), "{} is not a block device", device.display());
+        ensure!(target.symlink_metadata()?.is_dir(), "/cache must be a directory");
+        if let Some(visible) = skyward_block::mount::visible(target)? {
+            let id = meta.rdev() as libc::dev_t;
+            ensure!(visible.device == (libc::major(id) as u32, libc::minor(id) as u32)
+                && visible.root == Path::new("/"), "an unrelated filesystem is mounted at /cache");
+            ensure!(!visible.read_only, "/cache is mounted read-only");
+            return Ok(Self { mount: None });
+        }
+        let filesystem = skyward_block::probe::filesystem(&device)?;
+        let filesystem = match filesystem.as_deref() {
+            Some("ext4") => c"ext4",
+            Some("f2fs") => c"f2fs",
+            _ => anyhow::bail!("no supported writable filesystem on {} ({filesystem:?})", device.display()),
+        };
+        Ok(Self { mount: Some((CString::new(device.as_os_str().as_encoded_bytes())?, filesystem.to_owned())) })
+    }
+
+    pub(crate) fn action(&self) -> &'static str {
+        if self.mount.is_some() { "mount physical Cache" } else { "reuse mounted physical Cache" }
+    }
+
+    // Runs after unshare and before exec. Never mount Cache in the Recovery
+    // namespace or fall back to RAM: a retried OTA may need its previous stash.
+    pub(crate) fn enter(&self) -> io::Result<()> {
+        enter_block_ota_cache(c"/cache", self.mount.as_ref().map(|(device, fs)| (device.as_c_str(), fs.as_c_str())))
+    }
+}
+
+fn enter_block_ota_cache(target: &CStr, mount: Option<(&CStr, &CStr)>) -> io::Result<()> {
+    if let Some((device, filesystem)) = mount
+        && unsafe { libc::mount(device.as_ptr(), target.as_ptr(), filesystem.as_ptr(),
+            libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOATIME, null()) } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    recovery_directory(target)
+}
+
+fn recovery_directory(cache: &CStr) -> io::Result<()> {
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let cache_fd = unsafe { libc::open(cache.as_ptr(), flags) };
+    if cache_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let cache = unsafe { OwnedFd::from_raw_fd(cache_fd) };
+    let recovery = c"recovery";
+    if unsafe { libc::mkdirat(cache.as_raw_fd(), recovery.as_ptr(), 0o700) } != 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() != ErrorKind::AlreadyExists {
+            return Err(error);
+        }
+    }
+    let fd = unsafe { libc::openat(cache.as_raw_fd(), recovery.as_ptr(), flags) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let recovery = unsafe { OwnedFd::from_raw_fd(fd) };
+    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    if unsafe { libc::fstatvfs(recovery.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if unsafe { stat.assume_init() }.f_flag & libc::ST_RDONLY != 0 {
+        return Err(io::Error::from_raw_os_error(libc::EROFS));
+    }
+    Ok(())
+}
 
 pub(crate) struct RecoveryShell {
     source: CString,
@@ -218,6 +301,49 @@ mod tests {
     use std::os::unix::fs::symlink;
     use std::os::unix::process::CommandExt;
     use std::process::Command;
+
+    #[test]
+    fn block_ota_cache_keeps_existing_stash_and_rejects_redirects() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let target = CString::new(temp.path().as_os_str().as_encoded_bytes())?;
+        enter_block_ota_cache(&target, None)?;
+        let recovery = temp.path().join("recovery");
+        let stash = recovery.join("previous-stash");
+        fs::write(&stash, b"resume")?;
+        enter_block_ota_cache(&target, None)?;
+        assert_eq!(fs::read(stash)?, b"resume");
+        let original = temp.path().join("original");
+        fs::rename(&recovery, &original)?;
+        symlink(original, &recovery)?;
+        assert!(enter_block_ota_cache(&target, None).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires Linux CAP_SYS_ADMIN in a private mount namespace"]
+    fn block_ota_cache_mount_is_visible_only_to_the_updater() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let target = CString::new(temp.path().as_os_str().as_encoded_bytes())?;
+        let mut command = Command::new("/bin/sh");
+        command.args(["-ec", "test -d recovery; mkdir recovery/stash; test -d recovery/stash"])
+            .current_dir(temp.path());
+        unsafe {
+            command.pre_exec(move || {
+                if libc::unshare(libc::CLONE_NEWNS) != 0
+                    || libc::mount(null(), c"/".as_ptr(), null(), libc::MS_REC | libc::MS_PRIVATE, null()) != 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                enter_block_ota_cache(&target, Some((c"tmpfs", c"tmpfs")))?;
+                // current_dir was applied before the private mount.
+                if libc::chdir(target.as_ptr()) != 0 { return Err(io::Error::last_os_error()); }
+                Ok(())
+            });
+        }
+        assert!(command.status()?.success());
+        assert!(!temp.path().join("recovery").exists());
+        Ok(())
+    }
 
     #[test]
     fn installer_shell_aliases_do_not_overlay_unrelated_programs() -> Result<()> {

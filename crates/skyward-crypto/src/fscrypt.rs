@@ -22,7 +22,8 @@ pub fn ice_descriptor(raw: &[u8]) -> Result<[u8; DESCRIPTOR_BYTES]> {
 pub(crate) fn legacy_mode_needs_policy_check(mode: &str) -> Result<bool> {
     match mode.trim() {
         "ice:aes-256-cts:v1+wrappedkey_v0" | "ice:aes-256-cts:aes-256-heh" => Ok(false),
-        "aes-256-xts:aes-256-cts:v2+inlinecrypt_optimized+wrappedkey_v0" => Ok(true),
+        // Pie records just the cipher pair. Confirm the actual v1 policy on disk.
+        "ice:aes-256-cts" | "aes-256-xts:aes-256-cts:v2+inlinecrypt_optimized+wrappedkey_v0" => Ok(true),
         other => bail!("unsupported legacy vold encryption mode {other:?}"),
     }
 }
@@ -232,9 +233,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_the_observed_recovery_mode_can_try_the_ice_policy_fallback() {
+    fn only_known_legacy_vold_modes_can_use_ice() {
         assert!(!legacy_mode_needs_policy_check("ice:aes-256-cts:v1+wrappedkey_v0").unwrap());
         assert!(!legacy_mode_needs_policy_check("ice:aes-256-cts:aes-256-heh\n").unwrap());
+        assert!(legacy_mode_needs_policy_check("ice:aes-256-cts\n").unwrap());
+        assert!(legacy_mode_needs_policy_check("ice:aes-256-cts:unknown").is_err());
         assert!(legacy_mode_needs_policy_check("aes-256-xts:aes-256-cts:v2+inlinecrypt_optimized+wrappedkey_v0").unwrap());
         assert!(legacy_mode_needs_policy_check("ice:aes-256-cts:v2+wrappedkey_v0").is_err());
         assert!(legacy_mode_needs_policy_check("aes-256-xts:aes-256-cts:aes-256-heh").is_err());

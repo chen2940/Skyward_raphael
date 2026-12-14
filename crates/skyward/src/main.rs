@@ -179,6 +179,9 @@ enum Cmd {
         /// A dedicated mount point for the stock userdata partition.
         #[arg(long)]
         mount: PathBuf,
+        /// Also verify the owner's automatic credential-encrypted unlock.
+        #[arg(long)]
+        check_ce: bool,
     },
     /// List the display connectors, their modes, CRTCs and planes.
     #[cfg(target_os = "android")]
@@ -366,7 +369,7 @@ fn main() -> Result<()> {
         #[cfg(target_os = "android")]
         Cmd::LegacyKeys => keys::report_legacy(),
         #[cfg(target_os = "android")]
-        Cmd::LegacyData { mount } => keys::probe_legacy_data(&mount),
+        Cmd::LegacyData { mount, check_ce } => keys::probe_legacy_data(&mount, check_ce),
         #[cfg(target_os = "android")]
         Cmd::Kms { card } => {
             print!("{}", skyward_ui::surface::kms::report(&card)?);

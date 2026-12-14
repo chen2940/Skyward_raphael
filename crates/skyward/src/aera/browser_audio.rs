@@ -24,11 +24,11 @@ pub(super) struct AudioBridge {
 
 impl AudioBridge {
     #[cfg(target_os = "android")]
-    pub(super) fn start(volume: u8) -> io::Result<Self> {
+    pub(super) fn start(volume: u8, uid: u32) -> io::Result<Self> {
         use std::os::{android::net::SocketAddrExt, unix::net::SocketAddr};
 
         let listener = UnixListener::bind_addr(&SocketAddr::from_abstract_name(SOCKET)?)?;
-        Self::serve(listener, super::downloads::BROWSER_UID, move |pcm| {
+        Self::serve(listener, uid, move |pcm| {
             Command::new(crate::media::PLAYER).env_clear().current_dir("/")
                 .args(["raphael-speaker", &volume.to_string()])
                 .stdin(pcm).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
