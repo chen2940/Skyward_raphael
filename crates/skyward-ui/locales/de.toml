@@ -1071,8 +1071,11 @@ sticky = "Sticky"
 [files.clash]
 title = "Name vergeben"
 there = "„{into}“ enthält bereits einen Eintrag namens „{name}“."
+merge = "Zusammenführen"
+merge_note = "Legt den Inhalt dieses Ordners in den vorhandenen und überschreibt gleichnamige Einträge"
 replace = "Ersetzen"
 replace_note = "Überschreibt den vorhandenen Eintrag"
+replace_folder_note = "Löscht den vorhandenen Ordner samt Inhalt und setzt diesen an seine Stelle"
 skip = "Überspringen"
 skip_copy = "Behält den vorhandenen Eintrag und kopiert diesen nicht"
 skip_move = "Behält den vorhandenen Eintrag und verschiebt diesen nicht"
@@ -1315,8 +1318,8 @@ unsaved = "Nicht gespeichert. Noch einmal zurück verwirft die Änderungen"
 
 [license]
 terms_title = "Lizenz"
-terms = "GNU General Public License, Version 3 oder später (GPL-3.0-or-later)"
-notice = "Skyward ist freie Software. Du kannst es unter den Bedingungen der GNU General Public License, wie von der Free Software Foundation veröffentlicht, weitergeben und/oder modifizieren, entweder gemäß Version 3 der Lizenz oder (nach deiner Option) jeder späteren Version.\n\nDie Veröffentlichung von Skyward erfolgt in der Hoffnung, dass es dir von Nutzen sein wird, aber OHNE IRGENDEINE GARANTIE, sogar ohne die implizite Garantie der MARKTREIFE oder der VERWENDBARKEIT FÜR EINEN BESTIMMTEN ZWECK. Details findest du in der GNU General Public License."
+terms = "GNU Affero General Public License, Version 3 oder später (AGPL-3.0-or-later)"
+notice = "Skyward ist freie Software. Du kannst es unter den Bedingungen der GNU Affero General Public License, wie von der Free Software Foundation veröffentlicht, weitergeben und/oder modifizieren, entweder gemäß Version 3 der Lizenz oder (nach deiner Option) jeder späteren Version.\n\nDie Veröffentlichung von Skyward erfolgt in der Hoffnung, dass es dir von Nutzen sein wird, aber OHNE IRGENDEINE GARANTIE, sogar ohne die implizite Garantie der MARKTREIFE oder der VERWENDBARKEIT FÜR EINEN BESTIMMTEN ZWECK. Details findest du in der GNU Affero General Public License."
 original = "Original"
 original_alone = false
 

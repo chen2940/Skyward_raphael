@@ -127,6 +127,17 @@ impl App {
                         .map(|h| (h.action, h.rect))
                 };
                 let action = hit.map(|h| h.0);
+                if on_dock.is_none() && on_strip.is_none()
+                    && (!self.bar.on || self.state.aera_browser.is_some() || y >= widgets::bar_bottom(&t))
+                    && matches!(action, None | Some(Action::TypeInto(_) | Action::Browser(BrowserAction::Address)))
+                    && let Some(target) = self.frame.as_ref().and_then(|fr| {
+                        fr.edit_lines.iter().find(|(_, touch)| touch.rect.contains(x, y + scroll)).map(|(target, _)| *target)
+                    })
+                {
+                    self.move_line_caret(&t, target, x);
+                    self.drag = Drag::LineCaret(target);
+                    return fx;
+                }
                 // A row of the page darkens behind its words a moment after
                 // the finger lands on it, if the finger stays.
                 let row = hit
@@ -212,6 +223,10 @@ impl App {
                 Drag::Slider(which, track) => {
                     self.set_slider(which, track, x);
                     self.drag = Drag::Slider(which, track);
+                }
+                Drag::LineCaret(target) => {
+                    self.move_line_caret(&t, target, x);
+                    self.drag = Drag::LineCaret(target);
                 }
                 Drag::Confirm { which, track, grab } => {
                     let travel = (track.w - track.h).max(1.0);

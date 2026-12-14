@@ -14,6 +14,8 @@ use crate::font::Fonts;
 use crate::geom::Rect;
 use crate::glow::{self, GlowClock};
 use crate::lang::{same, Lang, Text};
+use crate::line::Line;
+pub(crate) use frame::LineTarget;
 use crate::motion::{self, Spring};
 use crate::pages::{self, Band, Ctx};
 use crate::sprite::{Blurs, Sprite};
@@ -729,6 +731,7 @@ enum Drag {
     /// threshold, lifting goes back.
     Edge { start: f32, from_left: bool, armed: bool, x: f32, cy: f32 },
     Slider(Slider, Rect),
+    LineCaret(LineTarget),
     Confirm { which: Confirm, track: Rect, grab: f32 },
     /// Scrolling a terminal's screen back through what the shell wrote, or
     /// the editor's text, `carry` being the part of a row not yet scrolled.

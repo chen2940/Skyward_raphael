@@ -1034,7 +1034,7 @@ slot = "slot"
 about = "about version"
 skyward_update = "update upgrade release github"
 specs = "specs"
-license = "license gpl"
+license = "license agpl"
 fonts = "font misans kirkmono"
 
 # The backup page: what to take, where it goes, and how.
@@ -1207,8 +1207,11 @@ sticky = "Sticky"
 [files.clash]
 title = "Name taken"
 there = "“{into}” already holds an entry named “{name}”."
+merge = "Merge"
+merge_note = "Puts what this folder holds into the one there, writing over entries of the same name"
 replace = "Replace"
 replace_note = "Writes over the entry there"
+replace_folder_note = "Deletes the folder there with all it holds, and puts this one in its place"
 skip = "Skip"
 skip_copy = "Keeps the entry there, and doesn't copy this one"
 skip_move = "Keeps the entry there, and doesn't move this one"
@@ -1471,8 +1474,8 @@ unsaved = "Changes aren't saved. Go back again to discard them"
 # then the licence's own words in English under `original`.
 [license]
 terms_title = "License"
-terms = "GNU General Public License, version 3 or later (GPL-3.0-or-later)"
-notice = "Skyward is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version.\n\nSkyward is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for more details."
+terms = "GNU Affero General Public License, version 3 or later (AGPL-3.0-or-later)"
+notice = "Skyward is free software: you can redistribute it and/or modify it under the terms of the GNU Affero General Public License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version.\n\nSkyward is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public License for more details."
 original = "Original"
 # Whether the language reads the licence's own words, and so needs no
 # notice ahead of them.

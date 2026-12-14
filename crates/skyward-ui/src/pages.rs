@@ -5,6 +5,7 @@ use crate::app::{
     ADDABLE, BACKUP_PARTS, DATA_PART, DATA_PARTITION, DOWNLOADS, EFS_PART, FASTBOOT_CHOICES, MEDIA_PART, SCREEN_OFF, SYSTEM_PART, TARGETS, TIME_ZONES, UTC, WIPES, installs, listed, starting,
 };
 use crate::canvas::Canvas;
+use crate::app::LineTarget;
 use crate::color::Rgba;
 use crate::editor;
 use crate::files;
@@ -462,6 +463,7 @@ fn aera_browser(cx: &Ctx, browser: &crate::app::AeraBrowser) -> Frame {
     let mut canvas = page(cx);
     let mut actions = Vec::new();
     let mut caret = None;
+    let mut edit_lines = Vec::new();
     let running = browser.frame.is_some();
     let gap = metrics.dp(5.0);
     let inset = metrics.dp(8.0);
@@ -504,11 +506,12 @@ fn aera_browser(cx: &Ctx, browser: &crate::app::AeraBrowser) -> Frame {
         let key_size = metrics.dp(44.0);
         let key = Rect::new(row.w - inset - key_size, row.y, key_size, row.h);
         let field = widgets::address_field(&mut canvas, theme, fonts, Rect::new(inset, row.y, key.x - gap - inset, row.h),
-            &browser.address, browser.draft.as_deref(),
+            &browser.address, browser.draft.as_ref(),
             lang.among("输入网址", "輸入網址", "Enter address"));
         actions.push(Hit { rect: field.field, action: Action::Browser(BrowserAction::Address) });
         if let Some(rect) = field.clear { actions.push(Hit { rect, action: Action::Browser(BrowserAction::ClearAddress) }); }
         if browser.draft.is_some() { caret = Some(field.caret); }
+        edit_lines.push((LineTarget::Address, field.touch));
         let (key_x, key_y) = key.centre();
         canvas.fill_round_rect(key.x, key.y, key.w, key.h, metrics.dp(9.0), theme.pal.card);
         let ink = if browser.keyboard { theme.pal.accent } else { theme.pal.text };
@@ -537,7 +540,7 @@ fn aera_browser(cx: &Ctx, browser: &crate::app::AeraBrowser) -> Frame {
             }
         }
     }
-    Frame { caret, back: false, header: false, ..Frame::new(theme, canvas, actions, "", top) }
+    Frame { caret, edit_lines, back: false, header: false, ..Frame::new(theme, canvas, actions, "", top) }
 }
 
 fn aera_load_manager(cx: &Ctx, browser: &crate::app::AeraBrowser, canvas: &mut Canvas, actions: &mut Vec<Hit>, top: f32) {
@@ -1232,7 +1235,7 @@ pub fn specs(cx: &Ctx) -> Frame {
     };
     y = widgets::info_card(&mut c, t, f, y + gap, &[(l.pick(texts::specs::INTERNAL_STORAGE), storage)]);
     let links = widgets::list(&mut c, t, f, y + gap, &[
-        Row::new(l.pick(texts::page::LICENSE)).trail(Trail::Value("GPL-3.0")),
+        Row::new(l.pick(texts::page::LICENSE)).trail(Trail::Value("AGPL-3.0")),
         Row::new(l.pick(texts::page::FONTS)).trail(Trail::Value("MiSans")),
     ]);
     out.extend(hits(&links.rows, &[Action::Open(Screen::License), Action::Open(Screen::FontLicense)]));
@@ -2629,7 +2632,8 @@ pub fn search(cx: &Ctx) -> Frame {
     if let Some(rect) = field.clear {
         out.push(Hit { rect, action: Action::ClearSearch });
     }
-    Frame { back: false, header: false, caret: Some(field.caret), ..Frame::new(t, c, out, find, 0.0) }
+    Frame { back: false, header: false, caret: Some(field.caret), edit_lines: vec![(LineTarget::Search, field.touch)],
+        ..Frame::new(t, c, out, find, 0.0) }
 }
 
 /// Backing up: what to take, where it goes, and how.
@@ -3973,11 +3977,13 @@ pub fn wlan_password(cx: &Ctx) -> Frame {
     let mut out = Vec::new();
     let top = t.m.content_top;
     let y = widgets::section_first(&mut c, t, f, top, &network.name);
-    let shown = if s.show_password { s.password.clone() } else { "•".repeat(s.password.chars().count()) };
-    let (y, caret) = widgets::text_field(&mut c, t, f, y, &shown);
+    let masked;
+    let line = if s.show_password { &s.password } else { masked = s.password.masked(); &masked };
+    let (y, caret, touch) = widgets::line_field(&mut c, t, f, y, line);
     password_options(cx, &mut c, &mut out, y + t.m.card_gap);
     keyboard_hits(&mut c, t, f, s, l.pick(texts::wlan::CONNECT), &mut out);
-    Frame { caret: Some(caret), ..Frame::new(t, c, out, l.pick(texts::wlan::ENTER_PASSWORD), top) }
+    Frame { caret: Some(caret), edit_lines: vec![(LineTarget::WlanPassword, touch)],
+        ..Frame::new(t, c, out, l.pick(texts::wlan::ENTER_PASSWORD), top) }
 }
 
 /// A network added by hand: its name, how it is protected, its password
@@ -3991,10 +3997,10 @@ pub fn wlan_add(cx: &Ctx) -> Frame {
     let mut c = page(cx);
     let mut out = Vec::new();
     let top = m.content_top;
-    let field = |y: f32| Rect::new(m.margin, y, m.w as f32 - m.margin * 2.0, m.dp(56.0));
     let y = widgets::section_first(&mut c, t, f, top, l.pick(texts::wlan::NETWORK_NAME));
-    let (below, mut caret) = widgets::text_field(&mut c, t, f, y, &a.name);
-    out.push(Hit { rect: field(y), action: Action::TypeInto(Field::Name) });
+    let (below, mut caret, touch) = widgets::line_field(&mut c, t, f, y, &a.name);
+    out.push(Hit { rect: touch.rect, action: Action::TypeInto(Field::Name) });
+    let mut edit_lines = vec![(LineTarget::WlanName, touch)];
     // Held down while its list is open, as the stock row stays.
     let tone = if a.choosing { Tone::page(&t.pressed()) } else { Tone::page(t) };
     let protection = [Row::new(l.pick(texts::wlan::SECURITY_TITLE)).trail(Trail::Choice(fmt::security(l, a.security)))];
@@ -4002,9 +4008,11 @@ pub fn wlan_add(cx: &Ctx) -> Frame {
     out.extend(hits(&security.rows, &[Action::ChooseSecurity]));
     if a.security.password() {
         let y = widgets::section(&mut c, t, f, security.bottom, l.pick(texts::wlan::PASSWORD));
-        let shown = if s.show_password { s.password.clone() } else { "•".repeat(s.password.chars().count()) };
-        let (below, typed) = widgets::text_field(&mut c, t, f, y, &shown);
-        out.push(Hit { rect: field(y), action: Action::TypeInto(Field::Password) });
+        let masked;
+        let line = if s.show_password { &s.password } else { masked = s.password.masked(); &masked };
+        let (below, typed, touch) = widgets::line_field(&mut c, t, f, y, line);
+        out.push(Hit { rect: touch.rect, action: Action::TypeInto(Field::Password) });
+        edit_lines.push((LineTarget::WlanPassword, touch));
         if a.field == Field::Password {
             caret = typed;
         }
@@ -4012,7 +4020,7 @@ pub fn wlan_add(cx: &Ctx) -> Frame {
     }
     keyboard_hits(&mut c, t, f, s, l.pick(texts::wlan::CONNECT), &mut out);
     if !a.choosing {
-        return Frame { caret: Some(caret), ..Frame::new(t, c, out, l.pick(texts::wlan::ADD_NETWORK), top) };
+        return Frame { caret: Some(caret), edit_lines, ..Frame::new(t, c, out, l.pick(texts::wlan::ADD_NETWORK), top) };
     }
     // A touch anywhere off the list closes it.
     out.clear();
@@ -4359,16 +4367,18 @@ pub fn rename(cx: &Ctx) -> Frame {
     let mut c = page(cx);
     let mut out = Vec::new();
     let top = t.m.content_top;
-    let (y, caret) = widgets::text_field(&mut c, t, f, top, &s.new_name);
+    let (y, caret, touch) = widgets::line_field(&mut c, t, f, top, &s.new_name);
     widgets::footnote(&mut c, t, f, y, l.pick(texts::files::RENAME_NOTE));
     keyboard_hits(&mut c, t, f, s, l.pick(texts::common::DONE), &mut out);
-    Frame { caret: Some(caret), ..Frame::new(t, c, out, l.pick(texts::files::RENAME), top) }
+    Frame { caret: Some(caret), edit_lines: vec![(LineTarget::Rename, touch)],
+        ..Frame::new(t, c, out, l.pick(texts::files::RENAME), top) }
 }
 
 /// The folder an entry goes to already holds its name: what to do.
 pub fn clash(cx: &Ctx) -> Frame {
     let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
-    let (clip, into, _) = s.clash.as_ref().expect("the clash page shows a clash");
+    let clash = s.clash.as_ref().expect("the clash page shows a clash");
+    let (clip, into) = (&clash.clip, &clash.into);
     let name = Path::new(&clip.path).file_name().map_or_else(|| clip.path.clone(), |n| n.to_string_lossy().into_owned());
     use texts::files::clash as said;
     let skip = l.pick(match clip.op {
@@ -4378,16 +4388,26 @@ pub fn clash(cx: &Ctx) -> Frame {
     let mut c = page(cx);
     let top = t.m.content_top;
     let y = widgets::paragraph(&mut c, t, f, top, &said::there(l, into, name));
-    let choices = widgets::list(&mut c, t, f, y + t.m.dp(12.0), &[
-        Row::new(l.pick(said::REPLACE)).subtitle(l.pick(said::REPLACE_NOTE)),
+    // A folder can go into the folder of its name; replacing that one
+    // takes all it holds with it, which the choice says.
+    let (replace, merge) = match clash.folders {
+        true => (said::REPLACE_FOLDER_NOTE, Some((Row::new(l.pick(said::MERGE)).subtitle(l.pick(said::MERGE_NOTE)), ClashChoice::Merge))),
+        false => (said::REPLACE_NOTE, None),
+    };
+    let mut rows = Vec::new();
+    let mut choices = Vec::new();
+    if let Some((row, choice)) = merge {
+        rows.push(row);
+        choices.push(choice);
+    }
+    rows.extend([
+        Row::new(l.pick(said::REPLACE)).subtitle(l.pick(replace)),
         Row::new(l.pick(said::SKIP)).subtitle(skip),
         Row::new(l.pick(said::KEEP_BOTH)).subtitle(l.pick(said::KEEP_BOTH_NOTE)),
     ]);
-    let out = hits(&choices.rows, &[
-        Action::Resolve(ClashChoice::Replace),
-        Action::Resolve(ClashChoice::Skip),
-        Action::Resolve(ClashChoice::KeepBoth),
-    ]);
+    choices.extend([ClashChoice::Replace, ClashChoice::Skip, ClashChoice::KeepBoth]);
+    let list = widgets::list(&mut c, t, f, y + t.m.dp(12.0), &rows);
+    let out = hits(&list.rows, &choices.into_iter().map(Action::Resolve).collect::<Vec<_>>());
     Frame::new(t, c, out, l.pick(said::TITLE), top)
 }
 
@@ -4592,9 +4612,9 @@ pub fn logs(cx: &Ctx) -> Frame {
 /// The words the licence gives for a program's notice, which every
 /// language but English reads its own rendering ahead of.
 const LICENSE_ORIGINAL: &str = "Skyward\nCopyright (C) 2026 Kirk Lin\n\n\
-This program is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version.\n\n\
-This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for more details.\n\n\
-You should have received a copy of the GNU General Public License along with this program. If not, see <https://www.gnu.org/licenses/>.";
+This program is free software: you can redistribute it and/or modify it under the terms of the GNU Affero General Public License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version.\n\n\
+This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public License for more details.\n\n\
+You should have received a copy of the GNU Affero General Public License along with this program. If not, see <https://www.gnu.org/licenses/>.";
 
 /// Skyward's own licence.
 pub fn license(cx: &Ctx) -> Frame {

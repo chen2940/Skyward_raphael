@@ -1071,8 +1071,11 @@ sticky = "Yapışkan"
 [files.clash]
 title = "Ad kullanımda"
 there = "“{into}” içinde “{name}” adlı bir öğe zaten var."
+merge = "Birleştir"
+merge_note = "Bu klasörün içindekileri oradaki klasöre koyar, aynı adlı öğelerin üzerine yazar"
 replace = "Değiştir"
 replace_note = "Oradaki öğenin üzerine yazar"
+replace_folder_note = "Oradaki klasörü içindeki her şeyle birlikte siler, yerine bunu koyar"
 skip = "Atla"
 skip_copy = "Oradaki öğeyi korur, bunu kopyalamaz"
 skip_move = "Oradaki öğeyi korur, bunu taşımaz"
@@ -1315,8 +1318,8 @@ unsaved = "Değişiklikler kaydedilmedi. Vazgeçmek için tekrar geri dönün"
 
 [license]
 terms_title = "Lisans"
-terms = "GNU Genel Kamu Lisansı, sürüm 3 veya sonraki bir sürüm (GPL-3.0-or-later)"
-notice = "Skyward özgür yazılımdır: Özgür Yazılım Vakfı tarafından yayımlanan GNU Genel Kamu Lisansı'nın 3. sürümünün ya da (isteğinize bağlı olarak) daha sonraki herhangi bir sürümünün hükümleri altında yeniden dağıtabilir ve/veya değiştirebilirsiniz.\n\nSkyward, yararlı olması umuduyla dağıtılmaktadır, ancak HİÇBİR GARANTİSİ YOKTUR; SATILABİLİRLİK veya BELİRLİ BİR AMACA UYGUNLUK için zımni garanti bile verilmez. Ayrıntılar için GNU Genel Kamu Lisansı'na bakın."
+terms = "GNU Affero Genel Kamu Lisansı, sürüm 3 veya sonraki bir sürüm (AGPL-3.0-or-later)"
+notice = "Skyward özgür yazılımdır: Özgür Yazılım Vakfı tarafından yayımlanan GNU Affero Genel Kamu Lisansı'nın 3. sürümünün ya da (isteğinize bağlı olarak) daha sonraki herhangi bir sürümünün hükümleri altında yeniden dağıtabilir ve/veya değiştirebilirsiniz.\n\nSkyward, yararlı olması umuduyla dağıtılmaktadır, ancak HİÇBİR GARANTİSİ YOKTUR; SATILABİLİRLİK veya BELİRLİ BİR AMACA UYGUNLUK için zımni garanti bile verilmez. Ayrıntılar için GNU Affero Genel Kamu Lisansı'na bakın."
 original = "Özgün metin"
 original_alone = false
 

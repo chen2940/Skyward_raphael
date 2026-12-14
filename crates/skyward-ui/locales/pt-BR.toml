@@ -1078,8 +1078,11 @@ sticky = "Sticky"
 [files.clash]
 title = "Nome já existe"
 there = "“{into}” já contém um item chamado “{name}”."
+merge = "Mesclar"
+merge_note = "Coloca o conteúdo desta pasta na que está lá, sobrescrevendo os itens com o mesmo nome"
 replace = "Substituir"
 replace_note = "Sobrescreve o item que está lá"
+replace_folder_note = "Exclui a pasta que está lá com tudo o que ela contém e coloca esta no lugar"
 skip = "Pular"
 skip_copy = "Mantém o item que está lá e não copia este"
 skip_move = "Mantém o item que está lá e não move este"
@@ -1322,8 +1325,8 @@ unsaved = "As alterações não foram salvas. Volte de novo para descartá-las"
 
 [license]
 terms_title = "Licença"
-terms = "Licença Pública Geral GNU, versão 3 ou posterior (GPL-3.0-or-later)"
-notice = "O Skyward é software livre: você pode redistribuí-lo e/ou modificá-lo sob os termos da Licença Pública Geral GNU, conforme publicada pela Free Software Foundation, tanto a versão 3 da Licença como (a seu critério) qualquer versão posterior.\n\nO Skyward é distribuído na expectativa de ser útil, mas SEM QUALQUER GARANTIA; sem mesmo a garantia implícita de COMERCIALIZAÇÃO ou de ADEQUAÇÃO A QUALQUER PROPÓSITO EM PARTICULAR. Consulte a Licença Pública Geral GNU para obter mais detalhes."
+terms = "Licença Pública Geral GNU Affero, versão 3 ou posterior (AGPL-3.0-or-later)"
+notice = "O Skyward é software livre: você pode redistribuí-lo e/ou modificá-lo sob os termos da Licença Pública Geral GNU Affero, conforme publicada pela Free Software Foundation, tanto a versão 3 da Licença como (a seu critério) qualquer versão posterior.\n\nO Skyward é distribuído na expectativa de ser útil, mas SEM QUALQUER GARANTIA; sem mesmo a garantia implícita de COMERCIALIZAÇÃO ou de ADEQUAÇÃO A QUALQUER PROPÓSITO EM PARTICULAR. Consulte a Licença Pública Geral GNU Affero para obter mais detalhes."
 original = "Original"
 original_alone = false
 

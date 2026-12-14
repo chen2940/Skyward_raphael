@@ -174,7 +174,7 @@ pub struct State {
     pub calculator: Calculator,
     pub clock_tools: ClockTools,
     /// What is typed in the search field.
-    pub search: String,
+    pub search: Line,
     /// The on-screen keyboard's layer.
     pub layer: Layer,
     /// The key of the on-screen keyboard, or the choice of a list open over
@@ -200,7 +200,7 @@ pub struct State {
     /// for.
     pub clip: Option<Clip>,
     /// What is typed as an entry's new name.
-    pub new_name: String,
+    pub new_name: Line,
     /// The text file the editor page shows, as typed so far.
     pub editor: Option<Editor>,
     pub aera: Option<AeraPage>,
@@ -217,7 +217,7 @@ pub struct State {
     pub asking_delete: bool,
     /// A copy or move waiting on what to do with the names taken where it
     /// goes, and those names.
-    pub clash: Option<(Clip, String, Vec<String>)>,
+    pub clash: Option<Clash>,
     /// Work on files under way, or how it last ended.
     pub job: Option<FileJob>,
     /// Giving the data partition's files their SELinux labels under way, or
@@ -250,7 +250,7 @@ pub struct State {
     pub adding: Option<Adding>,
     /// The password typed on the password page or the page that adds a
     /// network, and whether it shows.
-    pub password: String,
+    pub password: Line,
     pub show_password: bool,
     /// The phone maker's update server is known, and the update page asks
     /// it.
@@ -347,7 +347,7 @@ impl Default for State {
             data_has_credential: false,
             calculator: Calculator::default(),
             clock_tools: ClockTools::default(),
-            search: String::new(),
+            search: Line::default(),
             layer: Layer::Letters,
             held: None,
             files: Folder::new("/"),
@@ -360,7 +360,7 @@ impl Default for State {
             erase: Erase::default(),
             asked: Asked::default(),
             clip: None,
-            new_name: String::new(),
+            new_name: Line::default(),
             editor: None,
             aera: None,
             allow_aera_plugins: false,
@@ -387,7 +387,7 @@ impl Default for State {
             joining: None,
             details: None,
             adding: None,
-            password: String::new(),
+            password: Line::default(),
             show_password: false,
             update_server: false,
             check: Check::Idle,

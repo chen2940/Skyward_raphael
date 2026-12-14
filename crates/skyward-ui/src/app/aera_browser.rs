@@ -1,5 +1,5 @@
 use super::{App, Cap, Effect, Layer, Screen, Touch};
-use crate::{Theme, geom::Rect, media::BrowserFrame, widgets};
+use crate::{Theme, geom::Rect, line::Line, media::BrowserFrame, widgets};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum WebInput {
@@ -50,7 +50,7 @@ pub struct AeraBrowser {
     pub manager: bool,
     pub download_page: usize,
     pub keyboard: bool,
-    pub draft: Option<String>,
+    pub draft: Option<Line>,
     pub zoom: u32,
     finger: Option<(u32, u32)>,
 }
@@ -355,8 +355,8 @@ impl App {
             }
             BrowserAction::Address | BrowserAction::ClearAddress | BrowserAction::Keyboard => {
                 match action {
-                    BrowserAction::Address => { browser.draft.get_or_insert_with(|| browser.address.clone()); browser.keyboard = true; }
-                    BrowserAction::ClearAddress => { browser.draft = Some(String::new()); browser.keyboard = true; }
+                    BrowserAction::Address => { browser.draft.get_or_insert_with(|| browser.address.as_str().into()); browser.keyboard = true; }
+                    BrowserAction::ClearAddress => { browser.draft = Some(Line::default()); browser.keyboard = true; }
                     _ if browser.draft.take().is_some() => browser.keyboard = false,
                     _ => browser.keyboard = !browser.keyboard,
                 }
@@ -386,15 +386,15 @@ impl App {
             Cap::Char(ch) if ch.is_ascii_graphic() => {
                 let ch = if self.state.layer == Layer::Shifted { self.state.layer = Layer::Letters; ch.to_ascii_uppercase() } else { ch };
                 if let Some(draft) = &mut browser.draft {
-                    if draft.len() < 2040 { draft.push(ch); }
+                    if draft.len() < 2040 { draft.insert(ch); }
                 } else { input = Some(WebInput::Key(ch as u32)); }
             }
-            Cap::Backspace => if let Some(draft) = &mut browser.draft { draft.pop(); } else { input = Some(WebInput::Key(8)); },
+            Cap::Backspace => if let Some(draft) = &mut browser.draft { draft.backspace(); } else { input = Some(WebInput::Key(8)); },
             Cap::Space if browser.draft.is_none() => input = Some(WebInput::Key(32)),
             Cap::Enter => {
                 if let Some(draft) = &browser.draft {
                     if !draft.trim().is_empty() {
-                        browser.address = browser.draft.take().unwrap();
+                        browser.address = browser.draft.take().unwrap().take();
                         browser.keyboard = false;
                         browser.notice.clear();
                         input = Some(WebInput::Navigate(browser.address.clone()));
@@ -403,6 +403,7 @@ impl App {
             }
             _ => (),
         }
+        self.edits += 1;
         self.refresh();
         input.into_iter().map(Effect::WebInput).collect()
     }
@@ -579,6 +580,33 @@ mod tests {
         for letter in "example.net".chars() { assert!(app.aera_browser_type(Cap::Char(letter)).is_empty()); }
         assert_eq!(app.aera_browser_type(Cap::Enter), vec![Effect::WebInput(WebInput::Navigate("example.net".into()))]);
         assert!(!app.state.aera_browser.as_ref().unwrap().keyboard);
+    }
+
+    #[test]
+    fn touching_address_opens_at_the_tapped_character_and_drag_can_reposition_it() {
+        use super::super::{LineTarget, testing::{fonts, info}};
+
+        let (f, i) = (fonts(), info());
+        let mut app = running_browser();
+        let m = app.theme().m;
+        let point = |app: &mut App, prefix: &str| {
+            let frame = app.frame(&f, &i);
+            let (_, touch) = frame.edit_lines.iter().find(|(id, _)| *id == LineTarget::Address).unwrap();
+            (touch.rect.x + m.dp(11.0) + frame.canvas.text_width(&f.heading, prefix, m.dp(14.0)), touch.rect.centre().1)
+        };
+        let (x, y) = point(&mut app, "https://");
+        assert!(app.touch(Touch::Down(x, y), &f, 0).is_empty());
+        assert_eq!(app.state.aera_browser.as_ref().unwrap().draft.as_ref().unwrap().caret(), 8);
+        let (x, y) = point(&mut app, "https://example");
+        assert!(app.touch(Touch::Move(x, y), &f, 30).is_empty());
+        assert!(app.touch(Touch::Up, &f, 40).is_empty());
+        app.aera_browser_type(Cap::Char('x'));
+        assert_eq!(app.aera_browser_type(Cap::Enter), vec![Effect::WebInput(WebInput::Navigate("https://examplex.org".into()))]);
+        tap(&mut app, &f, &i, crate::app::Action::Browser(BrowserAction::Address));
+        tap(&mut app, &f, &i, crate::app::Action::Browser(BrowserAction::ClearAddress));
+        let draft = app.state.aera_browser.as_ref().unwrap().draft.as_ref().unwrap();
+        assert!(draft.is_empty());
+        assert_eq!(draft.caret(), 0);
     }
 
     #[test]

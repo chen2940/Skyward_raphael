@@ -10,6 +10,7 @@
 | --- | --- |
 | 正式 OTA 标签 | `v<上游版本>.raphael.r<正整数>`。旧版 R6/R7 不接受带点的修订号。 |
 | R7.2 | R6 兼容标签为 `v0.5.2.raphael.r72`，镜像内版本为 `0.5.2.raphael.r7.2`，构建使用 `SKYWARD_RAPHAEL_BUILD=r72`。公开为 Latest 前须完成真机验收，参见 [R7.2 发布说明](raphael-r72-release-notes.zh-CN.md)。 |
+| R7.3 | 标签 `v0.6.1.raphael.r73`，镜像版本 `0.6.1.raphael.r73`，构建号 `215`。双布局真机验收前作为预发布，不设为 Latest。 |
 | 已撤回版本 | R7 使用 5.4 内核，但不含 test184 扩展的分区操作。R7.1 含这些改动，但回退到了 4.14。两者均已撤回，不复用标签。客户端保留 `v0.5.2.raphael.r71` 到 `0.5.2.raphael.r7.1` 的历史兼容映射。 |
 | 正式 OTA 包 | `skyward-<完整标签>-raphael-dual-ota-b<构建号>.zip`。R6/R7 仍用 `-raphael-dual-` 匹配；正式发布只上传这一个兼容包。 |
 | 测试包 | `test196` 这类版本用于本地或预发布测试，内部构建号为 `196`，不设置为正式 `Latest`。 |

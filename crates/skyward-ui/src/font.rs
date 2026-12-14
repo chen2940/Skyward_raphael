@@ -348,11 +348,22 @@ impl Fonts {
     }
 }
 
-/// The typefaces the recovery image carries, from the repository.
+/// The typefaces the recovery image carries, from the repository. Their
+/// files are read once for the whole test program: each read is kept for
+/// the life of the process, and MiSans alone is 20 MB.
 #[cfg(test)]
 pub(crate) fn bundled() -> Fonts {
-    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../resources/fonts");
-    Fonts::load(format!("{dir}/MiSansVF.ttf"), 0, format!("{dir}/KirkMono-Regular.ttf")).unwrap()
+    static FILES: std::sync::OnceLock<(Vec<u8>, Vec<u8>)> = std::sync::OnceLock::new();
+    thread_local! {
+        static BYTES: (Rc<[u8]>, Rc<[u8]>) = {
+            let (data, mono) = FILES.get_or_init(|| {
+                let dir = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../resources/fonts"));
+                (std::fs::read(dir.join("MiSansVF.ttf")).unwrap(), std::fs::read(dir.join("KirkMono-Regular.ttf")).unwrap())
+            });
+            (data.as_slice().into(), mono.as_slice().into())
+        };
+    }
+    BYTES.with(|(data, mono)| Fonts::from_data(data.clone(), 0, mono, &STOCK_WEIGHTS, None).unwrap())
 }
 
 #[cfg(test)]

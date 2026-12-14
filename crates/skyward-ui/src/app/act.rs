@@ -341,7 +341,7 @@ impl App {
                 self.refresh();
             }
             Action::RenameEntry => {
-                self.state.new_name = self.state.file.as_ref().expect("the file page shows an entry").name.clone();
+                self.state.new_name = self.state.file.as_ref().expect("the file page shows an entry").name.clone().into();
                 self.state.layer = Layer::Letters;
                 self.open(Screen::Rename);
             }
@@ -365,7 +365,7 @@ impl App {
                 self.refresh();
             }
             Action::Resolve(choice) => {
-                let (clip, into, _) = self.state.clash.take().expect("a choice answers a clash");
+                let Clash { clip, into, .. } = self.state.clash.take().expect("a choice answers a clash");
                 self.leave(true);
                 self.stack.pop();
                 self.settle_page();
@@ -703,7 +703,7 @@ impl App {
             Action::Rescan => return vec![Effect::ScanWlan],
             Action::AddNetwork => {
                 self.state.save_network = false;
-                self.state.adding = Some(Adding { name: String::new(), security: Security::Open, field: Field::Name, choosing: false });
+                self.state.adding = Some(Adding { name: Line::default(), security: Security::Open, field: Field::Name, choosing: false });
                 self.state.password.clear();
                 self.state.show_password = false;
                 self.state.layer = Layer::Letters;
@@ -828,19 +828,20 @@ impl App {
     /// The text the keyboard types into on this page.
     fn typing(&mut self) -> &mut String {
         match self.screen() {
-            Screen::Search => &mut self.state.search,
             Screen::Decrypt => &mut self.state.code,
-            Screen::Rename => &mut self.state.new_name,
             Screen::BackupPassword | Screen::RestorePassword => self.state.backup_password.input(),
-            Screen::WlanPassword => &mut self.state.password,
-            Screen::WlanAdd => {
-                let a = self.state.adding.as_mut().expect("the page adds a network");
-                match a.field {
-                    Field::Name => &mut a.name,
-                    Field::Password => &mut self.state.password,
-                }
-            }
             s => panic!("{s:?} has no text field"),
+        }
+    }
+
+    fn edit_key(&mut self, ch: Option<char>) {
+        if let Some(target) = self.typing_line() {
+            let line = self.line_mut(target).expect("the active field is shown");
+            if let Some(ch) = ch { line.insert(ch); } else { line.backspace(); }
+        } else if let Some(ch) = ch {
+            self.typing().push(ch);
+        } else {
+            self.typing().pop();
         }
     }
 
@@ -859,18 +860,19 @@ impl App {
         match cap {
             Cap::Char(ch) => {
                 let shifted = self.state.layer == Layer::Shifted;
-                self.typing().push(if shifted { ch.to_ascii_uppercase() } else { ch });
+                let ch = if shifted { ch.to_ascii_uppercase() } else { ch };
+                self.edit_key(Some(ch));
                 self.edits += 1;
                 if shifted {
                     self.state.layer = Layer::Letters;
                 }
             }
             Cap::Space => {
-                self.typing().push(' ');
+                self.edit_key(Some(' '));
                 self.edits += 1;
             }
             Cap::Backspace => {
-                self.typing().pop();
+                self.edit_key(None);
                 self.edits += 1;
             }
             Cap::Shift => {
@@ -892,7 +894,7 @@ impl App {
                 // A name the folder cannot take is turned down here, in
                 // the user's words; an unchanged one leaves the page.
                 Screen::Rename => {
-                    let name = self.state.new_name.clone();
+                    let name = self.state.new_name.as_str().to_owned();
                     let current = &self.state.file.as_ref().expect("the file page shows an entry").name;
                     let taken = self.state.files.entries.as_ref().is_ok_and(|entries| entries.iter().any(|e| e.name == name));
                     match name.as_str() {
@@ -912,7 +914,7 @@ impl App {
                     match refused(l, network.security, &self.state.password) {
                         Some(why) => self.say(why, now),
                         None => {
-                            let password = Secret(std::mem::take(&mut self.state.password));
+                            let password = Secret(self.state.password.take());
                             let save = self.state.save_network;
                             let mut fx = self.back(now);
                             fx.push(Effect::JoinWlan { ssid: network.ssid, name: network.name, security: network.security, password, save });
@@ -939,9 +941,9 @@ impl App {
                             self.say(&why, now)
                         }
                         None => {
-                            let (name, security) = (a.name.clone(), a.security);
+                            let (name, security) = (a.name.as_str().to_owned(), a.security);
                             let password = match security.password() {
-                                true => Secret(std::mem::take(&mut self.state.password)),
+                                true => Secret(self.state.password.take()),
                                 false => Secret::default(),
                             };
                             let save = security.password() && self.state.save_network;
@@ -1243,6 +1245,24 @@ mod tests {
         assert_eq!(app.screen(), Screen::ScreenOff, "return opens the first result");
         app.key(Key::Back, 0);
         assert_eq!(app.screen(), Screen::Search);
+    }
+
+    #[test]
+    fn touching_search_edits_the_middle_and_clear_still_clears() {
+        let (f, i) = (fonts(), info());
+        let mut app = opened(Screen::Search, &f, &i);
+        type_text(&mut app, &f, &i, "bxf");
+        let theme = app.theme();
+        let (rect, _) = widgets::search_layout(&theme);
+        let frame = app.frame(&f, &i);
+        let x = rect.x + theme.m.search_text_inset + frame.canvas.text_width(&f.heading, "bx", theme.m.row_title_px);
+        app.touch(Touch::Down(x, rect.centre().1), &f, 0);
+        app.touch(Touch::Up, &f, 0);
+        tap(&mut app, &f, &i, Action::Type(Cap::Backspace));
+        assert_eq!(app.state.search, "bf");
+        tap(&mut app, &f, &i, Action::ClearSearch);
+        assert!(app.state.search.is_empty());
+        assert_eq!(app.state.search.caret(), 0);
     }
 
     #[test]

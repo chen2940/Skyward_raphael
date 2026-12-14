@@ -702,6 +702,7 @@ fn look_for_drive(plugged: &mut Option<Plugged>, seen: &mut Option<Drive>) -> Re
 fn clash_rule(choice: ClashChoice) -> skyward_files::Clash {
     match choice {
         ClashChoice::Replace => skyward_files::Clash::Replace,
+        ClashChoice::Merge => skyward_files::Clash::Merge,
         ClashChoice::Skip => skyward_files::Clash::Skip,
         ClashChoice::KeepBoth => skyward_files::Clash::KeepBoth,
     }
@@ -2227,6 +2228,12 @@ impl<'a> Pages<'a> {
                 other => unreachable!("time passing asks for nothing but the motor, not {other:?}"),
             }
         }
+        self.read_clock()
+    }
+
+    /// Read the system clock for the pages, and have the status bar's
+    /// clock drawn again where it shows another minute.
+    fn read_clock(&mut self) -> Result<()> {
         let unix = unix_now()?;
         self.app.set_now(unix);
         let time = skyward_ui::fmt::clock(unix, self.app.state.zone());
@@ -3024,9 +3031,10 @@ impl Pages<'_> {
     }
 
     /// What the WLAN told; its page scans again now and then while it
-    /// shows, as the stock settings do.
+    /// shows, as the stock settings do. A system clock set to the time a
+    /// server gave shows in the status bar at once.
     fn wlan_told(&mut self, now: u64) -> Result<()> {
-        if let Some((told, traffic, authenticated)) = self.wlan.as_ref().map(wlan::Worker::told) {
+        if let Some((told, traffic, authenticated, clock_set)) = self.wlan.as_ref().map(wlan::Worker::told) {
             if let Some(w) = told {
                 if matches!(w.power, WlanPower::Off | WlanPower::Failed(_))
                     || w.joined.as_ref().is_some_and(|joined| joined.stage == Joining::WrongPassword) {
@@ -3043,6 +3051,9 @@ impl Pages<'_> {
                     let text = self.app.state.lang.among("存储解锁后保存网络", "儲存空間解鎖後儲存網路", "Unlock storage to save this network");
                     self.app.saved_wlan_notice(text, now);
                 }
+            }
+            if clock_set {
+                self.read_clock()?;
             }
         }
         let wlan_on = self.app.state.wlan.as_ref().is_some_and(|w| w.power == WlanPower::On);
@@ -4975,7 +4986,10 @@ impl Pages<'_> {
                 Ok(taken) if taken.is_empty() => skyward_files::Clash::Refuse,
                 Ok(taken) => {
                     let names = taken.iter().map(|t| t.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned())).collect();
-                    self.app.file_clash(op, path, into, names);
+                    // A folder can go into the folder of its name.
+                    let is_folder = |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
+                    let folders = is_folder(Path::new(&path)) && taken.iter().all(|t| is_folder(t));
+                    self.app.file_clash(op, path, into, names, folders);
                     return Ok(());
                 }
                 Err(e) => {

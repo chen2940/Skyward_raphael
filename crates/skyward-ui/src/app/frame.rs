@@ -10,6 +10,15 @@ pub struct Hit {
     pub action: Action,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LineTarget {
+    Rename,
+    Search,
+    WlanName,
+    WlanPassword,
+    Address,
+}
+
 /// A rendered page in page coordinates. The status-bar band at its top is
 /// left empty, and the `<`, the titles and the bar are laid over the page
 /// as it scrolls.
@@ -48,6 +57,7 @@ pub struct Frame {
     pub dock: Option<Dock>,
     /// A text field's blinking cursor, in page coordinates.
     pub caret: Option<widgets::Caret>,
+    pub(crate) edit_lines: Vec<(LineTarget, widgets::LineTouch)>,
     /// The round button at the right end of the bar: what it shows, and
     /// what touching it does.
     pub button: Option<(widgets::Glyph, Action)>,
@@ -213,6 +223,7 @@ impl Frame {
             scrollback: None,
             dock: None,
             caret: None,
+            edit_lines: Vec::new(),
             button: None,
         }
     }

@@ -1078,8 +1078,11 @@ sticky = "Bit pegajoso"
 [files.clash]
 title = "Nombre en uso"
 there = "“{into}” ya contiene un elemento llamado “{name}”."
+merge = "Combinar"
+merge_note = "Pone el contenido de esta carpeta en la que hay allí y sobrescribe los elementos con el mismo nombre"
 replace = "Reemplazar"
 replace_note = "Sobrescribe el elemento que hay allí"
+replace_folder_note = "Elimina la carpeta que hay allí con todo su contenido y pone esta en su lugar"
 skip = "Omitir"
 skip_copy = "Conserva el elemento que hay allí y no copia este"
 skip_move = "Conserva el elemento que hay allí y no mueve este"
@@ -1322,8 +1325,8 @@ unsaved = "Los cambios no están guardados. Vuelve atrás otra vez para descarta
 
 [license]
 terms_title = "Licencia"
-terms = "Licencia Pública General de GNU, versión 3 o posterior (GPL-3.0-or-later)"
-notice = "Skyward es software libre: usted puede redistribuirlo y/o modificarlo bajo los términos de la Licencia Pública General de GNU publicada por la Free Software Foundation, ya sea la versión 3 de la Licencia o (a su elección) cualquier versión posterior.\n\nSkyward se distribuye con la esperanza de que sea útil, pero SIN GARANTÍA ALGUNA; ni siquiera la garantía implícita de COMERCIABILIDAD o de IDONEIDAD PARA UN PROPÓSITO DETERMINADO. Consulte la Licencia Pública General de GNU para obtener más detalles."
+terms = "Licencia Pública General Affero de GNU, versión 3 o posterior (AGPL-3.0-or-later)"
+notice = "Skyward es software libre: usted puede redistribuirlo y/o modificarlo bajo los términos de la Licencia Pública General Affero de GNU publicada por la Free Software Foundation, ya sea la versión 3 de la Licencia o (a su elección) cualquier versión posterior.\n\nSkyward se distribuye con la esperanza de que sea útil, pero SIN GARANTÍA ALGUNA; ni siquiera la garantía implícita de COMERCIABILIDAD o de IDONEIDAD PARA UN PROPÓSITO DETERMINADO. Consulte la Licencia Pública General Affero de GNU para obtener más detalles."
 original = "Original"
 original_alone = false
 

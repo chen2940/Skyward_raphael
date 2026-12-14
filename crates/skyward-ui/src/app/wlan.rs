@@ -17,7 +17,7 @@ impl std::fmt::Debug for Secret {
 /// A network being added by hand, as its page shows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Adding {
-    pub name: String,
+    pub name: Line,
     pub security: Security,
     /// What the keyboard types into.
     pub field: Field,
@@ -366,6 +366,36 @@ mod tests {
         let fx = tap(&mut app, &f, &i, Action::Type(Cap::Enter));
         let name = "a".repeat(32);
         assert_eq!(fx, vec![Effect::JoinWlan { ssid: name.clone().into_bytes(), name, security: Security::Open, password: Secret::default(), save: false }]);
+    }
+
+    #[test]
+    fn wlan_fields_keep_separate_carets_and_masking_preserves_character_positions() {
+        let (f, i) = (fonts(), info());
+        let mut app = App::new(Screen::Home, W, H, PPD);
+        app.state.wlan = Some(Wlan { power: Power::On, networks: Vec::new(), joined: None });
+        app.act(Action::Open(Screen::Wlan), 0);
+        app.act(Action::AddNetwork, 0);
+        app.state.adding.as_mut().unwrap().security = Security::Sae;
+        app.state.adding.as_mut().unwrap().name = "网x络".into();
+        app.state.password = "ab密cdefg".into();
+        app.refresh();
+        let m = app.theme().m;
+        for (target, before) in [(LineTarget::WlanName, "网x"), (LineTarget::WlanPassword, "•••")] {
+            let frame = app.frame(&f, &i);
+            let (_, touch) = frame.edit_lines.iter().find(|(id, _)| *id == target).unwrap();
+            let x = touch.rect.x + m.inner + frame.canvas.text_width(&f.heading, before, m.row_title_px);
+            let y = touch.rect.centre().1;
+            app.touch(Touch::Down(x, y), &f, 0);
+            app.touch(Touch::Up, &f, 0);
+            tap(&mut app, &f, &i, Action::Type(Cap::Backspace));
+        }
+        assert_eq!(app.state.adding.as_ref().unwrap().name, "网络");
+        assert_eq!(app.state.adding.as_ref().unwrap().name.caret(), 1);
+        assert_eq!(app.state.password, "abcdefg");
+        assert_eq!(app.state.password.caret(), 2);
+        tap(&mut app, &f, &i, Action::Toggle(Switch::ShowPassword));
+        tap(&mut app, &f, &i, Action::Type(Cap::Char('x')));
+        assert_eq!(app.state.password, "abxcdefg");
     }
 
     #[test]

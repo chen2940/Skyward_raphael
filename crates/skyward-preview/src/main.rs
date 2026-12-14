@@ -438,7 +438,7 @@ fn main() -> Result<()> {
     let adding = |app: &mut App, name: &str, security: Security, field: Field, choosing: bool| {
         app.state.adding = Some(Adding { name: name.into(), security, field, choosing });
     };
-    let pages: [PageShot; 185] = [
+    let pages: &[PageShot] = &[
         ("11-install-light-locked", Screen::Install, false, &|app| {
             app.state.data = Data::Locked { user: 0, keys: Keys::Digits, checking: false };
         }),
@@ -999,7 +999,10 @@ fn main() -> Result<()> {
             app.state.new_name = "README-old.txt".into();
         }),
         ("80-clash-dark", Screen::Clash, true, &|app| {
-            app.file_clash(FileOp::Copy, "/sdcard/README.txt".into(), "/sdcard/Download".into(), vec!["README.txt".into()])
+            app.file_clash(FileOp::Copy, "/sdcard/README.txt".into(), "/sdcard/Download".into(), vec!["README.txt".into()], false)
+        }),
+        ("80-clash-light-folders", Screen::Clash, false, &|app| {
+            app.file_clash(FileOp::Move, "/sdcard/Download/DCIM".into(), "/sdcard".into(), vec!["DCIM".into()], true)
         }),
         ("81-file-job-light", Screen::Files, false, &|app| {
             app.file_job_started(copying());
@@ -1058,7 +1061,7 @@ fn main() -> Result<()> {
             app.erase_ended(Err(EraseStop::Locked(vec![0, 999])), 0);
         }),
     ];
-    for (name, screen, dark, set) in pages {
+    for &(name, screen, dark, set) in pages {
         let mut app = opened(screen, w, h, ppd);
         app.state.dark = dark;
         set(&mut app);

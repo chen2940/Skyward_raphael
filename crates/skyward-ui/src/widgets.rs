@@ -1056,7 +1056,37 @@ pub struct SearchField {
     pub field: Rect,
     /// The clear button, while there is text to clear.
     pub clear: Option<Rect>,
+    pub(crate) touch: LineTouch,
     pub caret: Caret,
+}
+
+/// Character boundaries of the visible text, in page coordinates.
+pub(crate) struct LineTouch {
+    pub rect: Rect,
+    first: usize,
+    midpoints: Vec<f32>,
+}
+
+impl LineTouch {
+    pub fn position(&self, x: f32) -> (usize, usize) {
+        (self.first + self.midpoints.partition_point(|&mid| x >= mid), self.first)
+    }
+}
+
+fn line_text<'a>(c: &Canvas, f: &Fonts, rect: Rect, x: f32, room: f32, px: f32, line: &'a crate::line::Line)
+    -> (&'a str, &'a str, LineTouch)
+{
+    let (first, end) = crate::line::window(line.count(), line.caret(), line.first(), |from, to| {
+        c.text_width(&f.heading, line.span(from, to), px) <= room.max(0.0)
+    });
+    let mut left = x;
+    let midpoints = (first..end).map(|n| {
+        let right = x + c.text_width(&f.heading, line.span(first, n + 1), px);
+        let mid = (left + right) / 2.0;
+        left = right;
+        mid
+    }).collect();
+    (line.span(first, end), line.span(first, line.caret()), LineTouch { rect, first, midpoints })
 }
 
 /// A text field's cursor: the stretch of the field it stands in, drawn
@@ -1232,23 +1262,26 @@ pub fn cancel_art(t: &Theme) -> (Sprite, Sprite) {
 /// The search field with nothing typed in it, filling `r`: the home page's
 /// bar as it moves to where the search page has its field.
 pub fn search_capsule(c: &mut Canvas, t: &Theme, f: &Fonts, r: Rect, placeholder: &str) {
-    draw_search_field(c, t, f, r.x, r.w, r.y + r.h / 2.0, "", placeholder, false);
+    draw_search_field(c, t, f, r.x, r.w, r.y + r.h / 2.0, "", "", placeholder, false);
 }
 
 /// The search bar opened for typing, from `x` across `w` and centred on
 /// `cy`: the text typed so far, or the placeholder, a button that clears
 /// the text, and the cursor where the typing goes.
 #[allow(clippy::too_many_arguments)]
-pub fn search_field(c: &mut Canvas, t: &Theme, f: &Fonts, x: f32, w: f32, cy: f32, text: &str, placeholder: &str) -> SearchField {
-    let (field, clear, at) = draw_search_field(c, t, f, x, w, cy, text, placeholder, false);
+pub fn search_field(c: &mut Canvas, t: &Theme, f: &Fonts, x: f32, w: f32, cy: f32, line: &crate::line::Line, placeholder: &str) -> SearchField {
+    let m = &t.m;
+    let (text, before, touch) = line_text(c, f, Rect::new(x, cy - m.search_h / 2.0, w, m.search_h),
+        x + m.search_text_inset, w - m.search_text_inset - m.dp(42.0), m.row_title_px, line);
+    let (field, clear, at) = draw_search_field(c, t, f, x, w, cy, text, before, placeholder, false);
     let caret = caret_over(at, |art, dx, dy| {
-        draw_search_field(art, t, f, x - dx, w, cy - dy, text, placeholder, true);
+        draw_search_field(art, t, f, x - dx, w, cy - dy, text, before, placeholder, true);
     });
-    SearchField { field, clear, caret }
+    SearchField { field, clear, caret, touch }
 }
 
 pub fn address_field(canvas: &mut Canvas, theme: &Theme, fonts: &Fonts, field: Rect, address: &str,
-    draft: Option<&str>, placeholder: &str) -> SearchField {
+    draft: Option<&crate::line::Line>, placeholder: &str) -> SearchField {
     let metrics = theme.m;
     let (_, centre_y) = field.centre();
     let text_x = field.x + metrics.dp(11.0);
@@ -1257,16 +1290,20 @@ pub fn address_field(canvas: &mut Canvas, theme: &Theme, fonts: &Fonts, field: R
         Rect::new(field.x + field.w - field.h, field.y, field.h, field.h)
     });
     let room = (field.w - metrics.dp(24.0) - clear.map_or(0.0, |rect| rect.w)).max(0.0);
-    let text = draft.unwrap_or(address);
-    let mut shown = if text.is_empty() { placeholder } else { text };
-    if draft.is_some() && !text.is_empty() {
-        while !shown.is_empty() && canvas.text_width(&fonts.heading, shown, text_size) > room {
-            shown = &shown[shown.chars().next().unwrap().len_utf8()..];
+    let mut idle;
+    let line = match draft {
+        Some(draft) => draft,
+        None => {
+            idle = crate::line::Line::from(address);
+            idle.place(0, 0);
+            &idle
         }
-    }
+    };
+    let (text, before, touch) = line_text(canvas, fonts, field, text_x, room, text_size, line);
+    let shown = if line.is_empty() { placeholder } else { text };
     canvas.fill_round_rect(field.x, field.y, field.w, field.h, metrics.dp(11.0), theme.pal.search);
-    let ink = if text.is_empty() { theme.pal.placeholder } else { theme.pal.text };
-    let advance = canvas.text_vc(&fonts.heading, shown, text_x, centre_y, text_size, ink, Some(room));
+    let ink = if line.is_empty() { theme.pal.placeholder } else { theme.pal.text };
+    canvas.text_vc(&fonts.heading, shown, text_x, centre_y, text_size, ink, Some(room));
     if let Some(rect) = clear {
         let (centre_x, centre_y) = rect.centre();
         let radius = metrics.dp(4.0);
@@ -1274,9 +1311,9 @@ pub fn address_field(canvas: &mut Canvas, theme: &Theme, fonts: &Fonts, field: R
         canvas.line(centre_x - radius, centre_y - radius, centre_x + radius, centre_y + radius, line, theme.pal.search_icon);
         canvas.line(centre_x - radius, centre_y + radius, centre_x + radius, centre_y - radius, line, theme.pal.search_icon);
     }
-    let at = cursor(theme, fonts, text_x + if text.is_empty() { 0.0 } else { advance }, centre_y, text_size);
+    let at = cursor(theme, fonts, text_x + canvas.text_width(&fonts.heading, before, text_size), centre_y, text_size);
     let caret = caret_over(at, |art, dx, dy| draw_caret(art, theme, Rect { x: at.x - dx, y: at.y - dy, ..at }));
-    SearchField { field, clear, caret }
+    SearchField { field, clear, caret, touch }
 }
 
 /// Draw the search field, with its cursor if `caret`; returns where the
@@ -1290,6 +1327,7 @@ fn draw_search_field(
     w: f32,
     cy: f32,
     text: &str,
+    before: &str,
     placeholder: &str,
     caret: bool,
 ) -> (Rect, Option<Rect>, Rect) {
@@ -1304,24 +1342,16 @@ fn draw_search_field(
     c.line(icx + k, icy + k, icx + m.dp(9.9), icy + m.dp(10.0), sw, t.pal.search_icon);
     let tx = x + m.search_text_inset;
     let clear_d = m.dp(18.0);
-    let room = w - m.search_text_inset - clear_d - m.dp(24.0);
     let px = m.row_title_px;
-    // A long query shows its end, where the typing is.
-    let mut shown = text;
-    while c.text_width(&f.heading, shown, px) > room {
-        let mut chars = shown.chars();
-        chars.next();
-        shown = chars.as_str();
-    }
     // The text goes over the cursor, as the stock field draws them.
-    let at = cursor(t, f, tx + c.text_width(&f.heading, shown, px), cy, px);
+    let at = cursor(t, f, tx + c.text_width(&f.heading, before, px), cy, px);
     if caret {
         c.fill_round_rect(at.x, at.y, at.w, at.h, m.dp(CARET_RADIUS_DP), t.pal.accent);
     }
     if text.is_empty() {
         c.text_vc(&f.heading, placeholder, tx, cy, px, t.pal.placeholder, None);
     } else {
-        c.text_vc(&f.heading, shown, tx, cy, px, t.pal.text, None);
+        c.text_vc(&f.heading, text, tx, cy, px, t.pal.text, None);
     }
     let clear = (!text.is_empty()).then(|| {
         let (ccx, r) = (x + w - m.dp(12.0) - clear_d / 2.0, clear_d / 2.0);
@@ -1462,13 +1492,27 @@ pub fn text_field(c: &mut Canvas, t: &Theme, f: &Fonts, top: f32, text: &str) ->
     (top + t.m.dp(56.0), caret)
 }
 
+pub(crate) fn line_field_rect(t: &Theme, top: f32) -> Rect {
+    let m = &t.m;
+    Rect::new(m.margin, top, m.w as f32 - m.margin * 2.0, m.dp(56.0))
+}
+
+pub(crate) fn line_field(c: &mut Canvas, t: &Theme, f: &Fonts, top: f32, line: &crate::line::Line) -> (f32, Caret, LineTouch) {
+    let m = &t.m;
+    let rect = line_field_rect(t, top);
+    let (shown, before, touch) = line_text(c, f, rect, rect.x + m.inner, rect.w - 2.0 * m.inner - m.dp(4.0), m.row_title_px, line);
+    let at = paint_text_field(c, t, f, t.m.margin, top, shown, before, false);
+    let caret = caret_over(at, |art, dx, dy| {
+        paint_text_field(art, t, f, t.m.margin - dx, top - dy, shown, before, true);
+    });
+    (top + rect.h, caret, touch)
+}
+
 /// Draw the text field's card from `x0`, `top`, with its cursor if
 /// `caret`; returns where the cursor is.
 fn draw_text_field(c: &mut Canvas, t: &Theme, f: &Fonts, x0: f32, top: f32, text: &str, caret: bool) -> Rect {
     let m = &t.m;
-    let (w, h) = (m.w as f32 - m.margin * 2.0, m.dp(56.0));
-    c.fill_round_rect(x0, top, w, h, m.card_radius, t.pal.card);
-    let (x, room) = (x0 + m.inner, w - m.inner * 2.0 - m.dp(4.0));
+    let room = line_field_rect(t, top).w - m.inner * 2.0 - m.dp(4.0);
     let px = m.row_title_px;
     let mut shown = text;
     while c.text_width(&f.heading, shown, px) > room {
@@ -1476,11 +1520,19 @@ fn draw_text_field(c: &mut Canvas, t: &Theme, f: &Fonts, x0: f32, top: f32, text
         rest.next();
         shown = rest.as_str();
     }
-    let at = cursor(t, f, x + c.text_width(&f.heading, shown, px), top + h / 2.0, px);
+    paint_text_field(c, t, f, x0, top, shown, shown, caret)
+}
+
+fn paint_text_field(c: &mut Canvas, t: &Theme, f: &Fonts, x0: f32, top: f32, shown: &str, before: &str, caret: bool) -> Rect {
+    let m = &t.m;
+    let rect = line_field_rect(t, top);
+    c.fill_round_rect(x0, top, rect.w, rect.h, m.card_radius, t.pal.card);
+    let (x, cy, px) = (x0 + m.inner, top + rect.h / 2.0, m.row_title_px);
+    let at = cursor(t, f, x + c.text_width(&f.heading, before, px), cy, px);
     if caret {
         c.fill_round_rect(at.x, at.y, at.w, at.h, m.dp(CARET_RADIUS_DP), t.pal.accent);
     }
-    c.text_vc(&f.heading, shown, x, top + h / 2.0, px, t.pal.text, None);
+    c.text_vc(&f.heading, shown, x, cy, px, t.pal.text, None);
     at
 }
 
@@ -3302,7 +3354,7 @@ mod tests {
         let blue = |p: &[u8]| p[2] as i32 - p[0] as i32 > 60;
         for text in ["", "bf"] {
             let mut c = Canvas::new(t.m.w, t.m.dp(120.0) as u32);
-            let field = search_field(&mut c, &t, &f, x, w, cy, text, "搜索功能与分区");
+            let field = search_field(&mut c, &t, &f, x, w, cy, &text.into(), "搜索功能与分区");
             assert_eq!(ink_box(&c, field.field, blue).0, f32::MAX, "{text:?}: the field is drawn without its cursor");
             // The cursor laid over the field, as the page does while it shows.
             c.lay(&field.caret.art, field.caret.x, field.caret.y, 1.0);
@@ -3322,13 +3374,13 @@ mod tests {
         let start = rect.x + t.m.dp(11.0);
         let mut c = Canvas::new(t.m.w, t.m.dp(80.0) as u32);
         for draft in ["", "https://ex", "https://example.org/a"] {
-            let field = address_field(&mut c, &t, &fonts, rect, "https://old.example", Some(draft), "Enter address");
+            let field = address_field(&mut c, &t, &fonts, rect, "https://old.example", Some(&draft.into()), "Enter address");
             let x = start + c.text_width(&fonts.heading, draft, t.m.dp(14.0));
             assert_eq!(field.caret.x, x.floor() as i32 - 1, "draft: {draft:?}");
         }
 
         let tail = "a".repeat(100);
-        let draft = format!("https://example.org/{tail}");
+        let draft = crate::line::Line::from(format!("https://example.org/{tail}"));
         let field = address_field(&mut c, &t, &fonts, rect, "", Some(&draft), "Enter address");
         let room = rect.w - t.m.dp(24.0) - rect.h;
         let width = |s| c.text_width(&fonts.heading, s, t.m.dp(14.0));
@@ -3387,8 +3439,8 @@ mod tests {
         let c = Canvas::new(1, 1);
         let px = 40.0;
         let texts = [
-            "Skyward 是自由软件：你可以按照自由软件基金会发布的 GNU 通用公共许可证第 3 版，或者（由你选择）任何更新的版本，重新发布和修改它。",
-            "You should have received a copy of the GNU General Public License along with this program. If not, see <https://www.gnu.org/licenses/>.",
+            "Skyward 是自由软件：你可以依据自由软件基金会发布的 GNU Affero 通用公共许可证第 3 版，或（由你选择）任何更新的版本，重新发布和修改它。",
+            "You should have received a copy of the GNU Affero General Public License along with this program. If not, see <https://www.gnu.org/licenses/>.",
             "Skyward 的界面文字使用小米的 MiSans 字体，按《MiSans 字体知识产权许可协议》免费使用。",
             "boot、init_boot、vendor_boot、dtbo、vbmeta 和 recovery",
             "Copyright 2026 The Kirk Mono Project Authors (https://github.com/kirklin/kirk-mono)",

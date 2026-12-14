@@ -140,6 +140,63 @@ impl App {
         self.say(&said, now);
     }
 
+    pub(super) fn typing_line(&self) -> Option<LineTarget> {
+        match self.screen() {
+            Screen::Rename => Some(LineTarget::Rename),
+            Screen::Search => Some(LineTarget::Search),
+            Screen::WlanPassword => Some(LineTarget::WlanPassword),
+            Screen::WlanAdd => match self.state.adding.as_ref()?.field {
+                Field::Name => Some(LineTarget::WlanName),
+                Field::Password => Some(LineTarget::WlanPassword),
+            },
+            _ => None,
+        }
+    }
+
+    pub(super) fn line_mut(&mut self, target: LineTarget) -> Option<&mut Line> {
+        match (self.screen(), target) {
+            (Screen::Rename, LineTarget::Rename) => Some(&mut self.state.new_name),
+            (Screen::Search, LineTarget::Search) => Some(&mut self.state.search),
+            (Screen::WlanAdd, LineTarget::WlanName) => Some(&mut self.state.adding.as_mut()?.name),
+            (Screen::WlanAdd | Screen::WlanPassword, LineTarget::WlanPassword) => Some(&mut self.state.password),
+            (Screen::Aera, LineTarget::Address) => self.state.aera_browser.as_mut()?.draft.as_mut(),
+            _ => None,
+        }
+    }
+
+    pub(super) fn move_line_caret(&mut self, t: &Theme, target: LineTarget, x: f32) {
+        let Some((_, touch)) = self.frame.as_ref().and_then(|fr| fr.edit_lines.iter().find(|(id, _)| *id == target)) else { return };
+        let (caret, first) = touch.position(x);
+        let mut changed = false;
+        match (self.screen(), target) {
+            (Screen::WlanAdd, LineTarget::WlanName | LineTarget::WlanPassword) => {
+                let Some(adding) = self.state.adding.as_mut().filter(|adding| !adding.choosing) else { return };
+                let field = if target == LineTarget::WlanName { Field::Name } else { Field::Password };
+                changed = field != adding.field;
+                adding.field = field;
+            }
+            (Screen::Aera, LineTarget::Address) => {
+                let Some(browser) = self.state.aera_browser.as_mut().filter(|b| !b.manager && !b.retro) else { return };
+                if browser.draft.is_none() {
+                    browser.draft = Some(browser.address.as_str().into());
+                    browser.keyboard = true;
+                    changed = true;
+                }
+            }
+            _ => (),
+        }
+        let Some(line) = self.line_mut(target) else { return };
+        if caret != line.caret() || first != line.first() || changed {
+            line.place(caret, first);
+            self.edits += 1;
+            if target == LineTarget::Address {
+                self.refresh();
+            } else {
+                self.refresh_rows(0, (t.m.h as f32 - widgets::keyboard_height(t)).floor() as u32);
+            }
+        }
+    }
+
     /// Where the entry the file page shows is.
     pub(super) fn entry_path(&self) -> String {
         let entry = self.state.file.as_ref().expect("the file page shows an entry");
@@ -221,6 +278,33 @@ mod tests {
         assert_eq!(app.toast.as_ref().map(|t| t.0.as_str()), Some("该文件夹中已有\"ab\""), "as the folder compares names");
         app.renamed(Ok(()), 0);
         assert_eq!(app.screen(), Screen::Files, "renamed, the folder shows again");
+    }
+
+    #[test]
+    fn renaming_a_file_can_edit_at_a_caret_moved_by_touch() {
+        let (f, i) = (fonts(), info());
+        let mut app = in_sdcard(&f, &i);
+        hold_entry(&mut app, &f, &i, 1);
+        tap(&mut app, &f, &i, Action::RenameEntry);
+        app.state.new_name = "备a.zip".into();
+        app.refresh();
+        let theme = app.theme();
+        let m = &theme.m;
+        let field = widgets::line_field_rect(&theme, m.content_top);
+        app.frame(&f, &i);
+        let frame = app.frame.as_ref().unwrap();
+        let x = m.margin + m.inner;
+        let after_chinese = x + frame.canvas.text_width(&f.heading, "备", m.row_title_px);
+        let y = field.y + field.h * 0.5;
+        app.touch(Touch::Down(x, y), &f, 2_000);
+        assert_eq!(app.state.new_name.caret(), 0);
+        app.touch(Touch::Move(after_chinese, y), &f, 2_040);
+        app.touch(Touch::Up, &f, 2_080);
+        assert_eq!(app.state.new_name.caret(), 1);
+        tap(&mut app, &f, &i, Action::Type(Cap::Backspace));
+        type_text(&mut app, &f, &i, "b");
+        assert_eq!(tap(&mut app, &f, &i, Action::Type(Cap::Enter)),
+            vec![Effect::Rename { path: "/sdcard/a.zip".into(), name: "ba.zip".into() }]);
     }
 
     #[test]

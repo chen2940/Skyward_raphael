@@ -12,6 +12,7 @@ pub mod geom;
 pub mod glow;
 pub mod icons;
 pub mod lang;
+pub mod line;
 pub mod media;
 pub mod motion;
 pub mod pages;
