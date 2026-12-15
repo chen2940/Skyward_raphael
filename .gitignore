@@ -16,3 +16,12 @@ NOTES.md
 TODO.md
 *.draft.md
 notes/
+
+# Local assistant records, device artifacts, and unpublished documentation
+/.local-docs/
+.codex/
+.codex-home/
+/任务目标/
+/刷机/
+/skyward-tools/
+/Flyme_9.3.1.0A_raphael_NoDataEmptyCheck/
