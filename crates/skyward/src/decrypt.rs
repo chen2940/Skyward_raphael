@@ -92,6 +92,25 @@ fn legacy_ice() -> Result<bool, String> {
         .map_err(|err| format!("{err:#}"))
 }
 
+pub fn open_data_with_keys(retrofit: bool, static_raphael: bool) -> Result<Opening, String> {
+    let metadata = (|| -> Result<_> {
+        if !static_raphael || retrofit {
+            return Ok(None);
+        }
+        use skyward_crypto::encryption;
+        let entries = skyward_block::fstab::read(data::MOUNT)?;
+        let Some((entry, _)) = encryption::whole(&entries)? else { return Ok(None) };
+        if !encryption::key_dir(entry)?.starts_with("/metadata") {
+            return Ok(None);
+        }
+        // Resolve the recovery fstab's ext4 fallback only on a verified
+        // physical partition. A ROM entry, if present, remains authoritative.
+        Ok(crate::retrofit::physical_entries("metadata")?.into_iter()
+            .find(|entry| entry.filesystem == "ext4"))
+    })().map_err(|error| format!("Raphael metadata: {error:#}"))?;
+    with_data_keys(|keys| data::open_with_metadata_fallback(keys, retrofit, metadata.as_ref()))
+}
+
 pub fn open_data(allow_old_userdata: bool, raphael_retrofit: bool, raphael_dual_layout: bool) -> Result<Opening, String> {
     if skyward_block::fstab::raphael_waiting_for_rom() {
         return data::open_waiting_for_raphael_rom(raphael_retrofit).map_err(|error| format!("{error:#}"));
@@ -109,11 +128,11 @@ pub fn open_data(allow_old_userdata: bool, raphael_retrofit: bool, raphael_dual_
             if allow_old_userdata && let Some(target) = crate::raphael_keys::old_userdata_targets()? {
                 return Ok(Some(target));
             }
-            anyhow::bail!("userdata has no ext4 filesystem at its current partition start. Back up or migrate the old data before Android initializes the new partition");
+            anyhow::bail!("userdata has no ext4 or F2FS filesystem at its current partition start. Back up or migrate the old data before Android initializes the new partition");
         })().map_err(|err| format!("{err:#}"))?;
         return crate::raphael_keys::with_binder(|binder| skyward_crypto::legacy_ice::open_without_credential(binder, old_userdata));
     }
-    let opening = with_data_keys(|keys| data::open_without_credential(keys, raphael_retrofit))?;
+    let opening = open_data_with_keys(raphael_retrofit, raphael_dual_layout)?;
     if raphael_dual_layout && !raphael_retrofit && opening.closed.is_empty() {
         data::prepare_raphael_staging().map_err(|error| format!("{error:#}"))?;
     }

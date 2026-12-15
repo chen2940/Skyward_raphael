@@ -67,7 +67,7 @@ pub fn spots(t: &Theme, frame: &Frame) -> Vec<Spot> {
         .map(|h| Spot { stop: Stop::Hit(h.action), group: Group::Page, rect: h.rect })
         .collect();
     if let Some((cx, cy, span)) = frame.pattern {
-        let reach = t.m.dp(widgets::PATTERN_REACH_DP);
+        let reach = widgets::pattern_reach(t, span);
         let dots = widgets::pattern_dots(cx, cy, span).into_iter().enumerate();
         page.extend(dots.map(|(i, (x, y))| Spot { stop: Stop::Dot(i), group: Group::Page, rect: Rect::new(x - reach, y - reach, reach * 2.0, reach * 2.0) }));
     }

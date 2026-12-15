@@ -3,7 +3,8 @@ name: Raphael Recovery
 on:
   push:
     branches: ['main']
-    tags: ['v*.raphael.r*']
+    # ROM-specific b227 is built locally against its hash-pinned boot.img.
+    tags: ['v*.raphael.r*', '!v0.6.1.raphael.r73-b227']
   workflow_dispatch:
     inputs:
       revision:

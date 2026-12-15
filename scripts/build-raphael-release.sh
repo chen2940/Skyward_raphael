@@ -51,16 +51,27 @@ packer="$CARGO_TARGET_DIR/release/skyward-pack"
 binary="$CARGO_TARGET_DIR/aarch64-linux-android/release/skyward"
 jail="$browser/skyward-aera-browser-jail"
 local_options=()
+if [[ $revision == r73 && $build_number == 227 ]]; then
+    : "${SKYWARD_RAPHAEL_LINEAGE24_BOOT:?Set this to boot.img from lineage-24.0-20261213-nightly-raphael-signed.zip}"
+    local_options+=(--lineage24-boot "$SKYWARD_RAPHAEL_LINEAGE24_BOOT")
+elif [[ -n ${SKYWARD_RAPHAEL_LINEAGE24_BOOT:-} ]]; then
+    echo 'The LineageOS 24 release boot profile applies only to R7.3 b227' >&2
+    exit 2
+fi
 if [[ -n ${SKYWARD_RAPHAEL_TEST_GPU_FIRMWARE:-} ]]; then
     [[ $revision == test* ]] || { echo 'GPU firmware override is only for local test images' >&2; exit 2; }
     local_options+=(--test-gpu-firmware "$SKYWARD_RAPHAEL_TEST_GPU_FIRMWARE")
+fi
+if [[ -n ${SKYWARD_RAPHAEL_TEST_ROM_BOOT:-} ]]; then
+    [[ $revision == test* ]] || { echo 'ROM boot override is only for local test images' >&2; exit 2; }
+    local_options+=(--test-rom-boot "$SKYWARD_RAPHAEL_TEST_ROM_BOOT")
 fi
 "$packer" raphael-release --reference "$reference" --binary "$binary" \
     --aera-browser-jail "$jail" --version "$SKYWARD_BUILD_VERSION" --build-number "$build_number" --out "$stage/recovery.img" "${local_options[@]}"
 python3 scripts/check-raphael-helium-image.py "$stage/recovery.img" --ota-packer "$packer"
 "$packer" cat "$stage/recovery.img" system/bin/recovery | cmp - "$binary"
 "$packer" cat "$stage/recovery.img" system/bin/skyward-aera-browser-jail | cmp - "$jail"
-if (( ${#local_options[@]} )); then
+if [[ -n ${SKYWARD_RAPHAEL_TEST_GPU_FIRMWARE:-} ]]; then
     "$packer" cat "$stage/recovery.img" system/etc/firmware/a630_sqe.fw | cmp - "$SKYWARD_RAPHAEL_TEST_GPU_FIRMWARE"
 fi
 printf '%s\n' "$SKYWARD_BUILD_VERSION" > "$stage/VERSION"
