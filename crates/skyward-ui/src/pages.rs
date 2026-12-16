@@ -3740,6 +3740,18 @@ fn skyward_online(c: &mut Canvas, cx: &Ctx, y: f32, out: &mut Vec<Hit>) -> f32 {
             };
         }
     };
+    if !newest.newer && (s.raphael_retrofit || s.raphael_layout.is_some()) {
+        let title = match l {
+            Lang::Hans => "没有可用的在线更新",
+            Lang::Hant => "沒有可用的線上更新",
+            _ => "No online update available",
+        };
+        let row = Row::new(l.pick(texts::update::CHECK));
+        let status = Row::new(title).icon(GREEN, Icon::Install).trail(Trail::None);
+        let rows = widgets::list(c, t, f, y, &[status, row]);
+        out.extend(hits(&rows.rows[1..], &[Action::CheckSkyward]));
+        return rows.bottom;
+    }
     let version = &newest.version;
     let (title, detail) = match (newest.newer, &newest.build) {
         (true, Some(build)) => (texts::update::new_version_named(l, version), texts::skyward_update::package(l, fmt::file_size(build.size))),

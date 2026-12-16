@@ -58,4 +58,11 @@ with zipfile.ZipFile(asset) as archive:
             raise SystemExit("Archived recovery does not match the verified image")
 with asset.open("rb") as source:
     print(f"{hashlib.file_digest(source, 'sha256').hexdigest()}  {asset}")
+# Only R8 b235 is a migration release. Older clients use this filename to
+# find the image; both names carry the exact same ZIP with the new updater.
+if (revision, number) == ("r8", "235"):
+    import shutil
+    legacy = out / f"skyward-v{version}-raphael-dual-ota-b{number}.zip"
+    with asset.open("rb") as source, legacy.open("xb") as alias:
+        shutil.copyfileobj(source, alias)
 PYTHON
