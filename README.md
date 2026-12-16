@@ -19,7 +19,7 @@ This port of [Skyward Recovery](https://github.com/kirklin/skyward) brings the R
 
 3. Boot directly into Recovery and check the version. Do not flash the image to `boot` or treat the ZIP as a ROM installer.
 
-Install R8 manually using the steps above. From R8 onward, use **Settings → Skyward update**. The updater writes only `recovery` and does not erase Data or change the layout.
+From R7.3 or b233, use **Settings → Skyward update** to install R8 b235. If no update is offered, use the manual steps above. The updater writes only `recovery` and does not erase Data or change the layout.
 
 ## Features
 

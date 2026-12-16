@@ -4,9 +4,9 @@
 
 ## 安装和更新
 
-- 从 [本项目的 Releases](https://github.com/chen2940/Skyward_rapheal/releases) 下载 `raphael` 的发布包。静态分区和 retrofit 动态分区共用一个镜像。R8 的发布包为 `skyward-raphael-r8-b234.zip`，内含 `recovery.img`。
+- 从 [本项目的 Releases](https://github.com/chen2940/Skyward_rapheal/releases) 下载 `raphael` 的发布包。静态分区和 retrofit 动态分区共用一个镜像。R8 的发布包为 `skyward-raphael-r8-b235.zip`，内含 `recovery.img`。
 - 首次安装或离线更新：按 [README 的安装步骤](../README.zh-CN.md#安装与更新) 校验并解出镜像。在 PowerShell 可用 `Get-FileHash -Algorithm SHA256` 查看 ZIP 的哈希；在 Linux 或 WSL 可在文件所在目录运行 `sha256sum -c SHA256SUMS`。
-- 首次升级到 R8 需离线刷入；此后在 Skyward 中使用「设置 → Skyward 更新」。写入期间不要断电；校验失败、机型不符或找不到兼容包时，停止更新。需要手动更新时仍然只刷 `recovery`。
+- R7.3（已有编号 OTA 的版本）和 b233 可以通过「设置 → Skyward 更新」直接升级到 R8 b235，无需刷过渡镜像。其它版本若未显示更新，请使用上面的离线安装方式。写入期间不要断电；校验失败、机型不符或找不到兼容包时，停止更新。需要手动更新时仍然只刷 `recovery`。
 
 ## 分区、安装和数据
 
