@@ -15,15 +15,34 @@ use std::path::{Path, PathBuf};
 
 /// Inspect userdata without replaying the journal or writing to it.
 pub fn mount_read_only(at: &Path) -> Result<PathBuf> {
-    mount_userdata(at, false)
+    mount_userdata(at, false).map(|(device, _)| device)
 }
 
-fn userdata_device() -> Result<(PathBuf, Vec<String>)> {
-    let entries = fstab::read("/data")?;
-    let entry = entries.iter().find(|entry| encryption::legacy_qti_ice(std::slice::from_ref(entry)) && entry.filesystem == "ext4")
-        .context("legacy ICE userdata is not described as ext4 in the installed fstab")?;
-    let device = PathBuf::from(fstab::device(entry)?);
-    Ok((device, entry.options.clone()))
+fn ice_entry(entry: &fstab::Entry) -> bool {
+    matches!(entry.filesystem.as_str(), "ext4" | "f2fs")
+        && encryption::legacy_qti_ice(std::slice::from_ref(entry))
+        && !entry.extras.iter().any(|flag| matches!(flag.split('=').next(),
+            Some("keydirectory" | "metadata_encryption" | "forceencrypt" | "forcefdeorfbe" | "encryptable")))
+}
+
+fn userdata_device() -> Result<Option<(PathBuf, fstab::Entry)>> {
+    let entries = fstab::read(data::MOUNT)?;
+    let first = entries.first().filter(|_| entries.iter().all(ice_entry))
+        .context("legacy ICE userdata needs ext4 or F2FS entries without metadata encryption")?;
+    let device = PathBuf::from(fstab::device(first)?);
+    let number = skyward_block::devnum(&device)?;
+    for entry in &entries[1..] {
+        ensure!(skyward_block::devnum(Path::new(&fstab::device(entry)?))? == number,
+            "legacy ICE userdata entries point to different block devices");
+    }
+    let (filesystem, size) = if let Some(size) = probe::f2fs_size(&device)? { ("f2fs", size) }
+        else if let Some(size) = probe::ext4_size(&device, 0)? { ("ext4", size) }
+        else { return Ok(None) };
+    let bytes = skyward_block::size_bytes(&device)?;
+    ensure!(size <= bytes, "userdata {filesystem} spans {size} bytes, but its current partition only holds {bytes} bytes");
+    let entry = entries.into_iter().find(|entry| entry.filesystem == filesystem)
+        .with_context(|| format!("userdata holds {filesystem}, which is not in the installed legacy ICE fstab"))?;
+    Ok(Some((device, entry)))
 }
 
 /// Diagnose a moved or uninitialized userdata partition before waiting for Keymaster.
@@ -31,34 +50,31 @@ pub fn has_userdata() -> Result<bool> {
     if mount::is_mount_point(Path::new(data::MOUNT))? {
         return Ok(true);
     }
-    let (device, _) = userdata_device()?;
-    let bytes = skyward_block::size_bytes(&device)?;
-    let Some(filesystem) = probe::ext4_size(&device, 0)? else { return Ok(false) };
-    ensure!(filesystem <= bytes, "userdata ext4 spans {filesystem} bytes, but its current partition only holds {bytes} bytes");
-    Ok(true)
+    Ok(userdata_device()?.is_some())
 }
 
-fn mount_userdata(at: &Path, writable: bool) -> Result<PathBuf> {
-    let (device, stock) = userdata_device()?;
+fn mount_userdata(at: &Path, writable: bool) -> Result<(PathBuf, String)> {
+    let (device, entry) = userdata_device()?.context("userdata has no ext4 or F2FS filesystem")?;
     ensure!(!mount::is_mount_point(at)?, "{} is already mounted", at.display());
     fs::create_dir_all(at).with_context(|| format!("create {}", at.display()))?;
-    let options = mount_options(&stock, writable);
-    mount::mount(&device, at, "ext4", &options)?;
-    Ok(device)
+    let options = mount_options(&entry.filesystem, &entry.options, writable);
+    mount::mount(&device, at, &entry.filesystem, &options)?;
+    Ok((device, entry.filesystem))
 }
 
 pub fn open_uninitialized_userdata() -> Result<Option<Opening>> {
     let point = Path::new(data::MOUNT);
-    if mount::is_mount_point(point)? || !has_userdata()? {
+    if mount::is_mount_point(point)? {
         return Ok(None);
     }
-    let (device, stock) = userdata_device()?;
-    if !probe_uninitialized_userdata(&device, &stock)? {
+    let Some((device, entry)) = userdata_device()? else { return Ok(None) };
+    // Only the stock ext4 reset path exposes staging before Android sets up FBE.
+    if entry.filesystem != "ext4" || !probe_uninitialized_userdata(&device, &entry.options)? {
         return Ok(None);
     }
-    let mapped = mount_userdata(point, true)?;
+    let (mapped, filesystem) = mount_userdata(point, true)?;
     match prepare_uninitialized_storage(point) {
-        Ok(true) => Ok(Some(Opening { mounted: Some(Opened { mapped, filesystem: "ext4".to_owned(), checked: None }), closed: Vec::new() })),
+        Ok(true) => Ok(Some(Opening { mounted: Some(Opened { mapped, filesystem, checked: None }), closed: Vec::new() })),
         Ok(false) => {
             mount::umount(point)?;
             Ok(None)
@@ -88,7 +104,7 @@ fn probe_uninitialized_userdata(device: &Path, stock: &[String]) -> Result<bool>
             ) } < 0 {
                 return Err(std::io::Error::last_os_error()).context("make the userdata probe mounts private");
             }
-            if mount::mount(device, point, "ext4", &mount_options(stock, false)).is_err() {
+            if mount::mount(device, point, "ext4", &mount_options("ext4", stock, false)).is_err() {
                 return Ok(false);
             }
             let empty = matches!(uninitialized_layout(point, fscrypt::has_policy), Ok(true));
@@ -136,15 +152,16 @@ fn uninitialized_layout(point: &Path, has_policy: impl Fn(&Path) -> Result<bool>
     Ok(true)
 }
 
-fn mount_options(stock: &[String], writable: bool) -> Vec<String> {
+fn mount_options(filesystem: &str, stock: &[String], writable: bool) -> Vec<String> {
     if !writable {
-        return ["ro", "noload", "nosuid", "nodev", "noexec", "inlinecrypt"].map(str::to_owned).into();
+        let no_replay = if filesystem == "f2fs" { "norecovery" } else { "noload" };
+        return ["ro", no_replay, "nosuid", "nodev", "noexec", "inlinecrypt"].map(str::to_owned).into();
     }
 
-    // Start a normal journaled ext4 mount. The unlocked /sdcard view inherits
+    // Start a normal writable mount. The unlocked /sdcard view inherits
     // these options from /data, so a read-only mount cannot receive MTP files.
     stock.iter()
-        .filter(|option| !matches!(option.as_str(), "ro" | "rw" | "noload" | "norecovery" | "noexec" | "inlinecrypt"))
+        .filter(|option| !matches!(option.as_str(), "ro" | "rw" | "noload" | "norecovery" | "disable_roll_forward" | "noexec" | "inlinecrypt"))
         .cloned()
         .chain(["rw", "noexec", "inlinecrypt"].map(str::to_owned))
         .collect()
@@ -202,11 +219,11 @@ pub fn open_without_credential(hardware: &Binder, old_userdata: Option<[dm::Targ
     let mounted = if mount::is_mount_point(at)? {
         None
     } else {
-        let mapped = match old_userdata {
-            Some(targets) => mount_old_userdata(at, &targets)?,
+        let (mapped, filesystem) = match old_userdata {
+            Some(targets) => (mount_old_userdata(at, &targets)?, "ext4".to_owned()),
             None => mount_userdata(at, true)?,
         };
-        Some(Opened { mapped, filesystem: "ext4".to_owned(), checked: None })
+        Some(Opened { mapped, filesystem, checked: None })
     };
     let opened = inspect_users(hardware, &service, at).and_then(|closed| {
         if user_files_readable(at, 0)? {
@@ -228,7 +245,7 @@ pub fn open_without_credential(hardware: &Binder, old_userdata: Option<[dm::Targ
 fn mount_old_userdata(at: &Path, targets: &[dm::Target]) -> Result<PathBuf> {
     fs::create_dir_all(at)?;
     let mapped = dm::create(data::OLD_USERDATA, targets, true)?;
-    if let Err(error) = mount::mount(&mapped, at, "ext4", &mount_options(&[], false)) {
+    if let Err(error) = mount::mount(&mapped, at, "ext4", &mount_options("ext4", &[], false)) {
         if let Err(cleanup) = dm::remove(data::OLD_USERDATA) {
             return Err(error).context(format!("could not remove the old userdata mapping: {cleanup:#}"));
         }
@@ -363,8 +380,11 @@ mod tests {
     #[test]
     fn normal_userdata_mount_keeps_the_journal_and_inlinecrypt_for_mtp_uploads() {
         let stock = ["noatime", "nosuid", "nodev", "barrier=1", "noauto_da_alloc", "inlinecrypt", "ro", "norecovery"].map(str::to_owned);
-        assert_eq!(mount_options(&stock, true), ["noatime", "nosuid", "nodev", "barrier=1", "noauto_da_alloc", "rw", "noexec", "inlinecrypt"]);
-        assert_eq!(mount_options(&stock, false), ["ro", "noload", "nosuid", "nodev", "noexec", "inlinecrypt"]);
+        assert_eq!(mount_options("ext4", &stock, true), ["noatime", "nosuid", "nodev", "barrier=1", "noauto_da_alloc", "rw", "noexec", "inlinecrypt"]);
+        assert_eq!(mount_options("ext4", &stock, false), ["ro", "noload", "nosuid", "nodev", "noexec", "inlinecrypt"]);
+        let stock = ["noatime", "inlinecrypt", "fsync_mode=nobarrier", "disable_roll_forward"].map(str::to_owned);
+        assert_eq!(mount_options("f2fs", &stock, true), ["noatime", "fsync_mode=nobarrier", "rw", "noexec", "inlinecrypt"]);
+        assert_eq!(mount_options("f2fs", &stock, false), ["ro", "norecovery", "nosuid", "nodev", "noexec", "inlinecrypt"]);
     }
 
     #[test]

@@ -2,6 +2,7 @@
 # read-only mapping of the secure-storage partition to the QSEE listeners.
 set -eu
 modern=0
+compressed_apex=0
 pie=0
 runtime_apex=''
 keymaster=/vendor/bin/hw/android.hardware.keymaster@4.0-service-qti
@@ -11,7 +12,8 @@ shift 2
 if [ "${1:-}" = --modern ]; then
     modern=1
     keymaster=$2
-    shift 2
+    case "$3" in 31|32|33|34|35) compressed_apex=1 ;; esac
+    shift 3
 fi
 export PATH=/system/bin:/vendor/bin
 umask 077
@@ -44,14 +46,22 @@ trap 'status=$?; if [ "$status" != 0 ]; then echo "Raphael Keymaster failed at: 
 trap 'trap - EXIT; cleanup; exit 1' TERM HUP INT
 
 system=/system_root/system
-hardware_manager="$system/bin/hwservicemanager"
-if [ "$modern" = 1 ] && [ -x /system_ext/bin/hwservicemanager ]; then
-    hardware_manager=/system_ext/bin/hwservicemanager
-fi
 property_from() {
     awk -F= -v name="$1" '$1 == name { print $2; exit }' "$2"
 }
+has_apex() {
+    [ -d "$1" ] || [ -f "$1.apex" ] || { [ "$compressed_apex" = 1 ] && [ -f "$1.capex" ]; }
+}
 has_runtime() {
+    hardware_manager="$system/bin/hwservicemanager"
+    if [ "$modern" = 1 ]; then
+        for ext in /system_ext "$system/system_ext"; do
+            if [ -x "$ext/bin/hwservicemanager" ]; then
+                hardware_manager="$ext/bin/hwservicemanager"
+                break
+            fi
+        done
+    fi
     [ -r "$system/build.prop" ] &&
     [ -d "$system/etc" ] &&
     [ -x "$system/bin/servicemanager" ] &&
@@ -60,7 +70,8 @@ has_runtime() {
     runtime_apex=''
     for name in com.android.runtime com.android.runtime.release; do
         candidate="$system/apex/$name"
-        if [ -x "$candidate/bin/linker64" ] || [ -f "$candidate.apex" ]; then
+        if [ -x "$candidate/bin/linker64" ] || [ -f "$candidate.apex" ] ||
+           { [ "$compressed_apex" = 1 ] && [ -f "$candidate.capex" ]; }; then
             runtime_apex=$candidate
             return 0
         fi
@@ -84,7 +95,15 @@ mount_apex() {
             mount -t tmpfs -o mode=0700,size=144m,nosuid,nodev,noexec tmpfs "$base/apex-cache"
         fi
         payload="$base/apex-cache/${target##*/}.img"
-        unzip -p "$source.apex" apex_payload.img > "$payload"
+        archive="$source.apex"
+        if [ ! -f "$archive" ] && [ "$compressed_apex" = 1 ] && [ -f "$source.capex" ]; then
+            # A compressed APEX stores the original APEX as a ZIP member.
+            # Read only the installed ROM's copy, never a /data override.
+            archive="$base/apex-cache/original.apex"
+            unzip -p "$source.capex" original_apex > "$archive"
+        fi
+        unzip -p "$archive" apex_payload.img > "$payload"
+        if [ "$archive" != "$source.apex" ]; then rm "$archive"; fi
         loop=$(losetup -r -s -f "$payload")
         if ! mount -t ext4 -o ro,noload,nosuid,nodev "$loop" "$target"; then
             losetup -d "$loop" || :
@@ -156,7 +175,7 @@ case "$vndk_version" in
     *)
         name="com.android.vndk.v$vndk_version"
         for dir in "$system/apex" "$system/system_ext/apex" /system_ext/apex; do
-            if [ -d "$dir/$name" ] || [ -f "$dir/$name.apex" ]; then
+            if has_apex "$dir/$name"; then
                 vndk=$name
                 vndk_base=$dir
                 break
@@ -165,7 +184,7 @@ case "$vndk_version" in
         ;;
 esac
 vndk_lib="$vndk_base/$vndk/lib64"
-if [ -d "$vndk_base/$vndk" ] || [ -f "$vndk_base/$vndk.apex" ]; then
+if has_apex "$vndk_base/$vndk"; then
     mount_apex "$vndk_base/$vndk" "/apex/$vndk"
     vndk_lib="/apex/$vndk/lib64"
 elif [ -n "$vndk_version" ] && [ -d "$system/lib64/vndk-$vndk_version" ] &&
@@ -249,8 +268,9 @@ else
     vendor_lib=/apex/com.android.runtime/lib64/bionic:/vendor/lib64:$vndk_lib:$system/lib64:$system/lib64/bootstrap
 fi
 if [ "$modern" = 1 ]; then
-    system_lib="$system_lib:/system_ext/lib64:/apex/com.android.i18n/lib64"
-    vendor_lib="$vendor_lib:/system_ext/lib64:/apex/com.android.i18n/lib64"
+    ext_lib="/system_ext/lib64:$system/system_ext/lib64"
+    system_lib="$system_lib:$ext_lib:/apex/com.android.i18n/lib64"
+    vendor_lib="$vendor_lib:$ext_lib:/apex/com.android.i18n/lib64"
 fi
 start() {
     libraries=$1

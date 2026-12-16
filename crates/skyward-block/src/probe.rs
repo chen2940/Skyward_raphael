@@ -62,6 +62,15 @@ pub fn ext4_has_file_encryption(device: &Path) -> Result<bool> {
     ext4_file_encryption(&superblock)
 }
 
+/// Read the size declared by the primary F2FS superblock without mounting.
+pub fn f2fs_size(device: &Path) -> Result<Option<u64>> {
+    let mut file = File::open(device).with_context(|| format!("open {}", device.display()))?;
+    let mut sb = [0; 3072];
+    file.seek(SeekFrom::Start(1024))?;
+    file.read_exact(&mut sb).with_context(|| format!("read the F2FS superblock on {}", device.display()))?;
+    f2fs_size_from_superblock(&sb)
+}
+
 fn ext4_file_encryption(superblock: &[u8; 1024]) -> Result<bool> {
     ensure!(ext4_size_from_superblock(superblock)?.is_some(), "no valid ext4 superblock");
     let features = u32::from_le_bytes(superblock[0x60..0x64].try_into()?);

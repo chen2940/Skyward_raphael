@@ -4,7 +4,7 @@
 
 use crate::image;
 use anyhow::{Context, Result};
-use sha2::{Digest, Sha256};
+use sha2_fast::{Digest, Sha256};
 use skyward_vab::Slot;
 use std::fs::File;
 use std::io::{Cursor, Read};

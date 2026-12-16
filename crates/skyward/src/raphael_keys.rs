@@ -200,10 +200,10 @@ impl Services {
             .process_group(0).stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log.try_clone()?);
         let parent = std::process::id() as libc::pid_t;
         command.arg("--parent").arg(parent.to_string());
-        if let Some((_, hal)) = modern_profile()? {
+        if let Some((sdk, hal)) = modern_profile()? {
             stop_recovery_hal()?;
             stop_init_service("keystore2")?;
-            command.arg("--modern").arg(hal);
+            command.arg("--modern").arg(hal).arg(sdk.to_string());
         } else if let Err(error) = old_system_args(&mut command) {
             use std::io::Write;
             let _ = writeln!(&log, "Raphael expanded layout probe failed: {error:#}");

@@ -45,13 +45,27 @@ pub(super) fn pack_test155(reference: &Path, binary: &Path, out: &Path) -> Resul
     repack(reference, VALIDATED_TEST154, true, out, |rd| set_release(rd, DISPLAY, TEST155_VERSION, binary))
 }
 
-pub(super) fn pack_release(reference: &Path, binary: &Path, jail: &Path, version: &str, build_number: std::num::NonZeroU64, test_gpu_firmware: Option<&Path>, out: &Path) -> Result<()> {
+pub(super) fn pack_release(reference: &Path, binary: &Path, jail: &Path, version: &str, build_number: std::num::NonZeroU64,
+    test_gpu_firmware: Option<&Path>, test_rom_boot: Option<&Path>, out: &Path) -> Result<()> {
     ensure!(!version.is_empty() && version.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'.'),
         "invalid Raphael release version");
+    if test_gpu_firmware.is_some() || test_rom_boot.is_some() {
+        let revision = version.rsplit('.').next().and_then(|part| part.strip_prefix("test"));
+        ensure!(revision.and_then(|n| n.parse::<u64>().ok()) == Some(build_number.get()),
+            "GPU firmware and ROM boot overrides are only for local numbered test images");
+    }
     let binary = recovery_binary(binary, version)?;
     let jail = fs::read(jail).context("read the built AERA browser launcher")?;
     ensure!(is_arm64_elf(&jail), "expected an ARM64 AERA launcher");
     let (reference, mut image) = read_reference(reference, RELEASE_BASE)?;
+    let build_properties = if let Some(rom_boot) = test_rom_boot {
+        let mut boot = File::open(rom_boot).with_context(|| format!("open ROM boot {}", rom_boot.display()))?;
+        let size = usize::try_from(boot.metadata()?.len())?;
+        image.copy_recovery_version_from_rom_boot(&mut boot)?;
+        Some(avb::rom_boot_properties(&mut boot, size).context("read AVB build properties from ROM boot")?)
+    } else {
+        None
+    };
     let mut rd = Ramdisk::decode(&image.ramdisk)?;
     for path in ["prop.default", skyward_config::ramdisk::RECOVERY, skyward_config::ramdisk::CONFIG, JAIL] {
         ensure!(rd.entries.iter().filter(|entry| entry.name == path).count() == 1,
@@ -64,10 +78,9 @@ pub(super) fn pack_release(reference: &Path, binary: &Path, jail: &Path, version
     skyward_config::DeviceConfig::parse(&config)?;
     rd.replace(skyward_config::ramdisk::CONFIG, config.into_bytes())?;
     rd.replace(JAIL, jail)?;
+    // Target for a private installer mount table; ordinary recovery keeps it empty.
+    rd.add("system/etc/fstab", 0o644, Vec::new())?;
     if let Some(firmware) = test_gpu_firmware {
-        let revision = version.rsplit('.').next().and_then(|part| part.strip_prefix("test"));
-        ensure!(revision.and_then(|n| n.parse::<u64>().ok()) == Some(build_number.get()),
-            "GPU firmware override is only for local numbered test images");
         let firmware = fs::read(firmware).context("read the local Raphael SQE firmware")?;
         ensure!(hex::encode(Sha256::digest(&firmware)) == RAPHAEL_MIUI11_SQE, "unexpected Raphael Android 11 SQE firmware");
         // The recovery ueventd searches /etc/firmware before /vendor/firmware.
@@ -75,7 +88,7 @@ pub(super) fn pack_release(reference: &Path, binary: &Path, jail: &Path, version
         rd.add("system/etc/firmware/a630_sqe.fw", 0o644, firmware)?;
     }
     image.ramdisk = rd.encode_lzma_compact()?;
-    write_image(&reference, &image, out)?;
+    write_image(&reference, &image, out, build_properties)?;
     let packed = Ramdisk::decode(&BootImage::read_recovery(out)?.ramdisk)?;
     verify_entries(&rd, &packed)
 }
@@ -111,7 +124,7 @@ pub(super) fn pack_ice_release(reference: &Path, binary: &Path, artifacts: &Path
     let mut rd = Ramdisk::decode(&image.ramdisk)?;
     set_release(&mut rd, &format!("Skyward for Raphael {TEST155_VERSION}"), version, binary)?;
     image.ramdisk = rd.encode_lzma_compact()?;
-    write_image(&bytes, &image, out)
+    write_image(&bytes, &image, out, None)
 }
 
 fn recovery_binary(binary: &Path, version: &str) -> Result<Vec<u8>> {
@@ -145,12 +158,15 @@ fn repack(reference: &Path, expected_hash: &str, compact: bool, out: &Path, edit
     let mut rd = Ramdisk::decode(&image.ramdisk)?;
     edit(&mut rd)?;
     image.ramdisk = if compact { rd.encode_lzma_compact()? } else { rd.encode_like(&image.ramdisk)? };
-    write_image(&bytes, &image, out)
+    write_image(&bytes, &image, out, None)
 }
 
-fn write_image(reference: &[u8], image: &BootImage, out: &Path) -> Result<()> {
+fn write_image(reference: &[u8], image: &BootImage, out: &Path, build_properties: Option<Vec<u8>>) -> Result<()> {
     let rollback = avb::stock_rollback_index(Cursor::new(reference), SIZE)?;
-    let properties = avb::stock_boot_properties(Cursor::new(reference), SIZE)?;
+    let properties = match build_properties {
+        Some(properties) => properties,
+        None => avb::stock_boot_properties(Cursor::new(reference), SIZE)?,
+    };
     let payload = image.to_bytes()?;
     let bytes = avb::footed(&payload, "recovery", SIZE, &Sha256::digest(&payload), &properties, rollback)?;
     let mut file = File::create_new(out).with_context(|| format!("create {}", out.display()))?;

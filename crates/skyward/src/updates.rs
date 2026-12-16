@@ -9,7 +9,7 @@ use anyhow::Result;
 use anyhow::Context;
 use skyward_install::upgrade::{self, Profile};
 use skyward_net::download::{self, Damaged, Failure, NoRoom, Progress, Refused, Sum};
-use skyward_net::github::{self, Build, Newest, RaphaelToken};
+use skyward_net::github::{self, Build, Newest};
 use skyward_net::http::{self, Servers};
 use skyward_net::reach::{self, Reach};
 #[cfg(feature = "ab")]
@@ -34,8 +34,6 @@ const RATE_OVER: Duration = Duration::from_secs(3);
 /// the download gives up, and how long it waits between them.
 const TRIES: u32 = 5;
 const BETWEEN: Duration = Duration::from_secs(3);
-
-const RAPHAEL_TOKEN_PATH: &str = "/tmp/skyward-github-token";
 
 pub enum Task {
     /// Ask `server` for the newest system for `installed`. Where that
@@ -151,11 +149,13 @@ impl Worker {
                 Task::CheckSkyward { probe, codename, profile, installed_build } => {
                     let a = http::agent(servers.clone());
                     *using.lock().expect("the agent is not held by a thread that panicked") = Some(a.clone());
-                    let (latest, asset_device) = profile.release_device().map_or((github::LATEST, codename.as_str()), |device| (github::RAPHAEL_LATEST, device));
-                    let answer = raphael_token(profile).and_then(|token| match token {
-                        Some(token) => token.latest(&a, asset_device, skyward_info::VERSION, installed_build),
-                        None => github::ask_at(&a, latest, asset_device, skyward_info::VERSION, installed_build),
-                    }).map_err(|e| unanswered(&e, latest, &probe, &servers));
+                    let latest = if profile.is_raphael() { github::RAPHAEL_LATEST } else { github::LATEST };
+                    let answer = if profile.is_raphael() {
+                        installed_build.ok_or_else(|| anyhow::anyhow!("install a numbered Raphael release manually first"))
+                            .and_then(|build| github::ask_raphael(&a, skyward_info::VERSION, build))
+                    } else {
+                        github::ask(&a, &codename, skyward_info::VERSION)
+                    }.map_err(|e| unanswered(&e, latest, &probe, &servers));
                     tell(Event::SkywardChecked(answer));
                 }
                 // GitHub's API hands the zip out at a short-lived address
@@ -164,41 +164,30 @@ impl Worker {
                 // github.com is tried after it.
                 Task::UpdateSkyward { build, codename, path, profile, installed_build } => {
                     let sum = Sum::Sha256(build.sha256.clone());
-                    let downloaded = match raphael_token(profile) {
-                        Err(e) => End::Failed(Failure::Other(format!("{e:#}"))),
-                        Ok(Some(token)) => {
-                            let open = |a: &_, url: &str, progress: &mut dyn FnMut(Progress)| {
-                                download::fetch_known(&path, &sum, build.size, &stopping, progress, |have| {
-                                    token.open_asset(a, url, skyward_info::VERSION, have)
-                                })
-                            };
-                            fetch(&servers, vec![build.url.clone()], &build.name, &stopping, &using, &tell, &open, &mut |_| Again::Retry)
-                        }
-                        Ok(None) => {
-                            let a = http::agent(servers.clone());
-                            *using.lock().expect("the agent is not held by a thread that panicked") = Some(a.clone());
-                            let located = github::locate(&a, &build.url, skyward_info::VERSION)
-                                .inspect_err(|e| {
-                                    let _ = skyward_sys::kmsg(&format!("asking GitHub where {} is: {e:#}", build.name));
-                                })
-                                .ok();
-                            let mut located_again = false;
-                            let mut refused = |a: &ureq::Agent| {
-                                if located_again {
-                                    return Again::Retry;
+                    let downloaded = {
+                        let a = http::agent(servers.clone());
+                        *using.lock().expect("the agent is not held by a thread that panicked") = Some(a.clone());
+                        let located = github::locate(&a, &build.url, skyward_info::VERSION)
+                            .inspect_err(|e| {
+                                let _ = skyward_sys::kmsg(&format!("asking GitHub where {} is: {e:#}", build.name));
+                            })
+                            .ok();
+                        let mut located_again = false;
+                        let mut refused = |a: &ureq::Agent| {
+                            if located_again {
+                                return Again::Retry;
+                            }
+                            located_again = true;
+                            match github::locate(a, &build.url, skyward_info::VERSION) {
+                                Ok(fresh) => Again::From(build.sources(Some(fresh))),
+                                Err(e) => {
+                                    let _ = skyward_sys::kmsg(&format!("asking GitHub again where {} is: {e:#}", build.name));
+                                    Again::Retry
                                 }
-                                located_again = true;
-                                match github::locate(a, &build.url, skyward_info::VERSION) {
-                                    Ok(fresh) => Again::From(build.sources(Some(fresh))),
-                                    Err(e) => {
-                                        let _ = skyward_sys::kmsg(&format!("asking GitHub again where {} is: {e:#}", build.name));
-                                        Again::Retry
-                                    }
-                                }
-                            };
-                            let open = |a: &_, url: &str, progress: &mut dyn FnMut(Progress)| download::fetch(a, url, &path, &sum, &stopping, progress);
-                            fetch(&servers, build.sources(located), &build.name, &stopping, &using, &tell, &open, &mut refused)
-                        }
+                            }
+                        };
+                        let open = |a: &_, url: &str, progress: &mut dyn FnMut(Progress)| download::fetch(a, url, &path, &sum, &stopping, progress);
+                        fetch(&servers, build.sources(located), &build.name, &stopping, &using, &tell, &open, &mut refused)
                     };
                     let end = match downloaded {
                         // Stopping asked for as the last of it came is
@@ -239,10 +228,6 @@ impl Worker {
             a.shutdown();
         }
     }
-}
-
-fn raphael_token(profile: Profile) -> Result<Option<RaphaelToken>> {
-    if profile.release_device().is_some() { RaphaelToken::read(Path::new(RAPHAEL_TOKEN_PATH)) } else { Ok(None) }
 }
 
 /// Why `server` gave no answer: that the network joined wants a login
@@ -372,15 +357,17 @@ fn fetch(
 fn write(path: &Path, codename: &str, profile: Profile, advertised: Option<NonZeroU64>, installed: Option<NonZeroU64>, tell: &dyn Fn(Event)) -> End {
     let dir = Path::new(skyward_block::BY_NAME);
     let ready = || -> Result<(Vec<u8>, Vec<Slot>)> {
-        let image = upgrade::unzip(path)?;
-        if profile.release_device().is_some() {
-            let embedded = upgrade::check_raphael(&image, profile)?;
-            anyhow::ensure!(embedded == advertised, "the Raphael OTA build number does not match the downloaded image");
-            anyhow::ensure!(installed.is_none() || embedded > installed, "the Raphael OTA build is not newer than this recovery");
+        if profile.is_raphael() {
+            let installed = installed.ok_or_else(|| anyhow::anyhow!("install a numbered Raphael release manually first"))?;
+            let image = upgrade::unzip_raphael(path)?;
+            let embedded = upgrade::check_raphael(&image)?;
+            anyhow::ensure!(Some(embedded) == advertised, "the Raphael OTA build number does not match the downloaded image");
+            anyhow::ensure!(embedded > installed, "the Raphael OTA build is not newer than this recovery");
             return Ok((image, Vec::new()));
         }
         #[cfg(feature = "ab")]
         {
+            let image = upgrade::unzip(path)?;
             upgrade::check(&image, codename)?;
             let next = skyward_vab::boot::next_slot().context("ask which slot starts next")?;
             Ok((image, upgrade::slots(dir, next)?))
@@ -399,7 +386,7 @@ fn write(path: &Path, codename: &str, profile: Profile, advertised: Option<NonZe
             told = Some(Instant::now());
         }
     };
-    let written = if profile.release_device().is_some() {
+    let written = if profile.is_raphael() {
         upgrade::write_raphael(dir, &image, &mut progress)
     } else {
         #[cfg(feature = "ab")]

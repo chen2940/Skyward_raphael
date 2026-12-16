@@ -56,3 +56,7 @@ strip = true
 # The UI draws every pixel of every frame; it is built for speed.
 [profile.release.package.skyward-ui]
 opt-level = 3
+
+# Full-image and streaming package hashes are throughput-sensitive.
+[profile.release.package."sha2:0.11.1"]
+opt-level = 3

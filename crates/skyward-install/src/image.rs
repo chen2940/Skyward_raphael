@@ -8,7 +8,7 @@ use abootimg_oxide::binrw::BinRead;
 use abootimg_oxide::{Header, VendorHeader};
 use android_sparse_image::{ChunkHeader, ChunkType, FileHeader, CHUNK_HEADER_BYTES_LEN, FILE_HEADER_BYTES_LEN, HEADER_MAGIC};
 use anyhow::{bail, ensure, Context, Result};
-use sha2::{Digest, Sha256};
+use sha2_fast::{Digest, Sha256};
 use skyward_vab::Slot;
 use std::fs::OpenOptions;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
@@ -721,6 +721,8 @@ pub fn write<R: Read + Seek>(image: &mut R, layout: &Layout, devices: &[PathBuf]
 
     let mut buf = vec![0u8; CHUNK];
     let mut written = Sha256::new();
+    #[cfg(target_os = "android")]
+    let started = std::time::Instant::now();
     let mut done = 0;
     for run in &runs {
         match run.source {
@@ -750,10 +752,14 @@ pub fn write<R: Read + Seek>(image: &mut R, layout: &Layout, devices: &[PathBuf]
         }
     }
     let written = written.finalize();
+    #[cfg(target_os = "android")]
+    let wrote = std::time::Instant::now();
     for (path, f, _) in &mut outs {
         f.sync_all().with_context(|| format!("flush {}", path.display()))?;
         drop_cache(f).with_context(|| format!("drop the cached pages of {}", path.display()))?;
     }
+    #[cfg(target_os = "android")]
+    let synced = std::time::Instant::now();
     for (path, f, _) in &mut outs {
         let mut back = Sha256::new();
         for run in &runs {
@@ -770,6 +776,11 @@ pub fn write<R: Read + Seek>(image: &mut R, layout: &Layout, devices: &[PathBuf]
         }
         ensure!(back.finalize() == written, "{} reads back different from what was written", path.display());
     }
+    #[cfg(target_os = "android")]
+    let _ = skyward_sys::kmsg(&format!(
+        "install: image {} bytes per direction; write {} ms, flush {} ms, verify {} ms",
+        total / 2, (wrote - started).as_millis(), (synced - wrote).as_millis(), synced.elapsed().as_millis(),
+    ));
     Ok(())
 }
 

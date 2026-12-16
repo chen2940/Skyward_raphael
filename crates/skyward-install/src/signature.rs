@@ -12,6 +12,7 @@ use rsa::traits::PublicKeyParts;
 use rsa::{BigUint, Pkcs1v15Sign, RsaPublicKey};
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
+use sha2_fast::{Digest as _, Sha256 as BulkSha256};
 use std::io::{Read, Seek, SeekFrom};
 use x509_cert::der::oid::ObjectIdentifier;
 use x509_cert::der::{Decode, DecodePem, Encode};
@@ -172,7 +173,7 @@ pub fn verify<R: Read + Seek>(mut file: R, size: u64, keys: &[Key], mut read: im
     // The signature is of all but the comment and its length.
     let signed = size - comment as u64 - 2;
     let wanted = |hash: Hash| keys.iter().any(|k| k.hash == hash);
-    let (mut sha1, mut sha256) = (wanted(Hash::Sha1).then(Sha1::new), wanted(Hash::Sha256).then(Sha256::new));
+    let (mut sha1, mut sha256) = (wanted(Hash::Sha1).then(Sha1::new), wanted(Hash::Sha256).then(BulkSha256::new));
     file.seek(SeekFrom::Start(0)).context("rewind the package")?;
     let mut chunk = vec![0u8; CHUNK];
     let mut done = 0;

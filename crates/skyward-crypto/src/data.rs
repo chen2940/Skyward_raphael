@@ -39,7 +39,7 @@ const OWNER: u32 = 0;
 /// Unwrap the key the phone keeps for its data partition and give the
 /// storage hardware the form of it that lasts until the phone is started
 /// again.
-pub fn storage_key(service: &KeyMint, entry: &Entry, encryption: &Encryption) -> Result<Vec<u8>> {
+fn storage_key(service: &KeyMint, entry: &Entry, encryption: &Encryption, metadata_fallback: Option<&Entry>) -> Result<Vec<u8>> {
     let directory = key_dir(entry)?;
     let metadata = Path::new("/metadata");
     let Ok(relative) = directory.strip_prefix(metadata) else {
@@ -48,10 +48,9 @@ pub fn storage_key(service: &KeyMint, entry: &Entry, encryption: &Encryption) ->
     if mount::is_mount_point(metadata)? {
         return hardware_key(service, &directory, encryption.wrapped);
     }
-    let entry = skyward_block::fstab::read("/metadata")?.into_iter()
-        .find(|entry| entry.filesystem == "ext4")
-        .context("the phone's table does not describe an ext4 /metadata partition")?;
-    let device = skyward_block::fstab::device(&entry)?;
+    let declared = skyward_block::fstab::read("/metadata")?;
+    let entry = metadata_entry(&declared, metadata_fallback)?;
+    let device = skyward_block::fstab::device(entry)?;
     let temporary = Path::new("/skyward/run/data-key-metadata");
     std::fs::create_dir_all(temporary)?;
     mount::mount(Path::new(&device), temporary, "ext4", &[
@@ -62,6 +61,12 @@ pub fn storage_key(service: &KeyMint, entry: &Entry, encryption: &Encryption) ->
         Ok(()) => result,
         Err(cleanup) => result.and(Err(cleanup)).context("unmount the temporary metadata view"),
     }
+}
+
+fn metadata_entry<'a>(declared: &'a [Entry], fallback: Option<&'a Entry>) -> Result<&'a Entry> {
+    let ext4 = |entry: &&Entry| entry.filesystem == "ext4" && entry.mount_point == "/metadata";
+    let entry = if declared.is_empty() { fallback.filter(ext4) } else { declared.iter().find(ext4) };
+    entry.context("the phone's table does not describe an ext4 /metadata partition")
 }
 
 /// The key a directory holds, in the form the storage hardware takes for
@@ -120,8 +125,8 @@ pub struct Opened {
 /// and mount it writable, as the phone mounts it. The names and contents
 /// of each user's own files stay encrypted until that user's key is let in
 /// as well. A partition that does not mount leaves no device behind.
-fn open(keys: Option<&KeyMint>, entries: &[Entry]) -> Result<Opened> {
-    let reached = reach(keys, entries)?;
+fn open(keys: Option<&KeyMint>, entries: &[Entry], metadata_fallback: Option<&Entry>) -> Result<Opened> {
+    let reached = reach(keys, entries, metadata_fallback)?;
     let mounted = (|| -> Result<(Option<Checked>, String)> {
         let holds = skyward_block::probe::filesystem(&reached.device)?;
         let entry = mount_entry(entries, &reached.device, holds.as_deref())?;
@@ -174,12 +179,12 @@ impl Reached {
 /// through: the partition mapped decrypted, under the key the phone keeps
 /// for it, where an entry of its table has it encrypted whole, and the
 /// partition itself where none has.
-fn reach(keys: Option<&KeyMint>, entries: &[Entry]) -> Result<Reached> {
+fn reach(keys: Option<&KeyMint>, entries: &[Entry], metadata_fallback: Option<&Entry>) -> Result<Reached> {
     let device = skyward_block::fstab::device(&entries[0])?;
     let Some((entry, encryption)) = encryption::whole(entries)? else {
         return Ok(Reached { device: PathBuf::from(device), mapped: false });
     };
-    let key = storage_key(key_service(keys)?, entry, &encryption)?;
+    let key = storage_key(key_service(keys)?, entry, &encryption, metadata_fallback)?;
     let sectors = skyward_block::size_bytes(&device)? / 512;
     let mapped = dm::create(MAPPED, &[target(&device, sectors, &key, &encryption)], false)?;
     Ok(Reached { device: mapped, mapped: true })
@@ -190,7 +195,7 @@ fn reach(keys: Option<&KeyMint>, entries: &[Entry]) -> Result<Reached> {
 /// closed again once done with.
 pub fn reach_unmounted(keys: Option<&KeyMint>) -> Result<Reached> {
     anyhow::ensure!(!mount::is_mount_point(Path::new(MOUNT))? && dm::status(MAPPED)?.is_none(), "the data partition is open");
-    reach(keys, &table()?)
+    reach(keys, &table()?, None)
 }
 
 /// Show the owner's shared storage at /sdcard; shown already, it stays.
@@ -252,7 +257,7 @@ pub(crate) fn prepare_raphael_storage(entries: &[Entry], standard_staging: bool)
 pub fn open_waiting_for_raphael_rom(retrofit: bool) -> Result<Opening> {
     let entries = table()?;
     anyhow::ensure!(encryption::plain_data(&entries)?, "pending Raphael Data is not plain");
-    let mounted = if mount::is_mount_point(Path::new(MOUNT))? { None } else { Some(open(None, &entries)?) };
+    let mounted = if mount::is_mount_point(Path::new(MOUNT))? { None } else { Some(open(None, &entries, None)?) };
     if let Err(error) = prepare_raphael_storage(&entries, !retrofit) {
         if mounted.is_some() && let Err(cleanup) = close() {
             return Err(error).context(format!("could not close pending Raphael Data: {cleanup:#}"));
@@ -322,10 +327,16 @@ pub struct Opening {
 /// has encrypted in neither way is opened without. A plain Raphael
 /// retrofit can populate empty internal storage as part of opening.
 pub fn open_without_credential(keys: Option<&KeyMint>, raphael_retrofit: bool) -> Result<Opening> {
+    open_with_metadata_fallback(keys, raphael_retrofit, None)
+}
+
+/// A device-specific fallback for reading an existing metadata key. The ROM's
+/// own entry takes precedence, and the fallback never creates a filesystem.
+pub fn open_with_metadata_fallback(keys: Option<&KeyMint>, raphael_retrofit: bool, metadata_fallback: Option<&Entry>) -> Result<Opening> {
     let entries = table()?;
     let mounted = match mount::is_mount_point(Path::new(MOUNT))? {
         true => None,
-        false => Some(open(keys, &entries)?),
+        false => Some(open(keys, &entries, metadata_fallback)?),
     };
     // A phone whose table has no file of the partition encrypted reads
     // every name and every file as it is: there is no key to let in, and
@@ -702,6 +713,21 @@ fn secret_note(service: &KeyMint, user: u32, version: crate::user::PasswordVersi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn physical_metadata_fallback_only_fills_a_missing_rom_entry() {
+        let table = skyward_block::fstab::entries("\
+/dev/block/by-name/metadata /metadata ext4 ro wait
+/dev/block/bootdevice/by-name/metadata /metadata ext4 rw wait
+/dev/block/by-name/metadata /metadata f2fs rw wait
+/dev/block/by-name/userdata /data ext4 rw wait
+");
+        assert_eq!(metadata_entry(&[], Some(&table[0])).unwrap(), &table[0]);
+        assert_eq!(metadata_entry(&table[1..2], Some(&table[0])).unwrap(), &table[1]);
+        assert!(metadata_entry(&table[2..3], Some(&table[0])).is_err());
+        assert!(metadata_entry(&[], Some(&table[3])).is_err());
+        assert!(metadata_entry(&[], None).is_err());
+    }
 
     #[test]
     fn data_mount_uses_the_detected_filesystem_without_guessing() {

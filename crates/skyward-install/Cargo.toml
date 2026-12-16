@@ -25,7 +25,10 @@ p256 = { version = "0.13.2", features = ["pkcs8"] }
 polyfuse-kernel = "0.2.0"
 rsa = "0.9.10"
 sha1 = { version = "0.10.7", features = ["oid"] }
+# The 0.10 version supplies the Digest trait used by rsa for signature verification.
 sha2 = { version = "0.10.9", features = ["oid"] }
+# Bulk hashes use the backend with runtime ARM SHA-256 detection and software fallback.
+sha2-fast = { package = "sha2", version = "0.11.1" }
 skyward-block = { path = "../skyward-block" }
 skyward-config = { path = "../skyward-config" }
 skyward-info = { path = "../skyward-info", default-features = false }

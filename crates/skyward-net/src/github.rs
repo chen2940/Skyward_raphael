@@ -3,13 +3,7 @@
 
 use anyhow::{bail, ensure, Context, Result};
 use serde::Deserialize;
-use std::fs::OpenOptions;
-use std::io::{ErrorKind, Read};
 use std::num::NonZeroU64;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::path::Path;
-use ureq::http::header::{AUTHORIZATION, LOCATION, RANGE};
-use ureq::http::{HeaderValue, Response, Uri};
 
 /// Where GitHub answers which release of Skyward is the newest.
 pub const LATEST: &str = "https://api.github.com/repos/kirklin/skyward/releases/latest";
@@ -19,78 +13,6 @@ const RAPHAEL_ASSET_API: &str = "https://api.github.com/repos/chen2940/Skyward_r
 
 /// The version of GitHub's API the answer is read as.
 const API_VERSION: &str = "2022-11-28";
-
-/// A temporary Contents: read credential for the Raphael release repository.
-/// The value must never appear in worker errors or logs.
-pub struct RaphaelToken(HeaderValue);
-
-impl RaphaelToken {
-    pub fn read(path: &Path) -> Result<Option<Self>> {
-        let file = match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path) {
-            Ok(file) => file,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e).context("open the temporary Raphael GitHub token"),
-        };
-        let meta = file.metadata().context("inspect the temporary Raphael GitHub token")?;
-        ensure!(meta.is_file() && meta.uid() == 0 && meta.mode() & 0o777 == 0o600, "the Raphael GitHub token must be a root-owned regular file with mode 0600");
-        let mut value = String::new();
-        file.take(513).read_to_string(&mut value).context("read the temporary Raphael GitHub token")?;
-        ensure!(value.len() <= 512, "the Raphael GitHub token is too long");
-        Self::parse(value.trim()).map(Some)
-    }
-
-    fn parse(value: &str) -> Result<Self> {
-        ensure!(!value.is_empty() && value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'), "the Raphael GitHub token has an invalid format");
-        let mut header = HeaderValue::from_str(&format!("Bearer {value}")).context("invalid Raphael GitHub token header")?;
-        header.set_sensitive(true);
-        Ok(Self(header))
-    }
-
-    pub fn latest(&self, agent: &ureq::Agent, device: &str, running: &str, build: Option<NonZeroU64>) -> Result<Newest> {
-        let mut response = agent.get(RAPHAEL_LATEST)
-            .header("Accept", "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", API_VERSION)
-            .header("User-Agent", format!("Skyward/{running}"))
-            .header(AUTHORIZATION, self.0.clone())
-            .config().max_redirects(0).build().call()
-            .context("ask GitHub for the latest Raphael release")?;
-        ensure!(response.status().is_success(), "Raphael release lookup returned {}", response.status());
-        let body = response.body_mut().read_to_string().context("read GitHub's Raphael release")?;
-        newest_for_build(&body, device, running, build)
-    }
-
-    /// GitHub sends the bytes directly or gives a short-lived HTTPS URL.
-    /// In both cases use GET, preserving the offset without forwarding the token.
-    pub fn open_asset(&self, agent: &ureq::Agent, url: &str, running: &str, have: u64) -> Result<Response<ureq::Body>> {
-        ensure!(raphael_asset_api(url), "GitHub returned an asset outside the Raphael release API");
-        let get = |url: &str| {
-            let mut request = agent.get(url).header("User-Agent", format!("Skyward/{running}"));
-            if have > 0 {
-                request = request.header(RANGE, format!("bytes={have}-"));
-            }
-            request
-        };
-        let response = get(url)
-            .header("Accept", "application/octet-stream")
-            .header("X-GitHub-Api-Version", API_VERSION)
-            .header(AUTHORIZATION, self.0.clone())
-            .config().max_redirects(0).build().call()
-            .context("ask GitHub for the Raphael release asset")?;
-        if !response.status().is_redirection() {
-            return Ok(response);
-        }
-        let location = response.headers().get(LOCATION).and_then(|value| value.to_str().ok())
-            .context("GitHub did not give an address for its Raphael release asset")?;
-        let target: Uri = location.parse().context("GitHub gave an invalid Raphael asset address")?;
-        ensure!(target.scheme_str() == Some("https") && target.host().is_some(), "GitHub gave a non-HTTPS Raphael asset address");
-        get(location).config().https_only(true).build().call()
-            .map_err(|_| anyhow::anyhow!("connect to GitHub's asset download server"))
-    }
-}
-
-fn raphael_asset_api(url: &str) -> bool {
-    url.strip_prefix(RAPHAEL_ASSET_API).is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
-}
 
 /// The newest release, as the build of Skyward that asked sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -121,7 +43,7 @@ pub struct Build {
 
 impl Build {
     pub fn raphael_build(&self) -> Option<NonZeroU64> {
-        raphael_asset_build(&self.name)
+        raphael_asset(&self.name).map(|(_, build)| build)
     }
 
     /// Where to download the zip from, in the order to try: the file's own
@@ -132,15 +54,14 @@ impl Build {
     }
 }
 
-fn raphael_asset_build(name: &str) -> Option<NonZeroU64> {
-    let (version, digits) = name.strip_prefix("skyward-v")?.strip_suffix(".zip")?.split_once("-raphael-dual-ota-b")?;
-    if !version.contains(".raphael.") || !version.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.') {
-        return None;
-    }
-    if digits.is_empty() || digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
+fn positive(digits: &str) -> Option<NonZeroU64> {
+    if digits.len() > 10 || digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit()) { return None; }
     digits.parse().ok()
+}
+
+fn raphael_asset(name: &str) -> Option<(NonZeroU64, NonZeroU64)> {
+    let (revision, build) = name.strip_prefix("skyward-raphael-r")?.strip_suffix(".zip")?.split_once("-b")?;
+    Some((positive(revision)?, positive(build)?))
 }
 
 #[derive(Deserialize)]
@@ -166,98 +87,56 @@ struct Message {
     message: String,
 }
 
-/// A Raphael version carries the upstream version followed by the local
-/// revision. Test builds and older unadorned images can update to releases.
-fn raphael_version(version: &str) -> Result<(semver::Version, Option<(u64, u64)>)> {
-    let Some((upstream, revision)) = raphael_display_version(version).split_once(".raphael.") else {
-        return Ok((semver::Version::parse(version)?, None));
-    };
-    let (published, number) = if let Some(number) = revision.strip_prefix('r') {
-        (true, number)
-    } else if let Some(number) = revision.strip_prefix("test") {
-        (false, number)
-    } else {
-        bail!("invalid Raphael revision {revision}");
-    };
-    let positive = |digits: &str| -> Result<u64> {
-        ensure!(!digits.is_empty() && digits.len() <= 10 && !digits.starts_with('0') && digits.bytes().all(|b| b.is_ascii_digit()),
-            "invalid Raphael revision {revision}");
-        Ok(digits.parse()?)
-    };
-    let number = match number.split_once('.') {
-        Some((major, patch)) if published => (positive(major)?, positive(patch)?),
-        _ => (positive(number)?, 0),
-    };
-    Ok((semver::Version::parse(upstream)?, published.then_some(number)))
+fn asset_build(a: Asset) -> Result<Build> {
+    let sha256 = a.digest.as_deref().and_then(|d| d.strip_prefix("sha256:")).with_context(|| format!("GitHub gives no SHA-256 of {}", a.name))?;
+    ensure!(sha256.len() == 64 && sha256.bytes().all(|b| b.is_ascii_hexdigit()), "invalid SHA-256 for {}", a.name);
+    Ok(Build { sha256: sha256.to_lowercase(), name: a.name, url: a.url, link: a.browser_download_url, size: a.size })
 }
 
-fn raphael_display_version(version: &str) -> &str {
-    // R6 and R7 require an integer revision in the GitHub tag.
-    match version {
-        "0.5.2.raphael.r71" => "0.5.2.raphael.r7.1",
-        "0.5.2.raphael.r72" => "0.5.2.raphael.r7.2",
-        _ => version,
-    }
-}
-
-/// The newest release that `answer`, GitHub's answer at [`LATEST`], tells
-/// of, and its zip for the phone `codename` names, as the build of version
-/// `running` sees it.
 pub fn newest(answer: &str, codename: &str, running: &str) -> Result<Newest> {
-    newest_for_build(answer, codename, running, None)
+    let Release { tag_name: tag, assets } = serde_json::from_str(answer).context("read GitHub's answer")?;
+    let version = tag.strip_prefix('v').context("expected a version tag")?;
+    let newer = semver::Version::parse(version)? > semver::Version::parse(running)?;
+    let start = format!("skyward-{tag}-{codename}-");
+    let build = assets.into_iter().rev().find(|a| a.name.strip_prefix(&start).and_then(|s| s.strip_suffix(".zip"))
+        .is_some_and(|s| !s.is_empty() && !s.contains(['/', '\\'])))
+        .map(asset_build).transpose()?;
+    Ok(Newest { version: version.into(), newer, build })
 }
 
-fn newest_for_build(answer: &str, codename: &str, running: &str, installed_build: Option<NonZeroU64>) -> Result<Newest> {
-    let release: Release = serde_json::from_str(answer).context("read GitHub's answer")?;
-    let tag = release.tag_name;
-    let version = tag.strip_prefix('v').with_context(|| format!("the newest release is tagged {tag}, which is not v and a version"))?;
-    let installed_build = installed_build.filter(|_| codename == "raphael-dual");
-    let newer = if installed_build.is_some() {
-        false
-    } else if matches!(codename, "raphael-dynamic" | "raphael-dual") {
-        let published = raphael_version(version).with_context(|| format!("the newest release is tagged {tag}"))?;
-        ensure!(published.1.is_some(), "the newest release {tag} does not name a Raphael release revision");
-        let installed = raphael_version(running).with_context(|| format!("this build's version is {running}"))?;
-        published > installed
-    } else {
-        let published = semver::Version::parse(version).with_context(|| format!("the newest release is tagged {tag}"))?;
-        let installed = semver::Version::parse(running).with_context(|| format!("this build's version is {running}"))?;
-        published > installed
+fn newest_raphael(answer: &str, installed: NonZeroU64) -> Result<Newest> {
+    let Release { tag_name: tag, assets } = serde_json::from_str(answer).context("read GitHub's answer")?;
+    let revision = tag.strip_prefix('v').and_then(|s| s.split_once(".raphael.r")).and_then(|(base, rev)| {
+        semver::Version::parse(base).ok()?;
+        positive(rev)
+    });
+    let mut candidates = assets.into_iter().filter_map(|a| {
+        let (r, b) = raphael_asset(&a.name)?;
+        (revision == Some(r)).then_some((a, r, b))
+    });
+    let Some((a, revision, published)) = candidates.next() else {
+        return Ok(Newest { version: tag, newer: false, build: None });
     };
-    // Each zip is named skyward-, the tag, the phone's codename, and the
-    // stock build the image is made on.
-    let start = format!("skyward-{tag}-{codename}-");
-    let dual = format!("skyward-{tag}-raphael.zip");
-    let build = match release.assets.into_iter().rev().filter(|a| {
-        if codename == "raphael-dual" && a.name == dual { return true; }
-        a.name.strip_prefix(&start).and_then(|suffix| suffix.strip_suffix(".zip"))
-            .is_some_and(|suffix| !suffix.is_empty() && !suffix.contains(['/', '\\'])
-                && (codename != "raphael" || !(suffix.starts_with("dynamic-") || suffix.starts_with("dual-"))))
-    }).max_by_key(|a| {
-        (installed_build.and_then(|_| raphael_asset_build(&a.name)), codename == "raphael-dual" && a.name == dual)
-    }) {
-        None => None,
-        Some(a) => {
-            let sha256 = a.digest.as_deref().and_then(|d| d.strip_prefix("sha256:")).with_context(|| format!("GitHub gives no SHA-256 of {}", a.name))?;
-            ensure!(sha256.len() == 64 && sha256.bytes().all(|b| b.is_ascii_hexdigit()), "GitHub gives {} the SHA-256 {sha256}", a.name);
-            Some(Build { sha256: sha256.to_lowercase(), name: a.name, url: a.url, link: a.browser_download_url, size: a.size })
-        }
-    };
-    let newer = match installed_build {
-        Some(installed) => build.as_ref().and_then(Build::raphael_build).is_some_and(|published| published > installed),
-        None => newer,
-    };
-    let display = if matches!(codename, "raphael-dynamic" | "raphael-dual") { raphael_display_version(version) } else { version };
-    Ok(Newest { version: display.to_string(), newer, build })
+    ensure!(candidates.next().is_none(), "multiple Raphael OTA packages for {tag}");
+    ensure!(a.size > 0 && a.size <= 65 * 1024 * 1024, "invalid Raphael OTA download size");
+    ensure!(a.url.strip_prefix(RAPHAEL_ASSET_API).is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())),
+        "invalid Raphael OTA asset API URL");
+    ensure!(a.browser_download_url == format!("https://github.com/chen2940/Skyward_rapheal/releases/download/{tag}/{}", a.name),
+        "invalid Raphael OTA download URL");
+    Ok(Newest { version: format!("R{revision}"), newer: published > installed, build: Some(asset_build(a)?) })
 }
 
 /// Ask GitHub for Skyward's newest release, and its zip for the phone
 /// `codename` names, as the build of version `running`.
 pub fn ask(agent: &ureq::Agent, codename: &str, running: &str) -> Result<Newest> {
-    ask_at(agent, LATEST, codename, running, None)
+    newest(&release_answer(agent, LATEST, running)?, codename, running)
 }
 
-pub fn ask_at(agent: &ureq::Agent, latest: &str, codename: &str, running: &str, build: Option<NonZeroU64>) -> Result<Newest> {
+pub fn ask_raphael(agent: &ureq::Agent, running: &str, installed: NonZeroU64) -> Result<Newest> {
+    newest_raphael(&release_answer(agent, RAPHAEL_LATEST, running)?, installed)
+}
+
+fn release_answer(agent: &ureq::Agent, latest: &str, running: &str) -> Result<String> {
     let mut response = agent
         .get(latest)
         .header("Accept", "application/vnd.github+json")
@@ -270,7 +149,7 @@ pub fn ask_at(agent: &ureq::Agent, latest: &str, codename: &str, running: &str, 
     if !status.is_success() {
         bail!(refusal(status, &body));
     }
-    newest_for_build(&body, codename, running, build)
+    Ok(body)
 }
 
 /// Where the file a build's `url` hands out is now, as GitHub's API sends
@@ -311,159 +190,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_private_raphael_download_keeps_the_token_on_the_release_api() {
-        use ureq::http::Request;
-        use ureq::middleware::{Middleware, MiddlewareNext};
-        use ureq::{Agent, Body, SendBody};
-
-        const ASSET: &str = "https://api.github.com/repos/chen2940/Skyward_rapheal/releases/assets/42";
-        const SIGNED: &str = "https://release-assets.githubusercontent.com/file?signature=test";
-        const TOKEN: &str = "github_pat_test";
-
-        struct ReleaseApi(bool);
-        impl Middleware for ReleaseApi {
-            fn handle(&self, request: Request<SendBody>, _: MiddlewareNext<'_>) -> Result<Response<Body>, ureq::Error> {
-                assert_eq!(request.method(), "GET");
-                assert_eq!(request.headers()[RANGE], "bytes=2-");
-                if request.uri() == ASSET {
-                    assert_eq!(request.headers()[AUTHORIZATION], format!("Bearer {TOKEN}"));
-                    assert!(request.headers()[AUTHORIZATION].is_sensitive());
-                    assert_eq!(request.headers()["accept"], "application/octet-stream");
-                    if self.0 {
-                        return Ok(Response::builder().status(302).header(LOCATION, SIGNED).body(Body::builder().data("")).unwrap());
-                    }
-                    return Ok(Response::builder().status(200).body(Body::builder().data("PK1234")).unwrap());
-                }
-                assert!(self.0);
-                assert_eq!(request.uri(), SIGNED);
-                assert!(!request.headers().contains_key(AUTHORIZATION));
-                Ok(Response::builder().status(206).body(Body::builder().data("1234")).unwrap())
-            }
-        }
-
-        let token = RaphaelToken::parse(TOKEN).unwrap();
-        for (redirect, status, body) in [(true, 206, "1234"), (false, 200, "PK1234")] {
-            let agent: Agent = Agent::config_builder().middleware(ReleaseApi(redirect)).build().into();
-            for unrelated in [SIGNED, "https://api.github.com/repos/kirklin/skyward/releases/assets/42", "https://api.github.com/repos/chen2940/Skyward_rapheal/releases/assets/42?token=x"] {
-                assert!(token.open_asset(&agent, unrelated, "test", 2).is_err());
-            }
-            let mut response = token.open_asset(&agent, ASSET, "test", 2).unwrap();
-            assert_eq!(response.status(), status);
-            assert_eq!(response.body_mut().read_to_string().unwrap(), body);
-        }
-    }
-
-    #[test]
-    fn raphael_asset_selection_keeps_static_and_retrofit_separate() {
+    fn raphael_accepts_only_the_new_asset_for_the_matching_release() {
         use serde_json::json;
-        let asset = |name: &str| json!({
-            "name": name, "size": 2048, "url": "https://api.github.com/asset",
-            "browser_download_url": "https://github.com/asset", "digest": format!("sha256:{}", "a".repeat(64)),
-        });
-        let dynamic = "skyward-v0.6.0.raphael.r2-raphael-dynamic-helium.zip";
-        let stock = "skyward-v0.6.0-raphael-V12.5.6.0.RFKCNXM.zip";
-        let release = json!({"tag_name": "v0.6.0.raphael.r2", "assets": [asset(dynamic), asset(stock)]}).to_string();
-        let retrofit = newest(&release, "raphael-dynamic", "0.5.1").unwrap();
-        assert!(retrofit.newer);
-        assert_eq!(retrofit.build.unwrap().name, dynamic);
-        let static_release = json!({"tag_name": "v0.6.0", "assets": [asset("skyward-v0.6.0-raphael-dynamic-helium.zip"), asset(stock)]}).to_string();
-        assert_eq!(newest(&static_release, "raphael", "0.5.1").unwrap().build.unwrap().name, stock);
-        assert!(newest(&static_release, "raphael-dynamic", "0.5.1").is_err());
-    }
-
-    #[test]
-    fn a_dual_release_never_offers_the_dynamic_only_asset() {
-        use serde_json::json;
-        let tag = "v0.6.0.raphael.r2";
-        let asset = |edition: &str| json!({"name": format!("skyward-{tag}-raphael-{edition}-helium.zip"),
-            "url": "https://api.github.com/asset", "browser_download_url": "https://github.com/asset",
-            "size": 12, "digest": format!("sha256:{}", "b".repeat(64))});
-        let dynamic = asset("dynamic");
-        let dual = asset("dual");
-        let answer = json!({"tag_name": tag, "assets": [dynamic]}).to_string();
-        assert!(newest(&answer, "raphael-dual", "0.6.0.raphael.test53").unwrap().build.is_none());
-        let answer = json!({"tag_name": tag, "assets": [dynamic, dual]}).to_string();
-        let found = newest(&answer, "raphael-dual", "0.6.0.raphael.r1").unwrap();
-        assert!(found.newer);
-        assert_eq!(found.build.unwrap().name, dual["name"].as_str().unwrap());
-    }
-
-    #[test]
-    fn raphael_r71_is_r7_dot_1_and_dual_can_read_both_asset_names() {
-        let tag = "v0.5.2.raphael.r71";
-        let legacy = format!("skyward-{tag}-raphael-dual-ota.zip");
-        let canonical = format!("skyward-{tag}-raphael.zip");
-        let asset = |name: &str| serde_json::json!({"name": name, "size": 10,
-            "url": "https://api.github.com/asset", "browser_download_url": "https://github.com/asset",
-            "digest": format!("sha256:{}", "b".repeat(64))});
-        for (assets, expected) in [(vec![asset(&legacy)], &legacy), (vec![asset(&legacy), asset(&canonical)], &canonical)] {
-            let release = serde_json::json!({"tag_name": tag, "assets": assets}).to_string();
-            for (running, newer) in [("0.5.1.raphael.r6", true), ("0.5.2.raphael.r7", true),
-                ("0.5.2.raphael.r7.1", false), ("0.5.2.raphael.r8", false)] {
-                let found = newest(&release, "raphael-dual", running).unwrap();
-                assert_eq!(found.version, "0.5.2.raphael.r7.1");
-                assert_eq!(found.newer, newer);
-                assert_eq!(&found.build.unwrap().name, expected);
-            }
-            assert!(newest(&release, "raphael-dynamic", "0.5.1.raphael.r6").unwrap().build.is_none());
+        let tag = "v0.6.1.raphael.r8";
+        let asset = |name: &str| json!({"name": name, "size": 100,
+            "url": format!("{RAPHAEL_ASSET_API}42"), "digest": format!("sha256:{}", "a".repeat(64)),
+            "browser_download_url": format!("https://github.com/chen2940/Skyward_rapheal/releases/download/{tag}/{name}")});
+        let legacy = asset("skyward-v0.6.1.raphael.r8-raphael-dual-ota-b999.zip");
+        let good = asset("skyward-raphael-r8-b234.zip");
+        let answer = json!({"tag_name": tag, "assets": [legacy, good]}).to_string();
+        for (installed, newer) in [(233, true), (234, false), (235, false)] {
+            let n = newest_raphael(&answer, NonZeroU64::new(installed).unwrap()).unwrap();
+            assert_eq!((n.version.as_str(), n.newer), ("R8", newer));
+            assert_eq!(n.build.unwrap().raphael_build(), NonZeroU64::new(234));
         }
-        assert!(raphael_version("0.5.2.raphael.r8").unwrap() > raphael_version("0.5.2.raphael.r7.1").unwrap());
-        assert!(raphael_version("0.5.2.raphael.r7.0").is_err());
-        assert!(raphael_version("0.5.2.raphael.test7.1").is_err());
-    }
-
-    #[test]
-    fn raphael_r72_upgrades_r6_and_r71_but_not_itself_or_r8() {
-        let tag = "v0.5.2.raphael.r72";
-        let name = format!("skyward-{tag}-raphael-dual-ota-b195.zip");
-        let release = serde_json::json!({"tag_name": tag, "assets": [{"name": name, "size": 10,
-            "url": "https://api.github.com/asset", "browser_download_url": "https://github.com/asset",
-            "digest": format!("sha256:{}", "b".repeat(64))}]}).to_string();
-        for (running, newer) in [("0.5.1.raphael.r6", true), ("0.5.2.raphael.r71", true),
-            ("0.5.2.raphael.r7.2", false), ("0.5.2.raphael.r72", false), ("0.5.2.raphael.r8", false)] {
-            let found = newest(&release, "raphael-dual", running).unwrap();
-            assert_eq!(found.version, "0.5.2.raphael.r7.2");
-            assert_eq!(found.newer, newer);
-            assert_eq!(found.build.unwrap().name, name);
-        }
-        assert!(newest(&release, "raphael-dynamic", "0.5.1.raphael.r6").unwrap().build.is_none());
-    }
-
-    #[test]
-    fn numbered_raphael_builds_use_numbers_instead_of_display_versions() {
-        let tag = "v0.5.2.raphael.r72";
-        let asset = |suffix: &str| serde_json::json!({"name": format!("skyward-{tag}-raphael{suffix}.zip"), "size": 10,
-            "url": "https://api.github.com/asset", "browser_download_url": "https://github.com/asset",
-            "digest": format!("sha256:{}", "b".repeat(64))});
-        let answer = |assets| serde_json::json!({"tag_name": tag, "assets": assets}).to_string();
-        let release = answer(vec![asset(""), asset("-dual-ota-b195"), asset("-dual-ota-b0199")]);
-        for (running, installed, newer) in [("0.5.2.raphael.r8", 194, true),
-            ("0.5.2.raphael.r7.2", 195, false), ("0.5.2.raphael.test196", 196, false)] {
-            let found = newest_for_build(&release, "raphael-dual", running, NonZeroU64::new(installed)).unwrap();
-            assert_eq!(found.newer, newer);
-            assert_eq!(found.build.unwrap().raphael_build(), NonZeroU64::new(195));
-        }
-        let legacy = answer(vec![asset("-dual-ota")]);
-        assert!(!newest_for_build(&legacy, "raphael-dual", "0.5.2.raphael.test196", NonZeroU64::new(196)).unwrap().newer);
-    }
-
-    #[test]
-    fn raphael_revisions_are_compared_numerically_after_the_upstream_version() {
-        let release = |tag| serde_json::json!({"tag_name": tag, "assets": []}).to_string();
-        let answer = release("v0.5.1.raphael.r10");
-        for (running, newer) in [
-            ("0.5.1", true),
-            ("0.5.1.raphael.test18", true),
-            ("0.5.1.raphael.r2", true),
-            ("0.5.1.raphael.r10", false),
-            ("0.5.1.raphael.r11", false),
-            ("0.5.2.raphael.test1", false),
-            ("0.5.0.raphael.r99", true),
-        ] {
-            assert_eq!(newest(&answer, "raphael-dynamic", running).unwrap().newer, newer, "{running}");
-        }
-        assert!(newest(&release("v0.5.1.raphael.test18"), "raphael-dynamic", "0.5.1").is_err());
-        assert!(newest(&release("v0.5.1.raphael.r01"), "raphael-dynamic", "0.5.1").is_err());
+        let answer = json!({"tag_name": tag, "assets": [legacy, asset("skyward-raphael-r7-b235.zip"), asset("skyward-raphael-r8-b0234.zip")]}).to_string();
+        assert!(newest_raphael(&answer, NonZeroU64::MIN).unwrap().build.is_none());
+        let duplicate = json!({"tag_name": tag, "assets": [good, asset("skyward-raphael-r8-b235.zip")]}).to_string();
+        assert!(newest_raphael(&duplicate, NonZeroU64::MIN).is_err());
     }
 
     /// What GitHub answered of the newest release on 2026-11-07, with the
