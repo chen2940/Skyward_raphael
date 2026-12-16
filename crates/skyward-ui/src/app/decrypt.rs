@@ -157,7 +157,7 @@ impl App {
     /// Add the dot under the finger to the pattern being drawn.
     pub(super) fn trace(&mut self, t: &Theme, x: f32, y: f32) {
         let Some((cx, cy, span)) = self.frame.as_ref().and_then(|fr| fr.pattern) else { return };
-        let reach = t.m.dp(widgets::PATTERN_REACH_DP);
+        let reach = widgets::pattern_reach(t, span);
         let dots = widgets::pattern_dots(cx, cy, span);
         if let Some(i) = dots.iter().position(|&(dx, dy)| (dx - x).hypot(dy - y) < reach) {
             self.join(t, i);
@@ -190,7 +190,7 @@ impl App {
     pub(super) fn repaint_pattern(&mut self, t: &Theme) {
         let Some(fr) = self.frame.as_mut() else { return };
         let Some((cx, cy, span)) = fr.pattern else { return };
-        let r = span / 2.0 + t.m.dp(16.0);
+        let r = span / 2.0 + t.m.dp(widgets::PATTERN_PAINT_PAD_DP);
         fr.canvas.fill_rect(cx - r, cy - r, r * 2.0, r * 2.0, t.pal.bg);
         widgets::pattern_lock(&mut fr.canvas, t, cx, cy, span, &self.state.pattern);
         self.layer = None;
@@ -281,6 +281,30 @@ mod tests {
         app.data_waiting(Some((0, Keys::Digits)));
         assert!(tap(&mut app, &f, &i, Action::Type(Cap::Enter)).is_empty());
         assert_eq!(app.deadline(0), Some(TOAST_MS), "the page says to type one first");
+    }
+
+    #[test]
+    fn the_pattern_grid_is_compact_and_its_touch_area_fits_the_page() {
+        let (f, i) = (fonts(), info());
+        let ppd = 440.0 / 160.0;
+        for (w, h) in [(1080, 2340), (600, 1200)] {
+            let t = Theme::light(w, h, ppd);
+            let mut app = App::new(Screen::Decrypt, w, h, ppd);
+            app.data_waiting(Some((0, Keys::Pattern)));
+            let frame = app.frame(&f, &i);
+            let (cx, cy, span) = frame.pattern.unwrap();
+            let grid = frame.hits.iter().find(|hit| hit.action == Action::Pattern).unwrap().rect;
+            let skip = frame.hits.iter().find(|hit| hit.action == Action::Skip).unwrap().rect;
+            let reach = widgets::pattern_reach(&t, span);
+            assert_eq!(cx, w as f32 / 2.0);
+            assert!(span <= t.m.dp(240.0));
+            assert!(grid.x >= t.m.margin && grid.x + grid.w <= w as f32 - t.m.margin);
+            assert!(grid.y + grid.h < skip.y);
+            assert!(reach * 2.0 < span / 2.0);
+            let dots = widgets::pattern_dots(cx, cy, span);
+            app.trace(&t, dots[0].0 - 0.9 * reach, dots[0].1);
+            assert_eq!(app.state.pattern, [0], "an off-centre touch still reaches the visible dot");
+        }
     }
 
     #[test]

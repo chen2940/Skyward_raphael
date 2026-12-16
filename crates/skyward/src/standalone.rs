@@ -153,7 +153,7 @@ pub(crate) fn allows_physical_filesystem(raphael: bool, name: &str, filesystem: 
 }
 
 #[cfg(any(target_os = "android", test))]
-fn physical_filesystem(name: &str, mut input: impl Read + Seek) -> Result<Option<(&'static str, u64)>> {
+pub(crate) fn physical_filesystem(name: &str, mut input: impl Read + Seek) -> Result<Option<(&'static str, u64)>> {
     use skyward_block::probe::{erofs_size_from_superblock, ext4_size_from_superblock, f2fs_size_from_superblock};
     ensure!(!has_lp_geometry(&mut input)?, "physical {name} holds dynamic partition metadata; refusing a direct mount");
     let mut sb = [0; 3072];
@@ -492,6 +492,19 @@ pub(crate) fn physical_backup_devices(boot: bool, system: bool, efs: bool) -> Re
             Ok((part, name, path))
         })
         .collect()
+}
+
+#[cfg(target_os = "android")]
+pub fn install_mounts() -> Result<skyward_install::RaphaelInstallMounts> {
+    let mut mounts = skyward_install::RaphaelInstallMounts::default();
+    for (name, point) in crate::retrofit::ROM_MOUNT_POINTS {
+        if !present(name)? { continue; }
+        let device = device(name)?.canonicalize()?;
+        let Some((filesystem, bytes)) = physical_filesystem(name, File::open(&device)?)? else { continue };
+        if !allows_physical_filesystem(true, name, filesystem) || bytes > skyward_block::size_bytes(&device)? { continue; }
+        mounts.entries.push(skyward_install::RaphaelInstallMount { point, device, filesystem: filesystem.into() });
+    }
+    Ok(mounts)
 }
 
 #[cfg(target_os = "android")]

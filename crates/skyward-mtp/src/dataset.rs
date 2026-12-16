@@ -34,6 +34,37 @@ impl Header {
     }
 }
 
+/// Where the payload size of an incoming data phase comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReceiveLength {
+    Header,
+    Exact(u64),
+    UntilShort,
+}
+
+impl ReceiveLength {
+    pub fn object(size: u32) -> Self {
+        if size == u32::MAX { Self::UntilShort } else { Self::Exact(u64::from(size)) }
+    }
+
+    #[cfg(any(test, target_os = "android"))]
+    pub(crate) fn payload(self, header: Header) -> Option<u64> {
+        match self {
+            Self::Exact(bytes) => Some(bytes),
+            Self::Header if header.length != u32::MAX => Some(u64::from(header.length).saturating_sub(HEADER as u64)),
+            _ => None,
+        }
+    }
+
+    #[cfg(any(test, target_os = "android"))]
+    pub(crate) fn request(self, capacity: usize, packet: usize) -> usize {
+        match self {
+            Self::Exact(bytes) => bytes.saturating_add(HEADER as u64).min(capacity as u64) as usize,
+            _ => capacity,
+        }.next_multiple_of(packet).min(capacity)
+    }
+}
+
 /// An operation the computer asks for, with the parameters it sent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Command {
@@ -78,7 +109,7 @@ pub fn short(kind: u16, code: u16, transaction: u32, params: &[u32]) -> Vec<u8> 
 /// One past 4 GiB says so with the largest length, and the computer reads
 /// it to its end on the bus instead.
 pub fn data_header(code: u16, transaction: u32, length: u64) -> [u8; HEADER] {
-    let length = u32::try_from(length + HEADER as u64).unwrap_or(u32::MAX);
+    let length = u32::try_from(length.saturating_add(HEADER as u64)).unwrap_or(u32::MAX);
     Header { length, kind: container::DATA, code, transaction }.bytes()
 }
 
@@ -292,5 +323,24 @@ mod tests {
         assert_eq!(big.length, u32::MAX);
         let edge = Header::read(&data_header(0x1009, 3, u64::from(u32::MAX) - 12)).unwrap();
         assert_eq!(edge.length, u32::MAX);
+    }
+
+    #[test]
+    fn object_length_remains_exact_when_the_container_length_saturates() {
+        let bytes = u32::MAX - 3;
+        let header = Header::read(&data_header(0x100d, 4, u64::from(bytes))).unwrap();
+        assert_eq!(header.length, u32::MAX);
+        assert_eq!(ReceiveLength::object(bytes).payload(header), Some(u64::from(bytes)));
+        assert_eq!(ReceiveLength::Header.payload(header), None);
+        assert_eq!(ReceiveLength::object(u32::MAX).payload(header), None);
+    }
+
+    #[test]
+    fn a_known_first_read_does_not_wait_past_a_packet_aligned_object() {
+        const CAPACITY: usize = 1 << 20;
+        assert_eq!(ReceiveLength::Exact(500).request(CAPACITY, 512), 512);
+        assert_eq!(ReceiveLength::Exact(501).request(CAPACITY, 512), 1024);
+        assert_eq!(ReceiveLength::Exact(5 << 30).request(CAPACITY, 512), CAPACITY);
+        assert_eq!(ReceiveLength::UntilShort.request(CAPACITY, 512), CAPACITY);
     }
 }

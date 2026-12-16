@@ -7,7 +7,7 @@
 use crate::adb::{self, Connection, Offer, Service};
 use crate::asked::Asked;
 use crate::blockmap::BlockMap;
-use crate::ffs::{Endpoints, Shared, Usb};
+use crate::ffs::{self, Endpoints, Shared, Usb};
 use crate::fuse::{self, Fault, LocalFile, Mount};
 use crate::image::{self, Image, ImageKind, Layout, RaphaelImageRoute};
 #[cfg(feature = "ab")]
@@ -20,9 +20,9 @@ use crate::package::{self, Package, RetrofitScript};
 #[cfg(feature = "ab")]
 use crate::package::{Build, Phone, Update};
 use crate::script::{self, Bar, Request};
-use crate::script_stage::{BlockOtaCache, ExecutableStage, InstallScratch, RecoveryShell};
+use crate::script_stage::{BlockOtaCache, ExecutableStage, InstallScratch, InstallerFstab, RecoveryShell};
 use crate::signature::{self, Verdict};
-use crate::{Command, Event, Failure, Options, Outcome, RaphaelSystem, Refusal, Stage, SCRIPT_LOG};
+use crate::{Command, Event, Failure, Options, Outcome, RaphaelInstallMount, RaphaelSystem, Refusal, Stage, SCRIPT_LOG};
 #[cfg(feature = "ab")]
 use crate::{Reflash, ENGINE_LOG};
 use anyhow::{anyhow, bail, ensure, Context as _, Result};
@@ -267,7 +267,8 @@ enum Done {
 /// how the install went, as rescue does, where sideload only says the
 /// package was read.
 fn receive(ctx: &mut Context, mut conn: Connection<Endpoints>, offer: Offer, rescue: bool) -> (Outcome, Connection<Endpoints>) {
-    let _ = kmsg(&format!("install: {} bytes offered in blocks of {}", offer.size, offer.block_size));
+    let started = Instant::now();
+    let _ = kmsg(&format!("install: {} bytes offered over USB ({}) in blocks of {}", offer.size, ffs::link_speed(), offer.block_size));
     let ending = |outcome: &Outcome| match (rescue, outcome) {
         (true, Outcome::Installed { .. } | Outcome::Flashed { .. } | Outcome::Ran { .. } | Outcome::SystemInstalled { .. }) | (false, _) => adb::DONE,
         (true, _) => adb::FAILED,
@@ -289,6 +290,10 @@ fn receive(ctx: &mut Context, mut conn: Connection<Endpoints>, offer: Offer, res
     let mount = mounted.serve(conn);
     let done = install(ctx, &mount, offer.size, None).unwrap_or_else(Done::Error);
     let (mut conn, served) = mount.unmount();
+    let adb::Transfer { bytes, elapsed } = conn.take_transfer();
+    let rate = if elapsed.is_zero() { 0.0 } else { bytes as f64 / (1 << 20) as f64 / elapsed.as_secs_f64() };
+    let _ = kmsg(&format!("install: sideload fetched {bytes} bytes in {} ms ({rate:.2} MiB/s); install elapsed {} ms",
+        elapsed.as_millis(), started.elapsed().as_millis()));
     let outcome = conclude(done, served, ctx.origin);
     finish(&mut conn, ending(&outcome));
     (outcome, conn)
@@ -427,6 +432,10 @@ fn rescue_answer(name: &str) -> String {
 /// being readable explains whatever failed after.
 fn conclude(done: Done, served: Result<Option<Fault>>, origin: Origin) -> Outcome {
     match (done, served) {
+        (_, Ok(Some(Fault::Changed(index)))) => {
+            let _ = kmsg(&format!("install: package block {index} changed during installation"));
+            Outcome::Failed(Failure::Changed)
+        }
         (Done::Decided(outcome), served) => {
             if let Err(e) = served {
                 let _ = kmsg(&format!("install: after the package was read: {e:#}"));
@@ -446,7 +455,6 @@ fn conclude(done: Done, served: Result<Option<Fault>>, origin: Origin) -> Outcom
             Origin::Computer => Failure::Disconnected,
             Origin::File | Origin::Asked { .. } => Failure::Unreadable(why),
         }),
-        (_, Ok(Some(Fault::Changed(_)))) => Outcome::Failed(Failure::Changed),
         #[cfg(feature = "ab")]
         (Done::Engine(code), Ok(None)) => Outcome::Failed(Failure::Engine(code)),
         (Done::Script { code, .. }, Ok(None)) => Outcome::Failed(Failure::Script(code)),
@@ -457,12 +465,16 @@ fn conclude(done: Done, served: Result<Option<Fault>>, origin: Origin) -> Outcom
 /// Install the package being served; `file_name` is the name
 /// of its file, where it is one on the phone.
 fn install<S>(ctx: &mut Context, _mount: &Mount<S>, size: u64, file_name: Option<&str>) -> Result<Done> {
+    let opened = Instant::now();
     let file = File::open(fuse::PACKAGE).context("open the package")?;
     let retrofit = ctx.options.prepare_raphael_system.is_some();
-    let package = package::identify_for(BufReader::with_capacity(1 << 16, file), retrofit)?;
-    let _ = kmsg(&format!("install: {}", describe(&package)));
+    let (package, archive) = package::identify_open(BufReader::with_capacity(1 << 16, file), retrofit)?;
+    let _ = kmsg(&format!("install: {} identified in {} ms", describe(&package), opened.elapsed().as_millis()));
     if ctx.options.check_signature && checks_zip_signature(&package) {
-        match verify_signature(ctx, size)? {
+        let started = Instant::now();
+        let verdict = verify_signature(ctx, size);
+        let _ = kmsg(&format!("install: ZIP signature pass {} ms", started.elapsed().as_millis()));
+        match verdict? {
             Verdict::Signed => {}
             Verdict::Unsigned => return Ok(Done::Decided(Outcome::Refused(Refusal::Unsigned))),
             Verdict::Unverified => return Ok(Done::Decided(Outcome::Refused(Refusal::Unverified))),
@@ -481,22 +493,23 @@ fn install<S>(ctx: &mut Context, _mount: &Mount<S>, size: u64, file_name: Option
         }))),
         Package::Image(image) => flash_image(ctx, &image, file_name),
         Package::Script => {
+            let mut zip = archive.context("script package has no ZIP directory")?;
+            let started = Instant::now();
             let raphael = ctx.options.raphael_ota_keys;
             if raphael {
-                let file = File::open(fuse::PACKAGE).context("open the script package")?;
-                let requirements = package::raphael_script_requirements(BufReader::with_capacity(1 << 16, file))?;
+                let requirements = package::inspect_script_requirements(&mut zip)?;
                 ensure!(!requirements.raw_disk_restore,
                     "this ZIP writes a raw GPT to a whole UFS disk; use Raphael Partition Management to restore a supported layout instead");
                 ensure!(!requirements.twrp || script_tool_exists("twrp"),
                     "the package requires the twrp command before checking partition layout; use the recovery specified by the package author or a Skyward-compatible ZIP");
             }
             let hints = if retrofit || ctx.options.check_raphael_static.is_some() {
-                let file = File::open(fuse::PACKAGE).context("open the script package")?;
-                package::raphael_script(BufReader::with_capacity(1 << 16, file))
+                package::inspect_script(&mut zip)
             } else {
                 Ok((false, RetrofitScript::Ordinary))
             };
-            run_script(ctx, hints)
+            let _ = kmsg(&format!("install: ZIP preflight {} ms", started.elapsed().as_millis()));
+            run_script(ctx, hints, zip)
         }
         #[cfg(feature = "ab")]
         Package::System(contents) => install_system(ctx, &contents),
@@ -1225,7 +1238,7 @@ fn script_tool_exists(tool: &str) -> bool {
     })
 }
 
-fn run_script(ctx: &mut Context, hints: Result<(bool, RetrofitScript)>) -> Result<Done> {
+fn run_script<R: Read + io::Seek>(ctx: &mut Context, hints: Result<(bool, RetrofitScript)>, mut zip: zip::ZipArchive<R>) -> Result<Done> {
     if let Some(refusal) = short_of_charge(ctx.origin)? {
         return Ok(Done::Decided(Outcome::Refused(refusal)));
     }
@@ -1286,16 +1299,19 @@ fn run_script(ctx: &mut Context, hints: Result<(bool, RetrofitScript)>) -> Resul
     };
     let magisk = matches!(script, RetrofitScript::Magisk);
     let raphael = ctx.options.raphael_ota_keys && slot.is_none() && !magisk;
-    let block_ota = extract_script(raphael)?;
+    let started = Instant::now();
+    let block_ota = extract_script(&mut zip, raphael)?;
+    drop(zip);
+    let _ = kmsg(&format!("install: updater extracted in {} ms", started.elapsed().as_millis()));
     let cache = block_ota.then(BlockOtaCache::prepare).transpose()
         .context("prepare the physical Cache partition for legacy block OTA /cache/recovery")?;
     shell_at_sbin()?;
     prepare_raphael_write(ctx)?;
     let system = if let Some(prepare) = ctx.options.prepare_raphael_system {
         ensure!(slot.is_none(), "Raphael retrofit requires an unslotted device");
-        match script {
+        match &script {
             RetrofitScript::Magisk => Some(prepare().context("prepare Raphael's logical system for Magisk")?),
-            RetrofitScript::CustPool(ref template) => {
+            RetrofitScript::CustPool(template) => {
                 detach_system(ctx)?;
                 let prepare = ctx.options.prepare_raphael_cust_pool.context("no Raphael CUST pool handler")?;
                 prepare(template).context("prepare Raphael system/vendor/cust LP backing devices")?;
@@ -1324,10 +1340,24 @@ fn run_script(ctx: &mut Context, hints: Result<(bool, RetrofitScript)>) -> Resul
             if external && !magisk && let Some(prepare) = ctx.options.prepare_external_raphael_script {
                 prepare().context("release empty Recovery staging for the external installer")?;
             }
-            run_binary(ctx, true, system, magisk, scratch.as_ref(), raphael, cache)?
+            // Full ROM installers replace these filesystems and manage
+            // their own mappings. Only non-layout-writing ZIPs see the
+            // installed ROM as read-only mount targets.
+            let mounts = if offers_installed_rom(&script, block_ota) {
+                ctx.options.raphael_install_mounts.map(|build| build()).transpose()
+                    .context("prepare the installed ROM mount table for the ZIP installer")?
+            } else {
+                None
+            };
+            run_binary(ctx, true, system, magisk, scratch.as_ref(), raphael, cache,
+                mounts.as_ref().map_or(&[], |table| table.entries.as_slice()))?
         }
     };
     Ok(Done::Script { code, wipe_cache })
+}
+
+fn offers_installed_rom(script: &RetrofitScript, block_ota: bool) -> bool {
+    !block_ota && matches!(script, RetrofitScript::Ordinary | RetrofitScript::Magisk)
 }
 
 fn prepare_static_script(options: &Options, script: &RetrofitScript, source: Option<&Path>) -> Result<()> {
@@ -1358,7 +1388,7 @@ fn run_slotted_script(ctx: &mut Context, slot: Slot) -> Result<(i32, bool)> {
         }
     };
     let mounted = skyward_block::mount::mount_ids()?;
-    let ran = run_binary(ctx, false, None, false, None, false, None);
+    let ran = run_binary(ctx, false, None, false, None, false, None, &[]);
     if let Err(e) = clean_up(&mounted, &mapped) {
         let _ = kmsg(&format!("install: not all the script left behind was taken away: {e:#}"));
     }
@@ -1372,10 +1402,8 @@ fn run_slotted_script(ctx: &mut Context, slot: Slot) -> Result<(i32, bool)> {
 }
 
 /// Put the zip's install script where it runs from, for anyone to run.
-fn extract_script(inspect_block_ota: bool) -> Result<bool> {
-    let zip = File::open(fuse::PACKAGE).context("open the package")?;
-    let mut zip = package::open_zip(BufReader::with_capacity(1 << 16, zip)).context("read the zip directory")?;
-    let block_ota = inspect_block_ota && package::uses_block_ota(&zip);
+fn extract_script<R: Read + io::Seek>(zip: &mut zip::ZipArchive<R>, inspect_block_ota: bool) -> Result<bool> {
+    let block_ota = inspect_block_ota && package::uses_block_ota(zip);
     let mut script = zip.by_name(package::UPDATE_BINARY).context("open the install script")?;
     match fs::remove_file(BINARY) {
         Ok(()) => {}
@@ -1424,14 +1452,14 @@ impl Drop for Group {
 /// keep all it asks for and writes in the log, and give how it ended and
 /// whether it asked for the cache partition to be erased after. What it
 /// leaves running is ended with it.
-fn run_binary(ctx: &Context, private_mounts: bool, system: Option<RaphaelSystem>, magisk: bool, scratch: Option<&InstallScratch>, wide_sh: bool, cache: Option<BlockOtaCache>) -> Result<(i32, bool)> {
+fn run_binary(ctx: &Context, private_mounts: bool, system: Option<RaphaelSystem>, magisk: bool, scratch: Option<&InstallScratch>, wide_sh: bool, cache: Option<BlockOtaCache>, mounts: &[RaphaelInstallMount]) -> Result<(i32, bool)> {
     let system = system.map(|system| -> Result<_> {
         let logical = CString::new(system.logical.as_os_str().as_encoded_bytes())?;
         let backing = CString::new(system.backing.as_os_str().as_encoded_bytes())?;
         Ok((logical, backing))
     }).transpose()?;
     let mut log = File::create(SCRIPT_LOG).with_context(|| format!("create {SCRIPT_LOG}"))?;
-    ensure!((!magisk && scratch.is_none() && !wide_sh && cache.is_none()) || private_mounts,
+    ensure!((!magisk && scratch.is_none() && !wide_sh && cache.is_none() && mounts.is_empty()) || private_mounts,
         "legacy installer staging requires a private mount namespace");
     let shell = if wide_sh {
         // Bash invoked as sh enters POSIX mode. Binding the interpreter also
@@ -1454,6 +1482,12 @@ fn run_binary(ctx: &Context, private_mounts: bool, system: Option<RaphaelSystem>
     if let Some(stage) = &stage {
         writeln!(log, "[installer-only executable view: {}]", stage.path().to_string_lossy())?;
     }
+    let installer_fstab = if mounts.is_empty() { None } else {
+        let fstab = InstallerFstab::prepare(mounts).context("stage the read-only ROM mount table")?;
+        let points = mounts.iter().map(|entry| entry.point).collect::<Vec<_>>().join(", ");
+        writeln!(log, "[installer fstab: read-only, on demand: {points}]")?;
+        Some(fstab)
+    };
     let cache_action = cache.as_ref().map(BlockOtaCache::action);
     if let Some(action) = cache_action {
         writeln!(log, "[legacy block OTA: {action} at /cache, prepare /cache/recovery before starting updater]")?;
@@ -1517,6 +1551,9 @@ fn run_binary(ctx: &Context, private_mounts: bool, system: Option<RaphaelSystem>
                 {
                     return Err(io::Error::last_os_error());
                 }
+                if let Some(fstab) = &installer_fstab {
+                    fstab.enter()?;
+                }
                 if let Some(stage) = &stage {
                     stage.enter()?;
                 }
@@ -1530,6 +1567,7 @@ fn run_binary(ctx: &Context, private_mounts: bool, system: Option<RaphaelSystem>
             Ok(())
         });
     }
+    let updater_started = Instant::now();
     let mut child = command.spawn().inspect_err(|error| {
         let _ = writeln!(log, "[could not start {BINARY}: {error}]");
     }).with_context(|| match cache_action {
@@ -1632,6 +1670,7 @@ fn run_binary(ctx: &Context, private_mounts: bool, system: Option<RaphaelSystem>
             ctx.send(Event::Print(message));
         }
     }
+    let _ = kmsg(&format!("install: updater ran for {} ms (status {status})", updater_started.elapsed().as_millis()));
     Ok((status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0)), wipe_cache))
 }
 
@@ -1746,36 +1785,36 @@ mod tests {
             Ok(())
         };
         write_script("#!/system/bin/sh\nmkdir -p /data/adb || exit 10\ncp /system/bin/toybox /data/adb/toybox || exit 11\nexec /data/adb/toybox true\n")?;
-        assert_eq!(run_binary(&ctx, true, None, false, None, false)?, (126, false));
+        assert_eq!(run_binary(&ctx, true, None, false, None, false, None, &[])?, (126, false));
         assert!(!fs::read_to_string(SCRIPT_LOG)?.contains("installer-only executable view"));
 
         fs::copy("/system/bin/toybox", "/data/toybox")?;
         write_script("#!/system/bin/sh\n[ \"$KEEPFORCEENCRYPT\" = true ] || exit 12\n/data/adb/toybox true || exit 13\n/data/toybox true\n[ \"$?\" -eq 126 ]\n")?;
-        assert_eq!(run_binary(&ctx, true, None, true, None, false)?, (0, false));
+        assert_eq!(run_binary(&ctx, true, None, true, None, false, None, &[])?, (0, false));
         assert!(fs::read_to_string(SCRIPT_LOG)?.contains("[installer-only executable view: /data/adb]"));
         assert_eq!(std::process::Command::new("/data/adb/toybox").arg("true").status().unwrap_err().raw_os_error(), Some(libc::EACCES));
 
         assert_eq!(unsafe { libc::mount(null(), c"/data".as_ptr(), null(), libc::MS_REMOUNT | libc::MS_RDONLY | noexec, null()) }, 0);
         assert!(!Path::new("/cache/data_adb").exists());
         write_script("#!/system/bin/sh\n[ \"$KEEPFORCEENCRYPT\" = true ] || exit 14\ncp /system/bin/toybox /cache/data_adb/toybox || exit 15\nexec /cache/data_adb/toybox true\n")?;
-        let cache_outcome = run_binary(&ctx, true, None, true, None, false)?;
+        let cache_outcome = run_binary(&ctx, true, None, true, None, false, None, &[])?;
         let cache_log = fs::read_to_string(SCRIPT_LOG)?;
         assert_eq!(cache_outcome, (0, false), "{cache_log}");
         assert!(cache_log.contains("[installer-only executable view: /cache/data_adb]"));
         assert_eq!(std::process::Command::new("/cache/data_adb/toybox").arg("true").status().unwrap_err().raw_os_error(), Some(libc::EACCES));
 
         mount_fixture(c"/data", c"tmpfs", noexec)?;
-        assert_eq!(run_binary(&ctx, true, None, true, None, false)?, (0, false));
+        assert_eq!(run_binary(&ctx, true, None, true, None, false, None, &[])?, (0, false));
         assert!(fs::read_to_string(SCRIPT_LOG)?.contains("[installer-only executable view: /cache/data_adb]"));
         assert!(!Path::new("/data/adb").exists());
         assert!(told.take().contains(&Event::Running));
         write_script("#!/system/bin/sh\necho 'not for the install screen'\necho 'mount: Device or resource busy' >&2\nexit 1\n")?;
-        assert_eq!(run_binary(&ctx, true, None, false, None, false)?, (1, false));
+        assert_eq!(run_binary(&ctx, true, None, false, None, false, None, &[])?, (1, false));
         let events = told.take();
         assert!(events.contains(&Event::Print("mount: Device or resource busy".into())));
         assert!(!events.contains(&Event::Print("not for the install screen".into())));
         write_script("#!/system/bin/sh\necho 'nonfatal warning' >&2\nexit 0\n")?;
-        assert_eq!(run_binary(&ctx, true, None, false, None, false)?, (0, false));
+        assert_eq!(run_binary(&ctx, true, None, false, None, false, None, &[])?, (0, false));
         assert!(!told.take().contains(&Event::Print("nonfatal warning".into())));
         Ok(())
     }

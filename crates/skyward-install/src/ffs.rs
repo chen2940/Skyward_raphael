@@ -24,6 +24,14 @@ const EP_OUT: &str = "/dev/usb-ffs/adb/ep1";
 /// Bulk in, phone to computer.
 const EP_IN: &str = "/dev/usb-ffs/adb/ep2";
 
+/// The negotiated link speed, for diagnostics without assuming a UDC name.
+pub fn link_speed() -> String {
+    skyward_sys::prop("sys.usb.controller")
+        .filter(|name| !name.is_empty() && !name.contains('/') && !matches!(name.as_str(), "." | ".."))
+        .and_then(|name| std::fs::read_to_string(format!("/sys/class/udc/{name}/current_speed")).ok())
+        .map_or_else(|| "unknown".into(), |speed| speed.trim().into())
+}
+
 /// How long init gets to carry out a change of USB configuration.
 const SWITCH: Duration = Duration::from_secs(10);
 

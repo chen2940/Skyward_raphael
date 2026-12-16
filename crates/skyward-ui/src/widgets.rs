@@ -2150,8 +2150,16 @@ pub fn progress_card(c: &mut Canvas, t: &Theme, f: &Fonts, top: f32, title: &str
     bottom
 }
 
-/// How near a finger comes to a pattern dot to join it, in dp.
+/// Maximum touch radius around a pattern dot, in dp.
 pub const PATTERN_REACH_DP: f32 = 32.0;
+const PATTERN_HALO_DP: f32 = 16.0;
+/// Include the antialiasing at the edge of the selected dot's halo when repainting.
+pub const PATTERN_PAINT_PAD_DP: f32 = PATTERN_HALO_DP + 1.0;
+
+pub fn pattern_reach(t: &Theme, span: f32) -> f32 {
+    // Cap the radius below half the gap between dots on a compact grid.
+    t.m.dp(PATTERN_REACH_DP).min(span * 0.225)
+}
 
 /// Centres of the nine pattern dots, row by row.
 pub fn pattern_dots(cx: f32, cy: f32, span: f32) -> [(f32, f32); 9] {
@@ -2171,10 +2179,10 @@ pub fn pattern_lock(c: &mut Canvas, t: &Theme, cx: f32, cy: f32, span: f32, path
     for i in 0..9 {
         let (px, py) = pos(i);
         if path.contains(&i) {
-            c.fill_circle(px, py, m.dp(14.0), t.pal.accent.with_alpha(60));
-            c.fill_circle(px, py, m.dp(6.0), t.pal.accent);
+            c.fill_circle(px, py, m.dp(PATTERN_HALO_DP), t.pal.accent.with_alpha(60));
+            c.fill_circle(px, py, m.dp(9.0), t.pal.accent);
         } else {
-            c.fill_circle(px, py, m.dp(5.0), t.pal.value);
+            c.fill_circle(px, py, m.dp(8.0), t.pal.value);
         }
     }
 }

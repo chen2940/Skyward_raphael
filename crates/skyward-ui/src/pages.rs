@@ -1379,12 +1379,13 @@ fn code(cx: &Ctx, mut c: Canvas, user: u32, keys: Keys, checking: bool) -> Frame
         Keys::Pattern => {
             let controls_top = panel_top - m.dp(66.0);
             let grid_top = input_top;
-            let reach = m.dp(widgets::PATTERN_REACH_DP);
-            let span = m.dp(300.0).min((controls_top - grid_top - 2.0 * reach).max(m.dp(1.0)));
+            let max_reach = m.dp(widgets::PATTERN_REACH_DP);
+            let room = (controls_top - grid_top).min(m.w as f32 - 2.0 * m.margin);
+            let span = m.dp(240.0).min((room - 2.0 * max_reach).max(m.dp(1.0)));
             let cy = grid_top + (controls_top - grid_top) / 2.0;
             widgets::pattern_lock(&mut c, t, x, cy, span, &s.pattern);
             if !checking {
-                let radius = span / 2.0 + reach;
+                let radius = span / 2.0 + widgets::pattern_reach(t, span);
                 out.push(Hit { rect: Rect::new(x - radius, cy - radius, radius * 2.0, radius * 2.0), action: Action::Pattern });
                 pattern = Some((x, cy, span));
             }

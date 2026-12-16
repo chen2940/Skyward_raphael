@@ -91,6 +91,35 @@ impl RaphaelIceExt4 {
     }
 }
 
+/// Prepare the formatter before discarding legacy ICE F2FS userdata.
+pub struct RaphaelIceF2fs {
+    make: tools::Tool,
+    args: Vec<String>,
+}
+
+impl RaphaelIceF2fs {
+    pub fn prepare(device: &Path, extras: &[String], casefold: bool) -> Result<Self> {
+        let args = raphael_ice_f2fs_args(device, extras, casefold, || crate::size_bytes(device))?;
+        Ok(Self { make: tools::find(MAKE_F2FS)?, args })
+    }
+
+    pub fn make(self) -> Result<()> {
+        run_tool(&self.make, &self.args)
+    }
+}
+
+fn raphael_ice_f2fs_args(device: &Path, extras: &[String], casefold: bool, size: impl FnOnce() -> Result<u64>) -> Result<Vec<String>> {
+    let (_, mut args) = command(device, "f2fs", extras, casefold, BLOCK)?;
+    // Enable fscrypt and let the explicit discard handle trimming.
+    args.extend(["-O", "encrypt", "-t", "0"].map(String::from));
+    args.push(tools::path(device)?);
+    if let Some(bytes) = length(extras, size)? {
+        ensure!(bytes >= BLOCK && bytes % BLOCK == 0, "invalid F2FS length {bytes}");
+        args.push((bytes / BLOCK).to_string());
+    }
+    Ok(args)
+}
+
 /// MIUI reserves 128 MiB inside ext4 and leaves a 16 KiB footer outside it.
 fn raphael_ice_ext4_args(device: &Path, bytes: u64) -> Result<Vec<String>> {
     const FOOTER: u64 = 16 * 1024;
@@ -216,6 +245,15 @@ mod tests {
     fn f2fs_is_made_with_androids_defaults_and_project_quota() {
         let c = command(Path::new("/dev/block/by-name/metadata"), "f2fs", &[], false, 4096).unwrap();
         assert_eq!(c, ("make_f2fs", extras(&["-g", "android", "-O", "project_quota,extra_attr"])));
+    }
+
+    #[test]
+    fn legacy_ice_f2fs_is_made_with_encrypt_and_no_second_discard() {
+        let device = Path::new("/dev/block/by-name/userdata");
+        assert_eq!(raphael_ice_f2fs_args(device, &[], false, || Ok(1 << 30)).unwrap(),
+            extras(&["-g", "android", "-O", "project_quota,extra_attr", "-O", "encrypt", "-t", "0", "/dev/block/by-name/userdata"]));
+        let limited = raphael_ice_f2fs_args(device, &extras(&["length=-16384"]), false, || Ok(1 << 30)).unwrap();
+        assert_eq!(limited.last().map(String::as_str), Some("262140"));
     }
 
     #[test]

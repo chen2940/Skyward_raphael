@@ -63,6 +63,20 @@ impl BootImage {
         Ok(())
     }
 
+    /// Match a v1 recovery to an installed ROM's legacy boot header without
+    /// importing any of that image's payload or boot arguments.
+    pub fn copy_recovery_version_from_rom_boot(&mut self, mut boot: impl std::io::Read + std::io::Seek) -> Result<()> {
+        ensure!(self.header_version() == 1, "expected a v1 recovery image");
+        let Header::V0(source) = Header::parse(&mut boot).context("read the ROM boot header")? else {
+            bail!("expected a legacy ROM boot header");
+        };
+        ensure!(source.osversionpatch.0 >> 11 != 0 && (1..=12).contains(&(source.osversionpatch.0 & 15)),
+            "ROM boot does not declare an OS version and patch month");
+        let Layout::Legacy { header, .. } = &mut self.layout else { unreachable!() };
+        header.osversionpatch = source.osversionpatch;
+        Ok(())
+    }
+
     pub fn update_recovery_cmdline(&mut self, update: impl FnOnce(&str) -> Result<Option<String>>) -> Result<()> {
         let Layout::Legacy { header, .. } = &mut self.layout else {
             bail!("editing the recovery cmdline requires a v1 boot header");
@@ -237,6 +251,29 @@ mod tests {
         assert_eq!(&output[44..48], &raw_reference[44..48]);
         assert_eq!(&output[PAGE..PAGE + 3], b"elf");
         assert_eq!(&output[PAGE * 2..PAGE * 2 + 3], b"old");
+    }
+
+    #[test]
+    fn v1_recovery_can_take_its_version_from_a_v2_rom_boot() -> Result<()> {
+        let mut raw = vec![0; PAGE * 3];
+        raw[..8].copy_from_slice(b"ANDROID!");
+        for (offset, value) in [(8, 3u32), (16, 3), (36, PAGE as u32), (40, 1), (44, 0x1600015a), (1644, 1648)] {
+            raw[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        let mut recovery = BootImage::parse_recovery(&raw)?;
+        let base = recovery.to_bytes()?;
+        let mut boot = raw[..PAGE].to_vec();
+        boot[40..44].copy_from_slice(&2u32.to_le_bytes());
+        boot[44..48].copy_from_slice(&0x220001aau32.to_le_bytes());
+        boot[1644..1648].copy_from_slice(&1660u32.to_le_bytes());
+        recovery.copy_recovery_version_from_rom_boot(Cursor::new(&boot))?;
+        let mut expected = base;
+        expected[44..48].copy_from_slice(&boot[44..48]);
+        assert_eq!(recovery.to_bytes()?, expected);
+
+        boot[44..48].fill(0);
+        assert!(recovery.copy_recovery_version_from_rom_boot(Cursor::new(&boot)).is_err());
+        Ok(())
     }
 
     #[test]

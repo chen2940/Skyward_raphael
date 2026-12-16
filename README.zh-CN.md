@@ -19,7 +19,7 @@
 
 3. 刷完直接进入 Recovery，确认版本。不要刷入 `boot`，也不要把下载的 ZIP 当成 ROM 刷机包。
 
-已安装 Skyward 时，打开 **设置 → Skyward 更新**，等待下载并校验，确认写入后重启到 Recovery。更新只写 `recovery`，不会清除 Data 或修改布局。
+首次升级到 R8 请按上面的步骤手动刷入。R8 起可通过 **设置 → Skyward 更新** 安装后续版本。更新只写 `recovery`，不会清除 Data 或修改布局。
 
 ## 主要功能
 

@@ -1,10 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Accept the historical flag without offering a second packaging mode.
-if [[ ${1:-} == --dual ]]; then
-    shift
-fi
 if (( $# != 1 )); then
     echo "Usage: bash $0 BUILD_OUTPUT_DIR" >&2
     exit 2
@@ -38,7 +34,6 @@ if config.get("raphael_dual_layout") is not True:
     raise SystemExit("Single-layout images cannot be packaged as Skyward for Raphael")
 upstream = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
 version = (out / "VERSION").read_text(encoding="utf-8").strip()
-version = {"0.5.2.raphael.r7.1": "0.5.2.raphael.r71", "0.5.2.raphael.r7.2": "0.5.2.raphael.r72"}.get(version, version)
 if not re.fullmatch(rf"{re.escape(upstream)}\.raphael\.(?:r|test)[1-9][0-9]{{0,9}}", version):
     raise SystemExit("Invalid Raphael build version")
 revision = version.rsplit(".", 1)[1]
@@ -51,23 +46,14 @@ if revision.startswith("test"):
         raise SystemExit("Test revision and build number must match and be newer than the release baseline")
 elif int(number) != release_build:
     raise SystemExit("OTA build number does not match the release baseline")
-name = f"skyward-v{version}-raphael"
-if revision.startswith("r"):
-    if version in {"0.5.2.raphael.r7", "0.5.2.raphael.r71"}:
-        raise SystemExit("R7 and R7.1 were withdrawn; use a new revision")
-    subprocess.run([sys.executable, root / "scripts/check-raphael-helium-image.py", image,
-                    "--ota-packer", packer], check=True)
-    # Already-installed R6/R7 builds require this prefix for dual-layout OTA.
-    name += f"-dual-ota-b{number}"
-else:
-    name += f"-b{number}"
+name = f"skyward-raphael-{revision}-b{number}" if revision.startswith("r") else f"skyward-raphael-{revision}"
 asset = out / f"{name}.zip"
 with zipfile.ZipFile(asset, "x", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
-    archive.write(image, f"{name}.img")
+    archive.write(image, "recovery.img")
 with zipfile.ZipFile(asset) as archive:
-    if archive.namelist() != [f"{name}.img"]:
+    if archive.namelist() != ["recovery.img"]:
         raise SystemExit("Unexpected files in the Raphael release archive")
-    with archive.open(f"{name}.img") as source:
+    with archive.open("recovery.img") as source:
         if hashlib.file_digest(source, "sha256").hexdigest() != digest:
             raise SystemExit("Archived recovery does not match the verified image")
 with asset.open("rb") as source:

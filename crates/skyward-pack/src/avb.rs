@@ -80,6 +80,16 @@ pub fn stock_rollback_index(stock: impl Read + Seek, partition_size: usize) -> R
 /// Copy the stock boot version and full patch date into the new recovery's
 /// own vbmeta. The other descriptors and authentication data describe stock.
 pub fn stock_boot_properties(stock: impl Read + Seek, partition_size: usize) -> Result<Vec<u8>> {
+    boot_properties(stock, partition_size, true)
+}
+
+/// Some ROMs publish the boot patch month only in the boot header. Keep
+/// the AVB descriptor absent in that case, just as in the ROM's boot image.
+pub fn rom_boot_properties(stock: impl Read + Seek, partition_size: usize) -> Result<Vec<u8>> {
+    boot_properties(stock, partition_size, false)
+}
+
+fn boot_properties(stock: impl Read + Seek, partition_size: usize, require_patch: bool) -> Result<Vec<u8>> {
     let raw = stock_vbmeta(stock, partition_size)?;
     let aux_at = HEADER_LEN.checked_add(number(&raw, 12)?).context("oversized AVB authentication block")?;
     let aux = region(&raw, aux_at, number(&raw, 20)?)?;
@@ -117,7 +127,8 @@ pub fn stock_boot_properties(stock: impl Read + Seek, partition_size: usize) -> 
         }
         descriptors = following;
     }
-    ensure!(version.is_some() && patch.is_some(), "stock recovery has no complete AVB boot version and patch date");
+    ensure!(version.is_some(), "stock image has no AVB boot version");
+    ensure!(!require_patch || patch.is_some(), "stock recovery has no AVB boot patch date");
     Ok(out)
 }
 
@@ -232,6 +243,10 @@ mod tests {
         assert_eq!(stock_rollback_index(std::io::Cursor::new(&stock), size).unwrap(), 7);
         assert_eq!(stock_boot_properties(std::io::Cursor::new(&stock), size).unwrap(), expected);
         assert!(stock_boot_properties(std::io::Cursor::new(&stock[..size - 1]), size).is_err());
+        let version_only = property(BOOT_VERSION, b"17");
+        let rom = footed(b"boot", "boot", size, &SALT, &version_only, 0).unwrap();
+        assert_eq!(rom_boot_properties(std::io::Cursor::new(&rom), size).unwrap(), version_only);
+        assert!(stock_boot_properties(std::io::Cursor::new(&rom), size).is_err());
         let conflicting = [expected, property(BOOT_PATCH, b"2021-10-02")].concat();
         let stock = footed(b"stock", "recovery", size, &SALT, &conflicting, 0).unwrap();
         assert!(stock_boot_properties(std::io::Cursor::new(stock), size).is_err());

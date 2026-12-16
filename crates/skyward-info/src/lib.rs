@@ -168,11 +168,7 @@ pub fn collect_with(cfg: &DeviceConfig, battery: Option<Battery>) -> Result<Devi
     let (model, soc) = hardware_names(cfg, cpu.max_khz, market_name.as_deref());
     let os_version = system.get(&cfg.device.os_version_prop);
     let android = system.get("ro.build.version.release");
-    let os_display_version = if cfg.device.codename == "raphael" {
-        system.raphael_display_version(os_version.as_deref(), android.as_deref())
-    } else {
-        os_version.clone()
-    };
+    let os_display_version = system.display_version(os_version.as_deref(), android.as_deref());
     Ok(DeviceInfo {
         model,
         codename: cfg.device.codename.clone(),
@@ -309,7 +305,7 @@ impl SystemProps {
         }
     }
 
-    fn raphael_display_version(&self, build: Option<&str>, android: Option<&str>) -> Option<String> {
+    fn display_version(&self, build: Option<&str>, android: Option<&str>) -> Option<String> {
         let read = |key| self.get(key).and_then(|value| version_text(&value).map(str::to_owned));
         for (rom, keys) in [
             ("EvolutionX", ["ro.evolution.display.version", "ro.evolution.build.version"]),
@@ -346,11 +342,8 @@ impl SystemProps {
         if let Some(version) = build.and_then(version_text).filter(|version| has_version_name(version)) {
             return Some(version.to_owned());
         }
-        match (android.and_then(version_text), display) {
-            (Some(release), Some(id)) => Some(format!("Android {release} · {id}")),
-            (Some(release), None) => Some(format!("Android {release}")),
-            (None, id) => id,
-        }
+        display.or_else(|| read("ro.build.id"))
+            .or_else(|| android.and_then(version_text).map(str::to_owned))
     }
 }
 
@@ -674,7 +667,7 @@ mod tests {
     use super::*;
 
     fn display_version(system: &SystemProps) -> Option<String> {
-        system.raphael_display_version(
+        system.display_version(
             system.get("ro.build.version.incremental").as_deref(),
             system.get("ro.build.version.release").as_deref(),
         )
@@ -716,7 +709,7 @@ mod tests {
         fs::write(product.join("etc/build.prop"), "ro.evolution.build.version=EvolutionX-16.0-20260710-raphael-11.9-Official\nro.evolution.display.version=v11.9-20260710\nro.lineage.version=23.0-raphael\n").unwrap();
         std::os::unix::fs::symlink(&product, &embedded).unwrap();
         let standard_unmounted = SystemProps::Installed(standard_partition_props(vec![("system".into(), &system)]).unwrap());
-        assert_eq!(display_version(&standard_unmounted).as_deref(), Some("Android 16 · BP4A.251205.006"));
+        assert_eq!(display_version(&standard_unmounted).as_deref(), Some("BP4A.251205.006"));
         let dynamic = SystemProps::Installed(partition_props([("system".into(), system.as_path()), ("product".into(), product.as_path())]).unwrap());
         fs::remove_file(&embedded).unwrap();
         fs::rename(product, embedded).unwrap();
@@ -739,9 +732,23 @@ mod tests {
         assert_eq!(version(&[(incremental, "1783662972"), ("ro.crdroid.version", "12.11"), ("ro.lineage.version", "23.0-raphael")]).as_deref(), Some("crDroid 12.11"));
         assert_eq!(version(&[(incremental, "1783662972"), ("ro.lineage.display.version", "23.0-20261201-raphael")]).as_deref(), Some("LineageOS 23.0-20261201-raphael"));
         assert_eq!(version(&[(incremental, "1783662972"), ("ro.evolution.build.version", "EvolutionX-16.0-raphael")]).as_deref(), Some("EvolutionX-16.0-raphael"));
-        assert_eq!(version(&[(incremental, "1783662972"), ("ro.build.display.id", "2026.12.07"), ("ro.build.version.release", "16")]).as_deref(), Some("Android 16"));
+        assert_eq!(version(&[(incremental, "1783662972"), ("ro.build.display.id", "2026.12.07"), ("ro.build.version.release", "16")]).as_deref(), Some("16"));
         assert_eq!(version(&[(incremental, "1783662972"), ("ro.build.display.id", "unknown")]), None);
         assert_eq!(version(&[]), None);
+    }
+
+    #[test]
+    fn shows_a_reported_build_id_without_combining_it_with_the_android_release() {
+        for (release, display, build, expected) in [
+            ("11", "RQ2A.210305.006", "RQ2A.210305.005", "RQ2A.210305.006"),
+            ("17", "ZK7.260101.123 dev-keys", "ZK7.260101.123", "ZK7.260101.123"),
+            ("17", "unknown", "ZK7.260101.124", "ZK7.260101.124"),
+        ] {
+            let system = SystemProps::Installed([
+                ("ro.build.display.id".into(), display.into()), ("ro.build.id".into(), build.into()),
+            ].into_iter().collect());
+            assert_eq!(system.display_version(None, Some(release)).as_deref(), Some(expected));
+        }
     }
 
     #[test]
@@ -758,7 +765,7 @@ mod tests {
         assert_eq!(version("16", &[("ro.build.version.oplusrom", "V16.0.0")]).as_deref(), Some("ColorOS V16.0.0"));
         assert_eq!(version("11", &[("ro.build.version.opporom", "ColorOS 11.1")]).as_deref(), Some("ColorOS 11.1"));
         for marker in ["ro.build.version.realmeui", "ro.oxygen.version"] {
-            assert_eq!(version("16", &[(marker, "16"), ("ro.build.version.oplusrom", "V16.0.0")]).as_deref(), Some("Android 16"));
+            assert_eq!(version("16", &[(marker, "16"), ("ro.build.version.oplusrom", "V16.0.0")]).as_deref(), Some("16"));
         }
     }
 

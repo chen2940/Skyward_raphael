@@ -5,7 +5,7 @@
 //! need to stop, is answered while a transfer waits on the computer.
 
 use crate::codes::{container, request, response};
-use crate::dataset::{self, Header, HEADER};
+use crate::dataset::{self, Header, ReceiveLength, HEADER};
 use anyhow::{Context, Result};
 use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
@@ -876,7 +876,7 @@ impl Port {
         // Fill a buffer from `start` with what comes next of the file: how
         // far it is full.
         let fill = |buf: &mut [u8], start: usize, at: &mut u64| -> io::Result<usize> {
-            let n = (buf.len() - start).min((end - *at) as usize);
+            let n = ((buf.len() - start) as u64).min(end - *at) as usize;
             file.read_exact_at(&mut buf[start..start + n], *at)?;
             *at += n as u64;
             Ok(start + n)
@@ -927,21 +927,22 @@ impl Port {
     /// Read a data phase from the computer: its header, then the payload,
     /// handed to `sink` piece by piece while the next is on the bus. The
     /// computer may send it in several transfers, the header alone in the
-    /// first: it ends once it is as long as the header says, or, past 4 GiB
-    /// or `unbounded`, with a short packet after the first transfer. Once
+    /// first. End at the known payload size or, where no size is available,
+    /// with a short packet after the first transfer. Once
     /// `sink` fails, the rest is read and dropped: the header, the bytes
     /// `sink` took, and its error.
     pub fn receive(
         &mut self,
         stop: &mut dyn FnMut() -> bool,
-        unbounded: bool,
+        length: ReceiveLength,
         sink: &mut dyn FnMut(&[u8]) -> io::Result<()>,
     ) -> Result<(Header, u64, Option<io::Error>), Halt> {
         let mut bufs = [vec![0u8; CHUNK], vec![0u8; CHUNK]];
         // The first piece, past any packet of nothing that ended the data
         // before.
+        let initial = length.request(CHUNK, self.packet);
         let first = loop {
-            let n = self.transfer(&mut bufs[0], false, stop)?;
+            let n = self.transfer(&mut bufs[0][..initial], false, stop)?;
             if n > 0 {
                 break n;
             }
@@ -951,13 +952,22 @@ impl Port {
             self.halt();
             return Err(Halt::Aborted(io::Error::new(ErrorKind::InvalidData, format!("{first} bytes came where a data phase starts"))));
         };
-        // How much payload is still to come, where the header says.
-        let mut left = (!unbounded && header.length != u32::MAX).then(|| u64::from(header.length).saturating_sub(HEADER as u64));
+        // A saturated data header can still describe a file whose size was
+        // known from SendObjectInfo; do not wait for a terminator in that case.
+        if let ReceiveLength::Exact(bytes) = length
+            && header.length != u32::MAX
+            && u64::from(header.length) != bytes.saturating_add(HEADER as u64)
+        {
+            self.halt();
+            return Err(Halt::Aborted(io::Error::new(ErrorKind::InvalidData,
+                format!("data header length {} disagrees with the announced {bytes} payload bytes", header.length))));
+        }
+        let mut left = length.payload(header);
         // The part of `got` bytes that is payload, and whether more comes.
         let take = |got: usize, full: bool, left: &mut Option<u64>| -> (usize, bool) {
             match left {
                 Some(l) => {
-                    let n = got.min(*l as usize);
+                    let n = (got as u64).min(*l) as usize;
                     *l -= n as u64;
                     (n, *l > 0)
                 }
@@ -974,7 +984,7 @@ impl Port {
             // The next piece goes on the bus while this one goes to `sink`.
             let next = if more {
                 let asked = match left {
-                    Some(l) => (l as usize).min(CHUNK).next_multiple_of(self.packet).min(CHUNK),
+                    Some(l) => (l.min(CHUNK as u64) as usize).next_multiple_of(self.packet).min(CHUNK),
                     None => CHUNK,
                 };
                 // Safety: the other buffer stays put until the wait below,

@@ -3,7 +3,7 @@
 //! phone asks of the thread meanwhile.
 
 use crate::codes::{op, response};
-use crate::dataset::Command;
+use crate::dataset::{Command, ReceiveLength};
 use crate::responder::{Device, Incoming, Outgoing, Received, Reply, Responder, Storage, DATASET_MAX};
 use crate::usb::{Halt, Next, Port};
 use anyhow::{anyhow, ensure, Context, Result};
@@ -261,7 +261,7 @@ fn answer(port: &mut Port, r: &mut Responder, mail: &mut Mailbox, cmd: &Command)
         Incoming::None => r.answer(cmd, None),
         Incoming::Dataset => {
             let mut data = Vec::new();
-            let (_, _, failed) = port.receive(&mut stop, false, &mut |piece| {
+            let (_, _, failed) = port.receive(&mut stop, ReceiveLength::Header, &mut |piece| {
                 if data.len() + piece.len() > DATASET_MAX {
                     return Err(io::Error::new(io::ErrorKind::InvalidData, "the dataset is longer than any the phone takes"));
                 }
@@ -273,9 +273,9 @@ fn answer(port: &mut Port, r: &mut Responder, mail: &mut Mailbox, cmd: &Command)
                 None => r.answer(cmd, Some(&data)),
             }
         }
-        Incoming::File { file, offset, unbounded } => {
+        Incoming::File { file, offset, length } => {
             let mut at = offset;
-            let came = port.receive(&mut stop, unbounded, &mut |piece| {
+            let came = port.receive(&mut stop, length, &mut |piece| {
                 file.write_all_at(piece, at)?;
                 at += piece.len() as u64;
                 Ok(())
@@ -286,6 +286,7 @@ fn answer(port: &mut Port, r: &mut Responder, mail: &mut Mailbox, cmd: &Command)
                 Ok((_, _, Some(e))) => Received::Failed(e),
                 Err(halt) => {
                     r.received(cmd, Received::Stopped);
+                    let _ = kmsg(&format!("mtp: {:#06x} received {} bytes before stopping, length {length:?}: {halt:?}", cmd.code, at - offset));
                     return Err(halt);
                 }
             };
@@ -295,7 +296,7 @@ fn answer(port: &mut Port, r: &mut Responder, mail: &mut Mailbox, cmd: &Command)
             }
         }
         Incoming::Refused(reply) => {
-            port.receive(&mut stop, false, &mut |_| Ok(()))?;
+            port.receive(&mut stop, ReceiveLength::Header, &mut |_| Ok(()))?;
             reply
         }
     };

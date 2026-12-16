@@ -68,6 +68,54 @@ pub struct RaphaelSystem {
     pub backing: std::path::PathBuf,
 }
 
+/// One validated ROM filesystem available to a script through fstab.
+pub struct RaphaelInstallMount {
+    pub point: &'static str,
+    pub device: std::path::PathBuf,
+    pub filesystem: String,
+}
+
+/// Filesystems the updater may mount. Held until the updater has exited.
+#[derive(Default)]
+pub struct RaphaelInstallMounts {
+    pub entries: Vec<RaphaelInstallMount>,
+    mappings: Vec<(String, (u32, u32))>,
+}
+
+impl RaphaelInstallMounts {
+    /// Own a temporary read-only device-mapper node for this install.
+    pub fn map_read_only(&mut self, name: String, targets: &[skyward_block::dm::Target]) -> anyhow::Result<std::path::PathBuf> {
+        let node = skyward_block::dm::create(&name, targets, true)?;
+        // Push only nodes this install created. A later failure drops them too.
+        let number = match skyward_block::dm::status(&name) {
+            Ok(Some(number)) => number,
+            Ok(None) => anyhow::bail!("temporary install mapping {name} disappeared"),
+            Err(error) => {
+                if let Err(cleanup) = skyward_block::dm::remove(&name) {
+                    return Err(error.context(format!("could not remove {name}: {cleanup:#}")));
+                }
+                return Err(error);
+            }
+        };
+        self.mappings.push((name, number));
+        anyhow::ensure!(skyward_block::devnum(&node)? == number, "temporary install mapping node has the wrong device number");
+        Ok(node)
+    }
+}
+
+impl Drop for RaphaelInstallMounts {
+    fn drop(&mut self) {
+        for (name, number) in self.mappings.iter().rev() {
+            let result = skyward_block::dm::status(name).and_then(|found| {
+                if found == Some(*number) { skyward_block::dm::remove(name) } else { Ok(()) }
+            });
+            if let Err(error) = result {
+                let _ = skyward_sys::kmsg(&format!("install: could not remove temporary mapping {name}: {error:#}"));
+            }
+        }
+    }
+}
+
 /// What the screen asks of an install besides the package.
 #[derive(Clone, Default)]
 pub struct Options {
@@ -81,6 +129,8 @@ pub struct Options {
     /// Prepare the read-only system alias for Magisk on Raphael retrofit.
     /// Presence of this callback also enables retrofit package and image handling.
     pub prepare_raphael_system: Option<fn() -> anyhow::Result<RaphaelSystem>>,
+    /// Read-only on-demand mount entries for scripts in the active layout.
+    pub raphael_install_mounts: Option<fn() -> anyhow::Result<RaphaelInstallMounts>>,
     pub check_raphael_legacy_ota: Option<fn(&RaphaelLegacyPool) -> anyhow::Result<()>>,
     pub prepare_raphael_legacy_ota: Option<fn(&RaphaelLegacyPool) -> anyhow::Result<()>>,
     pub prepare_raphael_cust_pool: Option<fn(&skyward_lp::Metadata) -> anyhow::Result<()>>,

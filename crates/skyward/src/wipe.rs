@@ -160,6 +160,7 @@ pub struct Plan {
     reformat: Option<String>,
     layout: ResetLayout,
     legacy_ice_ext4: bool,
+    legacy_ice_f2fs: bool,
     /// Recovery may prepare and reopen this filesystem without Android's keys.
     plain_raphael_data: bool,
 }
@@ -191,19 +192,28 @@ fn raphael_reset_plan(
 ) -> Result<Result<Plan, Refusal>> {
     let data = raphael_reset_entry(candidates, reformat.as_deref())
         .context("userdata filesystem is not listed in the Raphael fstab")?;
-    let legacy_ice_ext4 = layout == ResetLayout::RaphaelStandard && candidates.iter().all(|entry| {
-        entry.filesystem == "ext4" && entry.extra("reservedsize") == Some("128M")
+    let legacy_ice = layout == ResetLayout::RaphaelStandard && candidates.iter().all(|entry| {
+        matches!(entry.filesystem.as_str(), "ext4" | "f2fs")
             && encryption::legacy_qti_ice(std::slice::from_ref(entry))
             && !entry.extras.iter().any(|flag| matches!(flag.split('=').next(),
                 Some("keydirectory" | "metadata_encryption" | "forceencrypt" | "forcefdeorfbe" | "encryptable")))
     });
+    let legacy_ice_ext4 = legacy_ice && candidates.iter().all(|entry| {
+        entry.filesystem == "ext4" && entry.extra("reservedsize") == Some("128M")
+    });
+    // These filesystems keep their keys on userdata; no undeclared metadata
+    // is needed. Only make F2FS when the ROM marks its ICE entry formattable.
+    let legacy_ice_f2fs = legacy_ice && data.filesystem == "f2fs" && made_afresh(&data);
+    ensure!(metadata.is_some() || !legacy_ice || legacy_ice_ext4 || legacy_ice_f2fs,
+        "the installed legacy ICE fstab does not support formatting userdata as {}; choose its formattable filesystem", data.filesystem);
     let plain_raphael_data = plain_raphael_data(&data, candidates)?;
-    ensure!(metadata.is_some() || legacy_ice_ext4 || (layout == ResetLayout::RaphaelStandard && plain_raphael_data),
+    ensure!(metadata.is_some() || legacy_ice_ext4 || legacy_ice_f2fs
+        || (layout == ResetLayout::RaphaelStandard && plain_raphael_data),
         "missing physical metadata in the Raphael fstab");
     if !legacy_ice_ext4 && !made_afresh(&data) && reformat.is_none() {
         return Ok(Err(Refusal::NotRebuilt));
     }
-    Ok(Ok(Plan { data, cache, metadata, reformat, layout, legacy_ice_ext4, plain_raphael_data }))
+    Ok(Ok(Plan { data, cache, metadata, reformat, layout, legacy_ice_ext4, legacy_ice_f2fs, plain_raphael_data }))
 }
 
 /// Plan a factory reset without changing the partitions. Recovery recreates
@@ -240,7 +250,7 @@ pub fn reset_plan(reformat: Option<String>, layout: ResetLayout, wipe_cache: boo
         if !made_afresh(&data) && reformat.is_none() {
             return Ok(Err(Refusal::NotRebuilt));
         }
-        Ok(Ok(Plan { data, cache, metadata, reformat, layout, legacy_ice_ext4: false, plain_raphael_data: false }))
+        Ok(Ok(Plan { data, cache, metadata, reformat, layout, legacy_ice_ext4: false, legacy_ice_f2fs: false, plain_raphael_data: false }))
     })();
     match plan {
         Ok(Ok(plan)) => Ok(plan),
@@ -305,6 +315,10 @@ impl Plan {
         let device = Path::new(&device);
         let legacy_format = self.legacy_ice_ext4.then(|| erase::RaphaelIceExt4::prepare(device))
             .transpose().map_err(failed(Step::Data))?;
+        let legacy_f2fs = self.legacy_ice_f2fs.then(|| {
+            let casefold = casefolds(&self.data, false, skyward_sys::bool_prop(CASEFOLD, false));
+            erase::RaphaelIceF2fs::prepare(device, &self.data.extras, casefold)
+        }).transpose().map_err(failed(Step::Data))?;
         #[cfg(target_os = "android")]
         if self.layout != ResetLayout::Generic {
             ensure_userdata_target(device).map_err(failed(Step::Data))?;
@@ -326,11 +340,13 @@ impl Plan {
             }
             drop(crate::raphael_layout::claim(device).map_err(failed(Step::Data))?);
         }
-        if self.reformat.is_none() || self.legacy_ice_ext4 {
+        if self.reformat.is_none() || self.legacy_ice_ext4 || self.legacy_ice_f2fs {
             erase::discard(device).map_err(failed(Step::Data))?;
             tell(Event::DataReset { reopenable: false });
         }
         if let Some(format) = legacy_format {
+            format.make().map_err(failed(Step::Data))?;
+        } else if let Some(format) = legacy_f2fs {
             format.make().map_err(failed(Step::Data))?;
         } else if self.reformat.is_some() || self.plain_raphael_data {
             let filesystem = self.reformat.as_deref().unwrap_or(&self.data.filesystem);
@@ -406,7 +422,7 @@ impl Parts {
         }
         let in_data = self.steps.iter().any(|&s| s != Step::Cache);
         if in_data && !mount::is_mount_point(Path::new(DATA)).map_err(|e| Stop::Closed(format!("{e:#}")))? {
-            let opening = crate::decrypt::with_data_keys(|keys| data::open_without_credential(keys, retrofit))
+            let opening = crate::decrypt::open_data_with_keys(retrofit, raphael)
                 .map_err(Stop::Closed)?;
             tell(Event::Opened(opening));
         }
@@ -1124,6 +1140,30 @@ mod tests {
         let mut whole = entries;
         whole[0].extras.push("keydirectory=/metadata/vold/metadata_encryption".into());
         assert!(raphael_reset_plan(ResetLayout::RaphaelStandard, &whole, None, None, None).is_err());
+    }
+
+    #[test]
+    fn legacy_ice_reset_formats_f2fs_for_both_default_and_explicit_requests() {
+        let mut entries = fstab::entries("\
+/dev/block/bootdevice/by-name/userdata /data f2fs noatime,inlinecrypt latemount,wait,check,fileencryption=ice,wrappedkey,quota,formattable,reservedsize=128M
+/dev/block/bootdevice/by-name/userdata /data ext4 noatime,inlinecrypt latemount,wait,check,fileencryption=ice,wrappedkey,quota,reservedsize=128M
+");
+        let layout = ResetLayout::RaphaelStandard;
+        for requested in [None, Some("f2fs".into())] {
+            let plan = raphael_reset_plan(layout, &entries, None, None, requested).unwrap().unwrap();
+            assert_eq!(plan.steps(), [Step::Data]);
+            assert_eq!(plan.data.filesystem, "f2fs");
+            assert!(plan.legacy_ice_f2fs && !plan.legacy_ice_ext4 && !plan.plain_raphael_data);
+        }
+        assert!(raphael_reset_plan(ResetLayout::RaphaelDynamic, &entries, None, None, None).is_err());
+        assert!(raphael_reset_plan(layout, &entries, None, None, Some("ext4".into())).is_err());
+
+        // A key location on any candidate rules out the data-only exception.
+        entries[1].extras.push("keydirectory=/metadata/vold/metadata_encryption".into());
+        assert!(raphael_reset_plan(layout, &entries, None, None, None).is_err());
+        let metadata = fstab::entries("/dev/block/by-name/metadata /metadata ext4 rw wait").pop();
+        let plan = raphael_reset_plan(layout, &entries, None, metadata, None).unwrap().unwrap();
+        assert_eq!(plan.steps(), [Step::Data, Step::Metadata]);
     }
 
     #[test]

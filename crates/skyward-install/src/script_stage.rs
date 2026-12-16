@@ -11,6 +11,77 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Component, Path};
 use std::ptr::null;
 
+#[cfg(any(target_os = "android", test))]
+fn installer_fstab(mounts: &[crate::RaphaelInstallMount]) -> Result<String> {
+    let mut table = String::new();
+    let mut points = std::collections::BTreeSet::new();
+    let mut devices = std::collections::BTreeSet::new();
+    for mount in mounts {
+        let point = mount.point;
+        ensure!(matches!(point, "/system_root" | "/vendor" | "/product" | "/system_ext" | "/odm"),
+            "unexpected installer fstab target: {point}");
+        ensure!(points.insert(point) && devices.insert(&mount.device), "duplicate installer fstab entry for {point}");
+        let device = mount.device.to_str().context("non-UTF-8 ZIP installer device path")?;
+        ensure!(mount.device.starts_with("/dev/block") && mount.device.components().all(|part| matches!(part, Component::RootDir | Component::Normal(_)))
+            && !device.bytes().any(|b| b.is_ascii_whitespace() || matches!(b, b'\\' | b'#')), "invalid ZIP installer device path");
+        let options = match mount.filesystem.as_str() {
+            "ext4" => "ro,noload,nodev,nosuid",
+            "erofs" => "ro,nodev,nosuid",
+            "f2fs" => "ro,norecovery,nodev,nosuid",
+            other => anyhow::bail!("unsupported ZIP installer filesystem for {point}: {other}"),
+        };
+        table.push_str(&format!("{device} {point} {} {options} 0 0\n", mount.filesystem));
+    }
+    Ok(table)
+}
+
+#[cfg(test)]
+#[test]
+fn installer_table_supports_partial_layouts_but_rejects_unrelated_targets() -> Result<()> {
+    let mount = |point, device: &str, filesystem: &str| crate::RaphaelInstallMount {
+        point, device: device.into(), filesystem: filesystem.into(),
+    };
+    assert_eq!(installer_fstab(&[])?, "");
+    assert_eq!(installer_fstab(&[mount("/vendor", "/dev/block/dm-3", "erofs")])?,
+        "/dev/block/dm-3 /vendor erofs ro,nodev,nosuid 0 0\n");
+    assert!(installer_fstab(&[mount("/data", "/dev/block/dm-3", "f2fs")]).is_err());
+    assert!(installer_fstab(&[mount("/product", "/dev/block/dm-3 /data", "erofs")]).is_err());
+    assert!(installer_fstab(&[mount("/product", "/dev/block/dm-3", "erofs"), mount("/product", "/dev/block/dm-4", "erofs")]).is_err());
+    Ok(())
+}
+
+#[cfg(target_os = "android")]
+pub(crate) struct InstallerFstab {
+    _file: tempfile::NamedTempFile,
+    source: CString,
+}
+
+#[cfg(target_os = "android")]
+impl InstallerFstab {
+    const TARGET: &'static CStr = c"/system/etc/fstab";
+
+    pub(crate) fn prepare(mounts: &[crate::RaphaelInstallMount]) -> Result<Self> {
+        use std::io::Write;
+        let table = installer_fstab(mounts)?;
+        let target = Path::new("/system/etc/fstab");
+        ensure!(fs::symlink_metadata(target)?.is_file() && fs::canonicalize("/etc/fstab")? == target,
+            "unexpected recovery path for the installer fstab");
+        let mut file = tempfile::Builder::new().prefix(".installer-fstab-").tempfile_in("/skyward/run")?;
+        file.write_all(table.as_bytes())?;
+        file.as_file().set_permissions(fs::Permissions::from_mode(0o644))?;
+        let source = CString::new(file.path().as_os_str().as_encoded_bytes())?;
+        Ok(Self { _file: file, source })
+    }
+
+    /// Called after making the updater's mount namespace private.
+    pub(crate) fn enter(&self) -> io::Result<()> {
+        if unsafe { libc::mount(self.source.as_ptr(), Self::TARGET.as_ptr(), null(), libc::MS_BIND, null()) } == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
 #[cfg(target_os = "android")]
 pub(crate) struct BlockOtaCache {
     mount: Option<(CString, CString)>,

@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       revision:
-        description: 'Unused test number above the release baseline (for example test196)'
+        description: 'Unused test number above the release baseline (for example test999)'
         required: true
         type: string
 

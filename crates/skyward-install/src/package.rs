@@ -40,9 +40,14 @@ const UPDATER_SCRIPT: &str = "META-INF/com/google/android/updater-script";
 #[cfg(any(target_os = "android", test))]
 const MAX_UPDATER_SCRIPT: u64 = 1 << 20;
 
-#[cfg(any(target_os = "android", test))]
+#[cfg(test)]
 pub(crate) fn raphael_script_requirements<R: Read + Seek>(file: R) -> Result<ScriptRequirements> {
-    raphael::script_requirements(&mut open_zip(file).context("read the installer ZIP directory")?)
+    inspect_script_requirements(&mut open_zip(file).context("read the installer ZIP directory")?)
+}
+
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn inspect_script_requirements<R: Read + Seek>(zip: &mut ZipArchive<R>) -> Result<ScriptRequirements> {
+    raphael::script_requirements(zip)
 }
 
 #[cfg(any(target_os = "android", test))]
@@ -63,14 +68,18 @@ pub(crate) fn retrofit_script<R: Read + Seek>(file: R) -> Result<RetrofitScript>
     raphael::identify(&mut zip)
 }
 
-#[cfg(any(target_os = "android", test))]
+#[cfg(test)]
 pub(crate) fn raphael_script<R: Read + Seek>(file: R) -> Result<(bool, RetrofitScript)> {
-    let mut zip = open_zip(file).context("read the installer ZIP directory")?;
-    let dynamic = raphael::has_dynamic_ops(&zip);
-    if let Some(template) = raphael::cust_pool(&mut zip).context("prepare Raphael system/vendor/cust pool from the ZIP")? {
+    inspect_script(&mut open_zip(file).context("read the installer ZIP directory")?)
+}
+
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn inspect_script<R: Read + Seek>(zip: &mut ZipArchive<R>) -> Result<(bool, RetrofitScript)> {
+    let dynamic = raphael::has_dynamic_ops(zip);
+    if let Some(template) = raphael::cust_pool(zip).context("prepare Raphael system/vendor/cust pool from the ZIP")? {
         return Ok((true, RetrofitScript::CustPool(template)));
     }
-    let hints = raphael::identify(&mut zip).unwrap_or_else(|error| {
+    let hints = raphael::identify(zip).unwrap_or_else(|error| {
         let _ = skyward_sys::kmsg(&format!("install: optional Raphael ZIP preparation not recognized: {error:#}"));
         RetrofitScript::Ordinary
     });
@@ -188,15 +197,28 @@ pub fn identify<R: Read + Seek>(file: R) -> Result<Package> {
     identify_for(file, false)
 }
 
-pub(crate) fn identify_for<R: Read + Seek>(mut file: R, retrofit: bool) -> Result<Package> {
+pub(crate) fn identify_for<R: Read + Seek>(file: R, retrofit: bool) -> Result<Package> {
+    identify_open(file, retrofit).map(|(package, _)| package)
+}
+
+/// Keep the directory and reader when the caller will inspect or extract
+/// the updater. This also keeps all of those reads on the same FUSE view.
+pub(crate) fn identify_open<R: Read + Seek>(mut file: R, retrofit: bool) -> Result<(Package, Option<ZipArchive<InstallerZipReader<R>>>)> {
     let mut head = Vec::with_capacity(ZIP_MAGIC.len());
     (&mut file).take(ZIP_MAGIC.len() as u64).read_to_end(&mut head).context("read the package's first bytes")?;
     if head != ZIP_MAGIC {
         let len = file.seek(SeekFrom::End(0)).context("find the package's size")?;
-        return image::open_for_install(&mut file, len).map(Package::Image);
+        let image = image::open_for_install(&mut file, len)?;
+        return Ok((Package::Image(image), None));
     }
     file.seek(SeekFrom::Start(0)).context("rewind the package")?;
     let mut zip = open_zip(file).context("read the zip directory")?;
+    let package = identify_zip(&mut zip, retrofit)?;
+    let archive = matches!(package, Package::Script).then_some(zip);
+    Ok((package, archive))
+}
+
+fn identify_zip<R: Read + Seek>(zip: &mut ZipArchive<R>, retrofit: bool) -> Result<Package> {
     if retrofit || !cfg!(feature = "ab") {
         return if zip.index_for_name(UPDATE_BINARY).is_some() {
             let entry = zip.by_name(UPDATE_BINARY).context("open the install script")?;
@@ -208,11 +230,11 @@ pub(crate) fn identify_for<R: Read + Seek>(mut file: R, retrofit: bool) -> Resul
     }
     #[cfg(feature = "ab")]
     if zip.index_for_name(PAYLOAD).is_some() {
-        return update(&mut zip).map(Package::Update);
+        return update(zip).map(Package::Update);
     }
     #[cfg(feature = "ab")]
-    if skyward_systems::package::is_system(&zip) {
-        return skyward_systems::package::read(&mut zip).map(Package::System);
+    if skyward_systems::package::is_system(zip) {
+        return skyward_systems::package::read(zip).map(Package::System);
     }
     if zip.index_for_name(UPDATE_BINARY).is_some() {
         return Ok(Package::Script);
@@ -340,6 +362,34 @@ METADATA_SIZE=1024
 
     fn update_with(metadata: &str, properties: &str) -> Update {
         Update { payload_offset: 0, payload_size: 0, properties: properties.into(), metadata: Metadata::parse(metadata) }
+    }
+
+    #[test]
+    fn one_script_archive_can_be_classified_checked_and_read() -> Result<()> {
+        let binary = b"#!/sbin/sh\ncommand -v twrp >/dev/null || fail Missing\n";
+        let bytes = zip_with(&[(UPDATE_BINARY, binary, CompressionMethod::Deflated)]);
+        let (package, archive) = identify_open(Cursor::new(bytes), true)?;
+        assert!(matches!(package, Package::Script));
+        let mut archive = archive.expect("script archive");
+        assert!(inspect_script_requirements(&mut archive)?.twrp);
+        assert_eq!(inspect_script(&mut archive)?, (false, RetrofitScript::Ordinary));
+        let mut extracted = Vec::new();
+        archive.by_name(UPDATE_BINARY)?.read_to_end(&mut extracted)?;
+        assert_eq!(extracted, binary);
+        Ok(())
+    }
+
+    #[test]
+    fn kernel_updaters_use_the_ordinary_zip_install_path() -> Result<()> {
+        let stored = CompressionMethod::Stored;
+        let binary = (UPDATE_BINARY, b"#!/sbin/sh".as_slice(), stored);
+        let script = (UPDATER_SCRIPT, b"#FLASHAFTERUPDATEV2\n# AK_BASE_VERSION=20241217\n".as_slice(), stored);
+        let control = ("anykernel.sh", b"kernel.string=test".as_slice(), stored);
+        let core = ("tools/ak3-core.sh", b"# core".as_slice(), stored);
+        let inspect = |entries: &[(&str, &[u8], CompressionMethod)]| raphael_script(Cursor::new(zip_with(entries)));
+        assert_eq!(inspect(&[binary, script, control, core])?, (false, RetrofitScript::Ordinary));
+        assert_eq!(inspect(&[binary, script, control])?, (false, RetrofitScript::Ordinary));
+        Ok(())
     }
 
     fn zip_with(entries: &[(&str, &[u8], CompressionMethod)]) -> Vec<u8> {

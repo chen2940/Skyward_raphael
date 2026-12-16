@@ -16,13 +16,24 @@ const RAPHAEL_RECOVERY_SIZE: u64 = 64 << 20;
 
 /// The image the zip at `path` holds, its only entry, read whole.
 pub fn unzip(path: &Path) -> Result<Vec<u8>> {
+    unzip_image(path, None)
+}
+
+pub fn unzip_raphael(path: &Path) -> Result<Vec<u8>> {
+    unzip_image(path, Some(RAPHAEL_RECOVERY_SIZE))
+}
+
+fn unzip_image(path: &Path, raphael_size: Option<u64>) -> Result<Vec<u8>> {
     let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
     let mut zip = zip::ZipArchive::new(file).with_context(|| format!("read {} as a zip", path.display()))?;
     ensure!(zip.len() == 1, "{} holds {} entries, and a release's zip holds its image alone", path.display(), zip.len());
     let entry = zip.by_index(0).context("open the image in the zip")?;
     let name = entry.name().context("decode the recovery image name")?;
-    ensure!(name.ends_with(".img"), "the zip holds {name}, which is not an image");
+    ensure!(entry.is_file() && !entry.is_symlink() && !name.contains(['/', '\\']) && name.ends_with(".img"), "the zip holds {name}, which is not an image");
     let expected = entry.size();
+    if let Some(size) = raphael_size {
+        ensure!(name == "recovery.img" && expected == size, "expected a full Raphael recovery.img in the ZIP");
+    }
     ensure!(expected > 0 && expected <= MAX_RELEASE_IMAGE, "invalid release image size {expected}");
     let mut image = Vec::with_capacity(expected as usize);
     entry.take(expected + 1).read_to_end(&mut image).context("unzip the image")?;
@@ -42,33 +53,24 @@ pub fn check(image: &[u8], codename: &str) -> Result<()> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Profile {
     Slotted,
-    RaphaelRetrofit,
-    RaphaelDual,
+    Raphael,
 }
 
 impl Profile {
     pub fn for_device(config: &skyward_config::DeviceConfig) -> Self {
-        if config.raphael_dual_layout { Self::RaphaelDual }
-        else if config.raphael_retrofit { Self::RaphaelRetrofit }
-        else { Self::Slotted }
+        if config.raphael_dual_layout { Self::Raphael } else { Self::Slotted }
     }
 
-    pub fn release_device(self) -> Option<&'static str> {
-        match self {
-            Self::Slotted => None,
-            Self::RaphaelRetrofit => Some("raphael-dynamic"),
-            Self::RaphaelDual => Some("raphael-dual"),
-        }
-    }
+    pub fn is_raphael(self) -> bool { self == Self::Raphael }
 }
 
-pub fn check_raphael(image: &[u8], profile: Profile) -> Result<Option<std::num::NonZeroU64>> {
+pub fn check_raphael(image: &[u8]) -> Result<std::num::NonZeroU64> {
+    ensure!(image.len() as u64 == RAPHAEL_RECOVERY_SIZE, "Raphael requires a full 64 MiB recovery image");
     let config = image::device_config(&mut Cursor::new(image)).context("look into the image")?.context("the image is not Skyward")?;
     let config = skyward_config::DeviceConfig::parse(std::str::from_utf8(&config)?).context("read the image's device configuration")?;
-    ensure!(profile.release_device().is_some() && config.device.codename == "raphael" && !config.device.ab
-        && Profile::for_device(&config) == profile, "the image is not Skyward for {profile:?}");
-    ensure!(image.len() as u64 == RAPHAEL_RECOVERY_SIZE, "Raphael requires a full 64 MiB recovery image");
-    Ok(config.raphael_ota_build)
+    ensure!(config.device.codename == "raphael" && !config.device.ab && config.raphael_dual_layout,
+        "the image is not a unified, single-slot Skyward build for Raphael");
+    config.raphael_ota_build.context("the Raphael recovery image is missing its OTA build number")
 }
 
 pub fn write_raphael(dir: &Path, image: &[u8], progress: &mut dyn FnMut(u64, u64)) -> Result<()> {
@@ -160,23 +162,23 @@ mod tests {
             image.resize(RAPHAEL_RECOVERY_SIZE as usize, 0);
             image
         };
-        assert!(check_raphael(&full(retrofit), Profile::RaphaelRetrofit).is_ok());
-        assert!(check_raphael(&full(&dual), Profile::RaphaelDual).is_ok());
-        assert_eq!(check_raphael(&full(&format!("raphael_ota_build = 195\n{dual}")), Profile::RaphaelDual).unwrap().unwrap().get(), 195);
-        assert!(check_raphael(&full(&format!("raphael_ota_build = 0\n{dual}")), Profile::RaphaelDual).is_err());
-        assert!(check_raphael(&full(retrofit), Profile::RaphaelDual).is_err());
-        assert!(check_raphael(&full(&dual), Profile::RaphaelRetrofit).is_err());
-        assert!(check_raphael(&full(stock), Profile::RaphaelDual).is_err());
-        assert!(check_raphael(&skyward_with_config(&dual), Profile::RaphaelDual).is_err());
+        assert!(check_raphael(&full(retrofit)).is_err());
+        assert!(check_raphael(&full(&dual)).is_err());
+        assert_eq!(check_raphael(&full(&format!("raphael_ota_build = 195\n{dual}"))).unwrap().get(), 195);
+        assert!(check_raphael(&full(&format!("raphael_ota_build = 0\n{dual}"))).is_err());
+        assert!(check_raphael(&full(retrofit)).is_err());
+        assert!(check_raphael(&full(&dual)).is_err());
+        assert!(check_raphael(&full(stock)).is_err());
+        assert!(check_raphael(&skyward_with_config(&dual)).is_err());
         let slotted = retrofit.replace("ab = false", "ab = true");
-        assert!(check_raphael(&full(&slotted), Profile::RaphaelRetrofit).is_err());
-        assert!(check_raphael(&skyward_for("ishtar"), Profile::RaphaelRetrofit).is_err());
+        assert!(check_raphael(&full(&slotted)).is_err());
+        assert!(check_raphael(&skyward_for("ishtar")).is_err());
 
         let mut config = skyward_config::DeviceConfig::parse(&dual).unwrap();
-        assert_eq!(Profile::for_device(&config), Profile::RaphaelDual);
+        assert_eq!(Profile::for_device(&config), Profile::Raphael);
         config.raphael_retrofit = false;
         config.standalone_vendor = true;
-        assert_eq!(Profile::for_device(&config), Profile::RaphaelDual);
+        assert_eq!(Profile::for_device(&config), Profile::Raphael);
     }
 
     /// Recovery partitions of `size` bytes holding `a` and `b`.

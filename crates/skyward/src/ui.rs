@@ -4425,12 +4425,14 @@ impl Pages<'_> {
         }
         let detach = if self.cfg.raphael_retrofit {
             options.prepare_raphael_system = Some(crate::retrofit::prepare_script_system);
+            options.raphael_install_mounts = Some(crate::retrofit::install_mounts);
             options.check_raphael_legacy_ota = Some(crate::retrofit::check_legacy_ota);
             options.prepare_raphael_legacy_ota = Some(crate::retrofit::prepare_legacy_ota);
             options.prepare_raphael_cust_pool = Some(crate::retrofit::prepare_cust_pool);
             Box::new(crate::retrofit::release_for_install)
         } else if self.cfg.device.codename == "raphael" && crate::standalone::enabled(self.cfg) {
             options.check_raphael_static = Some(crate::standalone::check_raphael_static_install);
+            options.raphael_install_mounts = Some(crate::standalone::install_mounts);
             options.prepare_raphael_static = Some(crate::standalone::release_for_install);
             options.release_raphael_static_script_mounts = Some(crate::standalone::release_script_mounts);
             options.prepare_external_raphael_script = Some(crate::raphael_unmount::release_empty_install_staging);

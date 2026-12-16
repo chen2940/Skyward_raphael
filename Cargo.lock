@@ -3448,6 +3448,7 @@ dependencies = [
  "rsa",
  "sha1 0.10.7",
  "sha2 0.10.9",
+ "sha2 0.11.1",
  "skyward-block",
  "skyward-bootimg",
  "skyward-config",

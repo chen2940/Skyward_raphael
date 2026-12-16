@@ -5,7 +5,7 @@ use anyhow::{Context, Result, ensure};
 use skyward_lp::{Extent, Metadata};
 
 #[cfg(target_os = "android")]
-const POINTS: [(&str, &str); 5] = [
+pub(crate) const ROM_MOUNT_POINTS: [(&str, &str); 5] = [
     ("system", "/system_root"),
     ("vendor", "/vendor"),
     ("product", "/product"),
@@ -101,7 +101,7 @@ mod android {
 
     pub(crate) fn logical_images() -> Result<Vec<(&'static str, u64)>> {
         let layout = layout()?;
-        Ok(POINTS.iter().filter_map(|&(name, _)| layout.metadata.partition(name)
+        Ok(ROM_MOUNT_POINTS.iter().filter_map(|&(name, _)| layout.metadata.partition(name)
             .filter(|part| part.bytes() > 0 && part.extents.iter().all(|extent| matches!(extent, Extent::Linear { .. })))
             .map(|part| (name, part.bytes()))).collect())
     }
@@ -128,7 +128,7 @@ mod android {
     fn with_logical_kept<T>(name: &str, write: bool, kept: &std::collections::BTreeSet<(u32, u32)>,
         work: impl FnOnce(&Path) -> Result<T>) -> Result<T>
     {
-        let (_, at) = POINTS.iter().find(|(known, _)| *known == name).context("unknown Raphael logical partition")?;
+        let (_, at) = ROM_MOUNT_POINTS.iter().find(|(known, _)| *known == name).context("unknown Raphael logical partition")?;
         let layout = layout()?;
         let part = layout.metadata.partition(name).filter(|part| !part.extents.is_empty()).context("logical partition is absent")?;
         if write {
@@ -136,7 +136,7 @@ mod android {
             ensure!(dm::status(&mapping(name))?.is_none() && !mount::is_mount_point(Path::new(at))?, "unmount {name} first");
             ensure!(part.extents.iter().all(|extent| matches!(extent, Extent::Linear { .. })), "{name} has non-writable extents");
             let mut known = kept.clone();
-            for (other, _) in POINTS {
+            for (other, _) in ROM_MOUNT_POINTS {
                 if let Some(device) = dm::status(&mapping(other))? { known.insert(device); }
             }
             for (major, minor) in &layout.devices {
@@ -228,7 +228,7 @@ mod android {
         let layout = layout()?;
         let holders = mount::holders()?;
         let mut rows = Vec::new();
-        for (name, point) in POINTS {
+        for (name, point) in ROM_MOUNT_POINTS {
             if !layout.metadata.partition(name).is_some_and(|part| !part.extents.is_empty()) {
                 continue;
             }
@@ -273,7 +273,7 @@ mod android {
     pub fn filesystem_rows() -> Result<Vec<skyward_ui::app::FsRow>> {
         let layout = layout()?;
         let mut rows = Vec::new();
-        for (name, point) in POINTS {
+        for (name, point) in ROM_MOUNT_POINTS {
             let Some(partition) = layout.metadata.partition(name).filter(|part| !part.extents.is_empty()) else { continue };
             let filesystem = match mount::visible(Path::new(point))? {
                 Some(visible) if visible.read_only && visible.root == Path::new("/")
@@ -303,7 +303,7 @@ mod android {
     pub fn release_for_install() -> Result<()> {
         layout()?;
         let mut mappings = Vec::new();
-        for (name, point) in POINTS {
+        for (name, point) in ROM_MOUNT_POINTS {
             let point = Path::new(point);
             let name = mapping(name);
             let device = dm::status(&name)?;
@@ -525,9 +525,26 @@ mod android {
         script_mount("system", point)
     }
 
+    pub fn install_mounts() -> Result<skyward_install::RaphaelInstallMounts> {
+        let layout = layout()?;
+        let mut mounts = skyward_install::RaphaelInstallMounts::default();
+        for (name, point) in ROM_MOUNT_POINTS {
+            let Some(part) = layout.metadata.partition(name).filter(|part| !part.extents.is_empty()) else { continue };
+            let targets = part.extents.iter().map(|extent| match *extent {
+                Extent::Linear { sectors, device, sector } => dm::Target::Linear { sectors, device: layout.devices[device], offset: sector },
+                Extent::Zero { sectors } => dm::Target::Zero { sectors },
+            }).collect::<Vec<_>>();
+            let device = mounts.map_read_only(format!("skyward-install-{name}"), &targets)?;
+            let Some((filesystem, bytes)) = crate::standalone::physical_filesystem(name, File::open(&device)?)? else { continue };
+            if !matches!(filesystem, "ext4" | "erofs") || bytes > size_bytes(&device)? { continue; }
+            mounts.entries.push(skyward_install::RaphaelInstallMount { point, device, filesystem: filesystem.into() });
+        }
+        Ok(mounts)
+    }
+
     pub fn prepare_info_partitions() -> Result<()> {
         let layout = layout()?;
-        for (name, point) in POINTS.into_iter().filter(|(name, _)| !pinned(name)) {
+        for (name, point) in ROM_MOUNT_POINTS.into_iter().filter(|(name, _)| !pinned(name)) {
             if layout.metadata.partition(name).is_some_and(|part| !part.extents.is_empty())
                 && mount::visible(Path::new(point))?.is_none()
                 && let Err(error) = change(name, true)
@@ -542,7 +559,7 @@ mod android {
         let layout = layout()?;
         // The ramdisk's /odm/etc points into /vendor/odm. Some vendors point
         // back to /odm, so mount its logical partition before reading fstab.
-        for (name, point) in POINTS.into_iter().filter(|(name, _)| pinned(name)) {
+        for (name, point) in ROM_MOUNT_POINTS.into_iter().filter(|(name, _)| pinned(name)) {
             if !layout.metadata.partition(name).is_some_and(|part| !part.extents.is_empty()) {
                 continue;
             }
@@ -591,7 +608,7 @@ mod android {
         if PHYSICAL.iter().any(|(known, _, _)| *known == name) {
             return change_physical(name, mounting);
         }
-        let (_, point) = POINTS.iter().find(|(part, _)| *part == name).context("unknown Raphael logical mount")?;
+        let (_, point) = ROM_MOUNT_POINTS.iter().find(|(part, _)| *part == name).context("unknown Raphael logical mount")?;
         let point = Path::new(point);
         let dm_name = mapping(name);
         let visible = mount::visible(point)?;
@@ -648,7 +665,7 @@ mod android {
     fn live_read_only_mounts() -> Result<()> {
         isolate_test_mounts()?;
         let metadata = layout()?.metadata;
-        for (name, point) in POINTS {
+        for (name, point) in ROM_MOUNT_POINTS {
             if !metadata.partition(name).is_some_and(|part| !part.extents.is_empty()) {
                 continue;
             }
@@ -695,7 +712,7 @@ mod android {
     #[ignore = "run through unshare -m as root on the Raphael retrofit with unencrypted userdata"]
     fn live_open_plain_storage() -> Result<()> {
         isolate_test_mounts()?;
-        let pinned_mounts: Vec<_> = POINTS.into_iter().filter(|(name, _)| pinned(name))
+        let pinned_mounts: Vec<_> = ROM_MOUNT_POINTS.into_iter().filter(|(name, _)| pinned(name))
             .filter_map(|(name, point)| match mount::visible(Path::new(point)) {
                 Ok(None) => Some(Ok((name, Path::new(point)))),
                 Ok(Some(_)) => None,
@@ -735,7 +752,7 @@ mod android {
 }
 
 #[cfg(target_os = "android")]
-pub use android::{backup_devices, change, filesystem_rows, physical_entries, physical_entries_without_fallback, prepare_cust_pool, prepare_fstab_partitions, prepare_info_partitions, prepare_legacy_ota, prepare_script_system, release_for_install, rows, standard_cache_entries};
+pub use android::{backup_devices, change, filesystem_rows, install_mounts, physical_entries, physical_entries_without_fallback, prepare_cust_pool, prepare_fstab_partitions, prepare_info_partitions, prepare_legacy_ota, prepare_script_system, release_for_install, rows, standard_cache_entries};
 #[cfg(target_os = "android")]
 pub use android::check_legacy_ota;
 #[cfg(target_os = "android")]

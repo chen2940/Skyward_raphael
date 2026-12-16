@@ -4,6 +4,7 @@
 
 use std::fmt;
 use std::io;
+use std::time::{Duration, Instant};
 use zerocopy::little_endian::U32;
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
@@ -33,10 +34,15 @@ pub const DONE: &[u8; 8] = b"DONEDONE";
 pub const FAILED: &[u8; 8] = b"FAILFAIL";
 
 /// The most taken from the USB endpoint in one read.
-const READ_CHUNK: usize = 16 * 1024;
+const READ_CHUNK: usize = 64 * 1024;
+/// Read lengths must be aligned for FunctionFS OUT, including SuperSpeed.
+const USB_ALIGNMENT: usize = 1024;
+/// Small requests can queue at the host's sideload socket. Still wait for
+/// each ADB OKAY before sending another WRTE on the legacy stream.
+const REQUEST_WINDOW: usize = 4;
 
-/// The block sizes the package can be served in, and the most blocks: a
-/// read never spans more than two blocks, and every block's hash is kept.
+/// The block sizes the package can be served in, and the most blocks:
+/// every block's hash is kept.
 pub const MIN_BLOCK: u32 = 4096;
 pub const MAX_BLOCK: u32 = 4 << 20;
 pub const MAX_BLOCKS: u64 = 1 << 18;
@@ -314,6 +320,13 @@ enum Incoming {
     Ready,
 }
 
+/// Time spent fetching requested data, excluding hashing and installation.
+#[derive(Default)]
+pub(crate) struct Transfer {
+    pub bytes: u64,
+    pub elapsed: Duration,
+}
+
 /// A connection to the computer's adb.
 pub struct Connection<L> {
     link: L,
@@ -322,11 +335,12 @@ pub struct Connection<L> {
     version: u32,
     banner: Vec<u8>,
     stream: Option<Stream>,
+    transfer: Transfer,
 }
 
 impl<L: Link> Connection<L> {
     pub fn new(link: L, banner: Vec<u8>) -> Connection<L> {
-        Connection { link, inbox: Vec::new(), chunk: vec![0; READ_CHUNK], version: VERSION, banner, stream: None }
+        Connection { link, inbox: Vec::new(), chunk: vec![0; READ_CHUNK], version: VERSION, banner, stream: None, transfer: Transfer::default() }
     }
 
     /// The endpoints back, once the connection is done with.
@@ -339,7 +353,8 @@ impl<L: Link> Connection<L> {
     /// nothing at all.
     fn fill(&mut self, n: usize) -> Result<(), Error> {
         while self.inbox.len() < n {
-            let got = match self.link.read(&mut self.chunk) {
+            let want = (n - self.inbox.len()).next_multiple_of(USB_ALIGNMENT).min(READ_CHUNK);
+            let got = match self.link.read(&mut self.chunk[..want]) {
                 Ok(got) => got,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => return Err(Error::Interrupted),
                 Err(e) => return Err(Error::Io(e)),
@@ -454,12 +469,12 @@ impl<L: Link> Connection<L> {
             let p = self.receive()?;
             let Some(stream) = self.stream else { return Err(Error::Closed) };
             match p.command {
-                WRTE if p.arg1 == LOCAL_ID => {
+                WRTE if p.arg1 == LOCAL_ID && p.arg0 == stream.remote => {
                     self.send(&Packet::new(OKAY, LOCAL_ID, stream.remote, []))?;
                     return Ok(Incoming::Data(p.payload));
                 }
-                OKAY if p.arg1 == LOCAL_ID => return Ok(Incoming::Ready),
-                CLSE if p.arg1 == LOCAL_ID => {
+                OKAY if p.arg1 == LOCAL_ID && p.arg0 == stream.remote => return Ok(Incoming::Ready),
+                CLSE if p.arg1 == LOCAL_ID && (p.arg0 == 0 || p.arg0 == stream.remote) => {
                     self.stream = None;
                     return Err(Error::Closed);
                 }
@@ -496,20 +511,55 @@ impl<L: Link> Connection<L> {
         self.send(&Packet::new(WRTE, LOCAL_ID, remote, data))
     }
 
-    /// Ask the computer for block `index` and read it into `out`, which is
-    /// as long as the block.
-    pub fn fetch(&mut self, index: u64, out: &mut [u8]) -> Result<(), Error> {
-        self.write_stream(format!("{index:08}").as_bytes())?;
-        let mut got = 0;
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn take_transfer(&mut self) -> Transfer {
+        std::mem::take(&mut self.transfer)
+    }
+
+    pub(crate) fn fetch(&mut self, index: u64, block_size: usize, out: &mut [u8]) -> Result<(), Error> {
+        let started = Instant::now();
+        let result = self.fetch_blocks(index, block_size, out);
+        self.transfer.elapsed += started.elapsed();
+        if result.is_err() {
+            // A failed batch can leave replies outstanding. Close this
+            // stream instead of trying to finish it as an ordinary install.
+            let _ = self.end();
+        }
+        result
+    }
+
+    /// Queue contiguous requests within a small window. The host's service
+    /// consumes eight-byte indices and writes the corresponding bytes in
+    /// order. Packet boundaries need not match block boundaries.
+    fn fetch_blocks(&mut self, index: u64, block_size: usize, out: &mut [u8]) -> Result<(), Error> {
+        if out.is_empty() {
+            return Ok(());
+        }
+        if self.stream.is_none() {
+            return Err(Error::Closed);
+        }
+        debug_assert!(block_size > 0);
+        let blocks = out.len().div_ceil(block_size);
+        let (mut asked, mut got) = (0, 0);
         while got < out.len() {
+            if asked < blocks && asked - got / block_size < REQUEST_WINDOW
+                && let Some(stream) = self.stream.as_mut().filter(|s| s.writable)
+            {
+                stream.writable = false;
+                let remote = stream.remote;
+                let number = format!("{:08}", index + asked as u64);
+                self.send(&Packet::new(WRTE, LOCAL_ID, remote, number.as_bytes()))?;
+                asked += 1;
+            }
             match self.incoming()? {
                 Incoming::Ready => self.mark_writable(),
                 Incoming::Data(data) => {
                     let end = got + data.len();
-                    if end > out.len() {
-                        return Err(Error::Protocol(format!("block {index}: {end} bytes for {}", out.len())));
+                    if end > out.len().min(asked * block_size) {
+                        return Err(Error::Protocol(format!("unexpected data for package block {index}")));
                     }
                     out[got..end].copy_from_slice(&data);
+                    self.transfer.bytes += data.len() as u64;
                     got = end;
                 }
             }
@@ -541,6 +591,88 @@ impl<L: Link> Connection<L> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A host that can fragment packets and records what was sent before
+    /// each USB read. Like FunctionFS, one read may end at a short packet.
+    #[derive(Default)]
+    struct MockLink {
+        input: std::collections::VecDeque<(u32, Vec<u8>)>,
+        sent: Vec<Packet>,
+        header: Option<Header>,
+    }
+
+    impl MockLink {
+        fn queue(&mut self, requests: u32, packet: Packet) {
+            self.input.push_back((requests, packet.header(VERSION).to_vec()));
+            if !packet.payload.is_empty() {
+                for fragment in packet.payload.chunks(11_000) {
+                    self.input.push_back((requests, fragment.to_vec()));
+                }
+            }
+        }
+    }
+
+    impl Link for MockLink {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            assert_eq!(buf.len() % USB_ALIGNMENT, 0);
+            let Some((requests, bytes)) = self.input.pop_front() else {
+                return Err(io::ErrorKind::ConnectionAborted.into());
+            };
+            assert_eq!(self.sent.iter().filter(|p| p.command == WRTE).count(), requests as usize);
+            assert!(bytes.len() <= buf.len());
+            buf[..bytes.len()].copy_from_slice(&bytes);
+            Ok(bytes.len())
+        }
+
+        fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+            if let Some(h) = self.header.take() {
+                assert_eq!(bytes.len(), h.len as usize);
+                self.sent.push(Packet::new(h.command, h.arg0, h.arg1, bytes));
+            } else {
+                let h = Header::parse(bytes.try_into().unwrap()).unwrap();
+                if h.len == 0 {
+                    self.sent.push(Packet::new(h.command, h.arg0, h.arg1, []));
+                } else {
+                    self.header = Some(h);
+                }
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn contiguous_reads_pipeline_after_ack_and_keep_a_short_tail() {
+        let mut host = MockLink::default();
+        let remote = 17;
+        host.queue(1, Packet::new(OKAY, remote, LOCAL_ID, []));
+        host.queue(2, Packet::new(WRTE, remote, LOCAL_ID, vec![1; 65_536]));
+        host.queue(2, Packet::new(OKAY, remote, LOCAL_ID, []));
+        host.queue(3, Packet::new(WRTE, remote, LOCAL_ID, [vec![2; 65_536], vec![3; 99]].concat()));
+        host.queue(3, Packet::new(OKAY, remote, LOCAL_ID, []));
+        host.queue(4, Packet::new(OKAY, remote, LOCAL_ID, []));
+        let mut conn = Connection::new(host, Vec::new());
+        conn.take(remote).unwrap();
+        let mut data = vec![0; 2 * 65_536 + 99];
+        conn.fetch(9, 65_536, &mut data).unwrap();
+        assert_eq!(conn.take_transfer().bytes, data.len() as u64);
+        assert_eq!(data, [vec![1; 65_536], vec![2; 65_536], vec![3; 99]].concat());
+        conn.finish().unwrap();
+        let host = conn.into_link();
+        let sent: Vec<_> = host.sent.iter().filter(|p| p.command == WRTE).map(|p| p.payload.as_slice()).collect();
+        assert_eq!(sent, [b"00000009", b"00000010", b"00000011", DONE]);
+        assert!(host.input.is_empty());
+    }
+
+    #[test]
+    fn a_peer_sending_more_than_requested_closes_the_stream() {
+        let mut host = MockLink::default();
+        host.queue(1, Packet::new(WRTE, 17, LOCAL_ID, [1, 2]));
+        let mut conn = Connection::new(host, Vec::new());
+        conn.take(17).unwrap();
+        assert!(matches!(conn.fetch(0, 4096, &mut [0; 1]), Err(Error::Protocol(_))));
+        assert!(matches!(conn.finish(), Err(Error::Closed)));
+        assert_eq!(conn.into_link().sent.last().unwrap().command, CLSE);
+    }
 
     #[test]
     fn headers_carry_the_inverted_command_and_a_checksum_only_on_the_first_version() {

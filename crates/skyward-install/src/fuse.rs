@@ -8,9 +8,9 @@ use crate::adb::{Connection, Link, Offer, MAX_BLOCKS};
 use anyhow::{anyhow, Context, Result};
 use polyfuse_kernel::{
     fuse_attr, fuse_attr_out, fuse_entry_out, fuse_in_header, fuse_init_in, fuse_init_out, fuse_opcode, fuse_open_out,
-    fuse_out_header, fuse_read_in, FUSE_COMPAT_22_INIT_OUT_SIZE, FUSE_KERNEL_MINOR_VERSION, FUSE_KERNEL_VERSION,
+    fuse_out_header, fuse_read_in, FOPEN_KEEP_CACHE, FUSE_COMPAT_22_INIT_OUT_SIZE, FUSE_KERNEL_MINOR_VERSION, FUSE_KERNEL_VERSION, FUSE_MAX_PAGES,
 };
-use sha2::{Digest, Sha256};
+use sha2_fast::{Digest, Sha256};
 use std::fs::File;
 use std::mem::size_of;
 use std::os::unix::fs::FileExt;
@@ -45,10 +45,6 @@ pub enum Handled {
     Exit(Vec<u8>),
 }
 
-/// Fetching a block from where the package is; the error says why it
-/// failed.
-pub type Fetch<'a> = dyn FnMut(u64, &mut [u8]) -> Result<(), String> + 'a;
-
 /// Why the package stopped being readable.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Fault {
@@ -64,17 +60,42 @@ pub trait Source {
     /// Block `index` into `out`, which is as long as the block; the error
     /// says why it could not be read.
     fn read_block(&mut self, index: u64, out: &mut [u8]) -> Result<(), String>;
+
+    /// Minimum fetch size after a read continues into the next batch.
+    fn sequential_window(&self) -> u32 { 0 }
+
+    /// Contiguous whole blocks, except for a potentially short last one.
+    fn read_blocks(&mut self, index: u64, block_size: usize, out: &mut [u8]) -> Result<(), String> {
+        for (n, block) in out.chunks_mut(block_size).enumerate() {
+            self.read_block(index + n as u64, block)?;
+        }
+        Ok(())
+    }
 }
 
 /// The computer, sending the package with `adb sideload`.
 impl<L: Link> Source for Connection<L> {
+    fn sequential_window(&self) -> u32 { 256 * 1024 }
+
     fn read_block(&mut self, index: u64, out: &mut [u8]) -> Result<(), String> {
-        self.fetch(index, out).map_err(|e| e.to_string())
+        self.read_blocks(index, out.len(), out)
+    }
+
+    fn read_blocks(&mut self, index: u64, block_size: usize, out: &mut [u8]) -> Result<(), String> {
+        self.fetch(index, block_size, out).map_err(|e| e.to_string())
     }
 }
 
-/// The block size a file on the phone is served in, as the stock recovery
-/// serves one.
+#[cfg(test)]
+impl<F: FnMut(u64, &mut [u8]) -> Result<(), String>> Source for F {
+    fn read_block(&mut self, index: u64, out: &mut [u8]) -> Result<(), String> {
+        self(index, out)
+    }
+}
+
+/// Keep large sequential reads together while bounding the temporary data.
+const READ_BATCH: u32 = 1024 * 1024;
+/// Keep the local integrity-check granularity even when reads are batched.
 const FILE_BLOCK: u32 = 64 * 1024;
 
 /// A package that is a file on the phone: in internal storage, or on a USB
@@ -98,6 +119,10 @@ impl LocalFile {
 impl Source for LocalFile {
     fn read_block(&mut self, index: u64, out: &mut [u8]) -> Result<(), String> {
         self.file.read_exact_at(out, index * self.block_size).map_err(|e| e.to_string())
+    }
+
+    fn read_blocks(&mut self, index: u64, _: usize, out: &mut [u8]) -> Result<(), String> {
+        self.read_block(index, out)
     }
 }
 
@@ -171,9 +196,9 @@ pub struct Server {
     offer: Offer,
     /// Each block's hash from the first time it was read.
     hashes: Vec<Option<[u8; 32]>>,
-    /// The block in `block`, kept for the read that comes back for it.
-    current: Option<u64>,
-    block: Vec<u8>,
+    /// The half-open range of checked blocks currently stored in `batch`.
+    current: Option<std::ops::Range<u64>>,
+    batch: Vec<u8>,
     /// Every read after a fault fails too.
     fault: Option<Fault>,
     followed: Followed,
@@ -185,7 +210,7 @@ impl Server {
             offer,
             hashes: vec![None; offer.blocks() as usize],
             current: None,
-            block: vec![0; offer.block_size as usize],
+            batch: Vec::new(),
             fault: None,
             followed: Followed::new(offer),
         }
@@ -201,7 +226,7 @@ impl Server {
         self.fault.as_ref()
     }
 
-    pub fn handle(&mut self, request: &[u8], fetch: &mut Fetch) -> Result<Handled> {
+    pub fn handle(&mut self, request: &[u8], source: &mut dyn Source) -> Result<Handled> {
         let (header, body) =
             fuse_in_header::read_from_prefix(request).map_err(|_| anyhow!("a request of {} bytes", request.len()))?;
         let unique = header.unique;
@@ -232,7 +257,13 @@ impl Server {
                 None => Handled::Reply(error(unique, libc::ENOENT)),
             },
             fuse_opcode::FUSE_OPEN => Handled::Reply(match header.nodeid {
-                PACKAGE_ID => reply(unique, fuse_open_out::default().as_bytes()),
+                PACKAGE_ID => {
+                    // A refetch must match the session's old hash. Keep
+                    // pages across opens on unslotted builds. A/B progress
+                    // instead counts FUSE reads after the payload is named.
+                    let open_flags = if cfg!(feature = "ab") { 0 } else { FOPEN_KEEP_CACHE };
+                    reply(unique, fuse_open_out { open_flags, ..Default::default() }.as_bytes())
+                }
                 EXIT_ID => error(unique, libc::EPERM),
                 _ => error(unique, libc::ENOENT),
             }),
@@ -241,7 +272,7 @@ impl Server {
                     return Ok(Handled::Reply(error(unique, libc::ENOENT)));
                 }
                 let (read, _) = fuse_read_in::read_from_prefix(body).map_err(|_| anyhow!("a short READ"))?;
-                Handled::Reply(self.read(unique, read.offset, read.size as usize, fetch))
+                Handled::Reply(self.read(unique, read.offset, read.size as usize, source))
             }
             fuse_opcode::FUSE_FLUSH | fuse_opcode::FUSE_RELEASE => Handled::Reply(reply(unique, &[])),
             fuse_opcode::FUSE_DESTROY => Handled::Exit(reply(unique, &[])),
@@ -256,6 +287,12 @@ impl Server {
         }
         let out = fuse_init_out {
             minor: init.minor.min(FUSE_KERNEL_MINOR_VERSION),
+            // Without this flag the kernel retains its default page limit.
+            flags: if init.minor >= 28 { init.flags & FUSE_MAX_PAGES } else { 0 },
+            max_pages: if init.minor >= 28 && init.flags & FUSE_MAX_PAGES != 0 {
+                // A page is at least 4 KiB; max_read also bounds the request.
+                (READ_BATCH / 4096) as u16
+            } else { 0 },
             max_readahead: init.max_readahead,
             max_background: 32,
             congestion_threshold: 32,
@@ -283,56 +320,82 @@ impl Server {
     }
 
     /// `size` bytes from `offset`, zeros past the end of the package.
-    fn read(&mut self, unique: u64, offset: u64, size: usize, fetch: &mut Fetch) -> Vec<u8> {
+    fn read(&mut self, unique: u64, offset: u64, size: usize, source: &mut dyn Source) -> Vec<u8> {
         if self.fault.is_some() {
             return error(unique, libc::EIO);
         }
         let block_size = u64::from(self.offer.block_size);
-        let mut data = Vec::with_capacity(size);
+        let Some(end) = offset.checked_add(size as u64) else { return error(unique, libc::EINVAL) };
+        if size > self.offer.block_size.max(READ_BATCH) as usize {
+            return error(unique, libc::EINVAL);
+        }
+        let mut response = reply_header(unique, size);
         let mut at = offset;
-        while data.len() < size {
+        while at < end {
             let index = at / block_size;
-            let within = (at % block_size) as usize;
-            if let Err(e) = self.load(index, fetch) {
-                self.fault = Some(e);
-                return error(unique, libc::EIO);
+            if index >= self.offer.blocks() {
+                response.resize(size_of::<fuse_out_header>() + size, 0);
+                break;
             }
-            self.followed.reach(index);
-            let take = (block_size as usize - within).min(size - data.len());
-            data.extend_from_slice(&self.block[within..within + take]);
+            let within = (at % block_size) as usize;
+            let requested_end = end.div_ceil(block_size).min(self.offer.blocks());
+            let (from, count) = if let Some(cached) = self.current.as_ref().filter(|range| range.contains(&index)) {
+                (((index - cached.start) * block_size) as usize, requested_end.min(cached.end) - index)
+            } else {
+                let requested = requested_end - index;
+                let sequential = self.current.as_ref().is_some_and(|range| range.end == index);
+                let preferred = if sequential { u64::from(source.sequential_window()).div_ceil(block_size) } else { 0 };
+                let fetch = requested.max(preferred).min(self.offer.blocks() - index)
+                    .min(u64::from(READ_BATCH).div_ceil(block_size));
+                if let Err(e) = self.load(index, fetch, source) {
+                    self.fault = Some(e);
+                    return error(unique, libc::EIO);
+                }
+                (0, requested.min(fetch))
+            };
+            let from = from + within;
+            let take = ((count * block_size) as usize - within).min((end - at) as usize);
+            response.extend_from_slice(&self.batch[from..from + take]);
+            for n in 0..count {
+                self.followed.reach(index + n);
+            }
             at += take as u64;
         }
-        reply(unique, &data)
+        response
     }
 
-    /// Bring block `index` into `block`. The last block is padded with
-    /// zeros and hashed padded, and blocks past the end are all zeros.
-    fn load(&mut self, index: u64, fetch: &mut Fetch) -> Result<(), Fault> {
-        if self.current == Some(index) {
-            return Ok(());
-        }
+    /// Fetch a bounded batch, pad the last block at EOF, and verify every
+    /// refetched block before publishing the batch to readers.
+    fn load(&mut self, index: u64, count: u64, source: &mut dyn Source) -> Result<(), Fault> {
         self.current = None;
-        let len = self.offer.block_len(index);
-        self.block[len..].fill(0);
-        if len > 0 {
-            fetch(index, &mut self.block[..len]).map_err(Fault::Transfer)?;
-            let hash: [u8; 32] = Sha256::digest(&self.block).into();
-            let seen = &mut self.hashes[index as usize];
+        let block_size = self.offer.block_size as usize;
+        let len = (count as usize - 1) * block_size + self.offer.block_len(index + count - 1);
+        self.batch.resize(count as usize * block_size, 0);
+        self.batch[len..].fill(0);
+        source.read_blocks(index, block_size, &mut self.batch[..len]).map_err(Fault::Transfer)?;
+        for (n, block) in self.batch.chunks_exact(block_size).enumerate() {
+            let hash: [u8; 32] = Sha256::digest(block).into();
+            let seen = &mut self.hashes[index as usize + n];
             if seen.is_some_and(|h| h != hash) {
-                return Err(Fault::Changed(index));
+                return Err(Fault::Changed(index + n as u64));
             }
             *seen = Some(hash);
         }
-        self.current = Some(index);
+        self.current = Some(index..index + count);
         Ok(())
     }
 }
 
-fn reply(unique: u64, body: &[u8]) -> Vec<u8> {
-    let len = size_of::<fuse_out_header>() + body.len();
+fn reply_header(unique: u64, body_len: usize) -> Vec<u8> {
+    let len = size_of::<fuse_out_header>() + body_len;
     let header = fuse_out_header { len: len as u32, error: 0, unique };
     let mut out = Vec::with_capacity(len);
     out.extend_from_slice(header.as_bytes());
+    out
+}
+
+fn reply(unique: u64, body: &[u8]) -> Vec<u8> {
+    let mut out = reply_header(unique, body.len());
     out.extend_from_slice(body);
     out
 }
@@ -346,7 +409,7 @@ pub use device::{mount, Mount, Mounted};
 
 #[cfg(target_os = "android")]
 mod device {
-    use super::{Fault, Followed, Handled, Server, Source, EXIT, MOUNT_POINT};
+    use super::{Fault, Followed, Handled, Server, Source, EXIT, MOUNT_POINT, READ_BATCH};
     use crate::adb::Offer;
     use anyhow::{Context, Result};
     use std::ffi::CString;
@@ -392,7 +455,7 @@ mod device {
         let options = format!(
             "fd={},user_id=0,group_id=0,max_read={},allow_other,rootmode=040000",
             dev.as_raw_fd(),
-            offer.block_size
+            offer.block_size.max(READ_BATCH)
         );
         let (source, target, kind, data) =
             (CString::new("/dev/fuse")?, CString::new(MOUNT_POINT)?, CString::new("fuse")?, CString::new(options)?);
@@ -430,8 +493,7 @@ mod device {
                 Err(e) if e.raw_os_error() == Some(libc::ENODEV) => return Ok(()),
                 Err(e) => return Err(e).context("read a FUSE request"),
             };
-            let mut fetch = |index: u64, out: &mut [u8]| source.read_block(index, out);
-            let handled = server.handle(&buf[..n], &mut fetch)?;
+            let handled = server.handle(&buf[..n], source)?;
             match handled {
                 Handled::Reply(r) => answer(dev, &r)?,
                 Handled::Silent => {}
@@ -487,12 +549,16 @@ mod device {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "ab")]
     use crate::package::{identify, Package};
     use polyfuse_kernel::fuse_open_in;
     use std::cell::Cell;
+    #[cfg(feature = "ab")]
     use std::io::{Cursor, Read, Seek, SeekFrom, Write};
     use zerocopy::Immutable;
+    #[cfg(feature = "ab")]
     use zip::write::SimpleFileOptions;
+    #[cfg(feature = "ab")]
     use zip::CompressionMethod;
 
     fn request<T: IntoBytes + Immutable>(opcode: fuse_opcode, node: u64, body: &T) -> Vec<u8> {
@@ -633,12 +699,14 @@ mod tests {
 
     /// The package as a program reads it through the filesystem: each read
     /// is a request the server answers.
+    #[cfg(feature = "ab")]
     struct Through<'a> {
         server: &'a mut Server,
         package: &'a [u8],
         at: u64,
     }
 
+    #[cfg(feature = "ab")]
     impl Read for Through<'_> {
         fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
             let left = (self.package.len() as u64).saturating_sub(self.at);
@@ -656,6 +724,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "ab")]
     impl Seek for Through<'_> {
         fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
             let at = match to {
@@ -716,6 +785,74 @@ mod tests {
         through.seek(SeekFrom::End(-64)).unwrap();
         through.read_exact(&mut chunk[..64]).unwrap();
         assert_eq!(followed.read(), update.payload_size);
+    }
+
+    #[test]
+    fn a_batch_checks_every_block_before_returning_any_data() {
+        let (mut pkg, fetches) = (package(), Cell::new(0));
+        let mut server = server_for(&pkg);
+        let request = read_request(0, 10_240);
+        let (header, body) = split(server.handle(&request, &mut fetch_from(&pkg, &fetches)).unwrap());
+        assert_eq!(header.error, 0);
+        assert_eq!(body, pkg);
+        assert_eq!(fetches.get(), 3);
+        // Until the batch is evicted a new open can only see the old bytes.
+        pkg[4096] ^= 1;
+        let (header, body) = split(server.handle(&request, &mut fetch_from(&pkg, &fetches)).unwrap());
+        assert_eq!(header.error, 0);
+        assert_ne!(body[4096], pkg[4096]);
+        assert_eq!(fetches.get(), 3);
+        server.current = None;
+        let (header, body) = split(server.handle(&request, &mut fetch_from(&pkg, &fetches)).unwrap());
+        assert_eq!(header.error, -libc::EIO);
+        assert!(body.is_empty());
+        assert_eq!(server.fault(), Some(&Fault::Changed(1)));
+    }
+
+    #[test]
+    fn sequential_small_reads_share_a_usb_batch_but_seeks_do_not_prefetch() {
+        struct Usb(Vec<(u64, usize)>);
+        impl Source for Usb {
+            fn sequential_window(&self) -> u32 { 16 * 1024 }
+            fn read_block(&mut self, _: u64, _: &mut [u8]) -> Result<(), String> { unreachable!() }
+            fn read_blocks(&mut self, index: u64, block_size: usize, out: &mut [u8]) -> Result<(), String> {
+                self.0.push((index, out.len()));
+                for (i, block) in out.chunks_mut(block_size).enumerate() {
+                    block.fill((index as usize + i) as u8);
+                }
+                Ok(())
+            }
+        }
+        let mut usb = Usb(Vec::new());
+        let mut server = Server::new(Offer { size: 8 * 4096 + 512, block_size: 4096 });
+        for block in [0, 1, 2, 4, 7, 8] {
+            let (header, body) = split(server.handle(&read_request(block * 4096, 512), &mut usb).unwrap());
+            assert_eq!(header.error, 0);
+            assert_eq!(body, vec![block as u8; 512]);
+        }
+        assert_eq!(usb.0, [(0, 4096), (1, 4 * 4096), (7, 4096), (8, 512)]);
+    }
+
+    #[test]
+    #[cfg(not(feature = "ab"))]
+    fn reopen_keeps_the_verified_page_cache() {
+        let mut server = server_for(&package());
+        let (_, body) = split(server.handle(&request(fuse_opcode::FUSE_OPEN, PACKAGE_ID, &fuse_open_in::default()),
+            &mut |_, _: &mut [u8]| unreachable!()).unwrap());
+        assert_eq!(fuse_open_out::read_from_bytes(&body).unwrap().open_flags, FOPEN_KEEP_CACHE);
+    }
+
+    #[test]
+    fn the_kernel_must_offer_larger_requests_before_we_enable_them() {
+        let pkg = package();
+        let mut server = server_for(&pkg);
+        let fetches = Cell::new(0);
+        let mut fetch = fetch_from(&pkg, &fetches);
+        let init = fuse_init_in { major: 7, minor: 31, flags: FUSE_MAX_PAGES, ..Default::default() };
+        let (_, body) = split(server.handle(&request(fuse_opcode::FUSE_INIT, 0, &init), &mut fetch).unwrap());
+        let out = fuse_init_out::read_from_bytes(&body).unwrap();
+        assert_eq!(out.flags, FUSE_MAX_PAGES);
+        assert_eq!(u32::from(out.max_pages) * 4096, READ_BATCH);
     }
 
     #[test]
