@@ -18,7 +18,7 @@ impl App {
                     let said = match which {
                         Slider::Brightness => l.pick(texts::toast::BRIGHTNESS_KEYS),
                         Slider::Vibration => l.pick(texts::toast::VIBRATION_KEYS),
-                        Slider::MediaVolume => l.among("用音量键调整媒体音量", "用音量鍵調整媒體音量", "Use the volume keys to adjust media volume"),
+                        Slider::MediaVolume => l.pick(crate::texts::ext::MEDIA_VOL_HINT),
                     };
                     self.say(said, now);
                 }

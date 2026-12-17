@@ -36,11 +36,13 @@ type Command = fn(&[OsString], &mut Io) -> i32;
 /// The command a program started as `name` is, if it is one of them.
 fn command(name: &OsStr) -> Option<Command> {
     match name.to_str()? {
-        "7za" => Some(sevenzip::run),
+        "7z" | "7za" => Some(sevenzip::run),
         "avbctl" => Some(avbctl::run),
         "resetprop" => Some(resetprop::run),
         "unzip" => Some(unzip::run),
         "zstd" => Some(zstandard::run),
+        "unzstd" => Some(zstandard::run_decompress),
+        "zstdcat" => Some(zstandard::run_cat),
         _ => None,
     }
 }
@@ -91,6 +93,9 @@ mod tests {
             let name = Path::new(link).file_name().expect("a link has a name");
             assert!(command(name).is_some(), "{link}");
         }
+        assert!(command(OsStr::new("7z")).is_some());
+        assert!(command(OsStr::new("unzstd")).is_some());
+        assert!(command(OsStr::new("zstdcat")).is_some());
         assert!(command(OsStr::new("recovery")).is_none());
         assert!(command(OsStr::new("zipinfo")).is_none(), "the stock recovery's own answers to that name");
     }

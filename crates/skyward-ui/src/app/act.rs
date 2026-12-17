@@ -32,6 +32,13 @@ impl App {
                     self.refresh();
                 }
             }
+            Action::ReadRoot => {
+                if matches!(self.screen(), Screen::Root | Screen::RootProvider(_))
+                    && self.state.raphael_boot_switch && !self.state.root.busy
+                {
+                    return vec![Effect::ReadRoot];
+                }
+            }
             Action::SyncRoot(provider) => {
                 if self.screen() == Screen::RootProvider(provider) && self.state.can_sync_root() {
                     return vec![Effect::SyncRoot(provider)];
@@ -188,6 +195,8 @@ impl App {
                     Switch::Compress => &mut self.state.compress,
                     Switch::Verify => &mut self.state.verify,
                     Switch::Signature => &mut self.state.check_signature,
+                    Switch::VerifyInstall => &mut self.state.verify_install,
+                    Switch::AllowLowBattery => &mut self.state.allow_low_battery,
                     Switch::KeepRecovery => &mut self.state.keep_recovery,
                     Switch::ShowPassword => &mut self.state.show_password,
                     Switch::Wlan | Switch::SystemTimeZone | Switch::RememberCredential
@@ -983,8 +992,7 @@ impl App {
         let lang = self.state.lang;
         let password = std::mem::take(&mut self.state.backup_password);
         if password.as_str().trim().is_empty() || (saving && password.as_str().len() < 8) || password.as_str().len() > 128 {
-            self.say(lang.among("请输入有效密码（新密码至少 8 个字符）。", "請輸入有效密碼（新密碼至少 8 個字元）。",
-                "Enter a valid password (at least 8 characters for a new backup)."), now);
+            self.say(lang.pick(crate::texts::ext::PWD_INVALID), now);
             return Vec::new();
         }
         if saving {
@@ -995,7 +1003,7 @@ impl App {
                     return Vec::new();
                 }
                 Some(first) if first != password => {
-                    self.say(lang.among("两次密码不一致，请重新输入。", "兩次密碼不一致，請重新輸入。", "Passwords did not match. Enter them again."), now);
+                    self.say(lang.pick(crate::texts::ext::PWD_MISMATCH), now);
                     return Vec::new();
                 }
                 Some(_) => {}

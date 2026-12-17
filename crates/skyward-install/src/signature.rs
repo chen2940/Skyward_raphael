@@ -25,8 +25,10 @@ pub const CERTIFICATES: &str = "/system/etc/security/otacerts.zip";
 
 // From system/etc/security/otacerts.zip in the stock MIUI V12.5.6.0.RFKCNXM
 // Raphael recovery image pinned by skyward-pack (RAPHAEL_STOCK_BASE).
+#[cfg(any(target_os = "android", test))]
 const RAPHAEL_CERTIFICATE: &[u8] = include_bytes!("raphael-releasekey.x509.pem");
 
+#[cfg(any(target_os = "android", test))]
 pub(crate) fn raphael_keys() -> Result<Vec<Key>> {
     Ok(vec![key(RAPHAEL_CERTIFICATE)?])
 }

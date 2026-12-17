@@ -19,14 +19,14 @@ This port of [Skyward Recovery](https://github.com/kirklin/skyward) brings the R
 
 3. Boot directly into Recovery and check the version. Do not flash the image to `boot` or treat the ZIP as a ROM installer.
 
-From R7.3 or b233, use **Settings → Skyward update** to install R8 b235. If no update is offered, use the manual steps above. The updater writes only `recovery` and does not erase Data or change the layout.
+Existing Raphael builds with OTA support can update online via **Settings → Skyward update**. If no update is offered, use the manual steps above. The updater writes only `recovery` and does not erase Data or change the layout.
 
 ## Features
 
-- Data decryption with the existing screen lock, file management, backup and restore, ADB and MTP.
-- ROM and image installation, partition mounting, and layout-aware partition tools.
-- Wi-Fi, Recovery OTA, and optional AERA plugins.
-- Boot switching for systems already configured on the device, and Root management for compatible Android boots.
+- Data decryption with the existing screen lock, file management, backup and restore (grouped backups and single-partition images), ADB, and MTP.
+- Local/OTG ROM ZIP, raw image, and ADB Sideload installation, with optional verification and low-battery toggles under **Settings → Security → Install settings**.
+- Partition mounting, layout-aware partition tools, Wi-Fi, Recovery OTA, and optional AERA plugins (**Settings → Security → AERA plugins**).
+- Boot switching for systems already configured on the device, and unified Root management for Magisk and KernelSU / Next / SukiSU (module management, detection, and verified Magisk Boot patching/rollback).
 
 Decryption and ROM compatibility vary by ROM and partition layout. Conversion, resizing, and restoring partition sizes are separate operations that can erase Data or leave the system unbootable. Back up to a computer or USB drive before using them.
 

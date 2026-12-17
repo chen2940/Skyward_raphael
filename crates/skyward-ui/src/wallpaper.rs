@@ -180,12 +180,107 @@ impl Backdrop {
 
     pub(crate) fn paint_rows(&self, canvas: &mut Canvas, rows: std::ops::Range<u32>) {
         debug_assert!(canvas.whole() && self.size == (canvas.w, canvas.h));
-        let stride = canvas.w as usize * 4;
-        let range = rows.start.min(canvas.h) as usize * stride..rows.end.min(canvas.h) as usize * stride;
-        if range.is_empty() {
+        let start = rows.start.min(canvas.h) as usize;
+        let end = rows.end.min(canvas.h) as usize;
+        if start >= end {
             return;
         }
-        flatten_pixels(&mut canvas.data[range.clone()], &self.pixels[range]);
+        let stride = canvas.w as usize * 4;
+        let count = end - start;
+        let dst = &mut canvas.data[start * stride..end * stride];
+        let back = &self.pixels[start * stride..end * stride];
+        crate::parallel::for_rows_mut(dst, count, stride, 128, |offset, band| {
+            let b0 = offset * stride;
+            flatten_pixels(band, &back[b0..b0 + band.len()]);
+        });
+    }
+
+    /// Copy the cached opaque backdrop directly into `canvas` in a single pass.
+    pub(crate) fn copy_to(&self, canvas: &mut Canvas) {
+        debug_assert!(canvas.whole() && self.size == (canvas.w, canvas.h));
+        let stride = canvas.w as usize * 4;
+        let back = &self.pixels;
+        crate::parallel::for_rows_mut(&mut canvas.data, canvas.h as usize, stride, 128, |offset, band| {
+            let b0 = offset * stride;
+            band.copy_from_slice(&back[b0..b0 + band.len()]);
+        });
+    }
+
+    /// Composite a uniform `color` band over the cached backdrop into `canvas`,
+    /// matching [`Canvas::fill_rect`]'s vertical row rounding.
+    pub(crate) fn fill_rect_rows(&self, canvas: &mut Canvas, y: f32, height: f32, color: Rgba) {
+        debug_assert!(canvas.whole() && self.size == (canvas.w, canvas.h));
+        let start = (y.floor().max(0.0) as i32).clamp(0, canvas.h as i32) as usize;
+        let end = ((y + height).ceil().max(0.0) as i32).clamp(0, canvas.h as i32) as usize;
+        if start >= end {
+            return;
+        }
+        let stride = canvas.w as usize * 4;
+        let count = end - start;
+        let dst = &mut canvas.data[start * stride..end * stride];
+        let back = &self.pixels[start * stride..end * stride];
+        match color.a {
+            0 => {
+                crate::parallel::for_rows_mut(dst, count, stride, 128, |offset, band| {
+                    let b0 = offset * stride;
+                    band.copy_from_slice(&back[b0..b0 + band.len()]);
+                });
+            }
+            255 => {
+                let px = [color.r, color.g, color.b, 255];
+                crate::parallel::for_rows_mut(dst, count, stride, 128, |_, band| {
+                    band.as_chunks_mut::<4>().0.fill(px);
+                });
+            }
+            alpha => {
+                let front = [color.r, color.g, color.b, alpha];
+                crate::parallel::for_rows_mut(dst, count, stride, 128, |offset, band| {
+                    let b0 = offset * stride;
+                    let len = band.len();
+                    for (out, &b) in band.as_chunks_mut::<4>().0.iter_mut().zip(back[b0..b0 + len].as_chunks::<4>().0) {
+                        *out = flatten(front, b, alpha.into());
+                    }
+                });
+            }
+        }
+    }
+
+    /// Fused single-pass equivalent of `dst.put_rows(src, from, to, y)` followed
+    /// by `self.paint_rows(dst, ..)`. Reads `src` and `self.pixels` once and
+    /// writes directly to `dst`.
+    pub(crate) fn compose_rows(&self, dst: &mut Canvas, src: &Canvas, from: i32, to: i32, y: i32) {
+        assert_eq!(src.w, dst.w, "the rows span the canvas");
+        assert!(dst.whole() && self.size == (dst.w, dst.h), "rows are composed on a whole canvas");
+        let skip = (-from).max(0);
+        let (from, to, y) = (from + skip, to.min(src.h as i32), y + skip);
+        let n = (to - from).max(0);
+        let first = (-y).clamp(0, n);
+        let last = (dst.h as i32 - y).clamp(first, n);
+        if first == last {
+            return;
+        }
+        let held = src.held();
+        assert!(held.start as i32 <= from + first && from + last <= held.end as i32, "the rows composed are held");
+        assert_eq!(src.cols(), 0..src.w, "the rows composed are held whole");
+        let stride = dst.w as usize * 4;
+        let count = (last - first) as usize;
+        let dst_row = (y + first) as usize;
+        let src_row = (from + first - held.start as i32) as usize;
+        let out = &mut dst.data[dst_row * stride..(dst_row + count) * stride];
+        let front = &src.data[src_row * stride..(src_row + count) * stride];
+        let back = &self.pixels[dst_row * stride..(dst_row + count) * stride];
+        crate::parallel::for_rows_mut(out, count, stride, 128, |offset, band| {
+            let b0 = offset * stride;
+            let len = band.len();
+            compose_pixels(band, &front[b0..b0 + len], &back[b0..b0 + len]);
+        });
+    }
+
+    /// Fused single-pass equivalent of `dst.put(strip, y)` followed by
+    /// `self.paint_rows(dst, ..)`.
+    pub(crate) fn compose_at(&self, dst: &mut Canvas, strip: &Canvas, y: i32) {
+        assert!(strip.whole(), "a strip is composed whole");
+        self.compose_rows(dst, strip, 0, strip.h as i32, y);
     }
 }
 
@@ -206,6 +301,9 @@ fn flatten_pixels(panel: &mut [u8], backdrop: &[u8]) {
                 let alpha = front.3;
                 if vmaxvq_u8(alpha) == 0 {
                     std::ptr::copy_nonoverlapping(backdrop.as_ptr().add(i), dst, 64);
+                    continue;
+                }
+                if vminvq_u8(alpha) == 255 {
                     continue;
                 }
                 let back = vld4q_u8(backdrop.as_ptr().add(i));
@@ -230,6 +328,61 @@ fn flatten_pixels(panel: &mut [u8], backdrop: &[u8]) {
             255 => (),
             alpha => *pixel = flatten(*pixel, back, alpha.into()),
         }
+    }
+}
+
+fn compose_pixels(dst: &mut [u8], src: &[u8], backdrop: &[u8]) {
+    debug_assert_eq!(dst.len(), src.len());
+    debug_assert_eq!(dst.len(), backdrop.len());
+    #[cfg(target_arch = "aarch64")]
+    let (dst, src, backdrop) = {
+        use std::arch::aarch64::*;
+
+        let len = dst.len() / 64 * 64;
+        unsafe {
+            let opaque = vdupq_n_u8(255);
+            for i in (0..len).step_by(64) {
+                let out = dst.as_mut_ptr().add(i);
+                let src_ptr = src.as_ptr().add(i);
+                let back_ptr = backdrop.as_ptr().add(i);
+                let front = vld4q_u8(src_ptr);
+                let alpha = front.3;
+                if vmaxvq_u8(alpha) == 0 {
+                    std::ptr::copy_nonoverlapping(back_ptr, out, 64);
+                    continue;
+                }
+                if vminvq_u8(alpha) == 255 {
+                    std::ptr::copy_nonoverlapping(src_ptr, out, 64);
+                    continue;
+                }
+                let back = vld4q_u8(back_ptr);
+                let inv = vmvnq_u8(alpha);
+                let mix = |f, b| {
+                    let lo = vmlal_u8(vmull_u8(vget_low_u8(f), vget_low_u8(alpha)), vget_low_u8(b), vget_low_u8(inv));
+                    let hi = vmlal_high_u8(vmull_high_u8(f, alpha), b, inv);
+                    let round = |sum| {
+                        let biased = vaddq_u16(sum, vdupq_n_u16(128));
+                        vshrn_n_u16::<8>(vaddq_u16(biased, vshrq_n_u16::<8>(biased)))
+                    };
+                    vcombine_u8(round(lo), round(hi))
+                };
+                vst4q_u8(out, uint8x16x4_t(mix(front.0, back.0), mix(front.1, back.1), mix(front.2, back.2), opaque));
+            }
+        }
+        (&mut dst[len..], &src[len..], &backdrop[len..])
+    };
+    for ((out, &front), &back) in dst
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(src.as_chunks::<4>().0)
+        .zip(backdrop.as_chunks::<4>().0)
+    {
+        *out = match front[3] {
+            0 => back,
+            255 => front,
+            alpha => flatten(front, back, alpha.into()),
+        };
     }
 }
 
@@ -378,5 +531,43 @@ mod tests {
         wallpaper.write_saved("山水.JPG", &mut saved).unwrap();
         assert_eq!(Wallpaper::read_saved(&saved, screen).unwrap(), ("山水.JPG".into(), wallpaper));
         assert!(Wallpaper::read_saved(&saved[..4], screen).is_err());
+    }
+
+    #[test]
+    fn fused_compose_matches_put_rows_then_paint_rows() {
+        let (w, h) = (37, 290);
+        let source = Wallpaper {
+            width: 5,
+            height: 7,
+            pixels: (0..(5 * 7 * 4)).map(|i| (i * 53 + 17) as u8).collect(),
+        };
+        let mut src = Canvas::new(w, h + 20);
+        for (i, px) in src.data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let a = match i % 5 {
+                0 => 0,
+                1 => 255,
+                2 => 144,
+                3 => 166,
+                _ => (i * 29) as u8,
+            };
+            *px = [(i * 11) as u8, (i * 23) as u8, (i * 31) as u8, a];
+        }
+        let mut expected = Canvas::filled(w, h, Rgba::rgb(0, 0, 0).with_alpha(0));
+        let mut actual = expected.clone();
+        let mut cache = None;
+        let backdrop = Backdrop::get(&mut cache, &source, &expected, Rgba::rgb(243, 243, 243), false);
+        expected.put_rows(&src, 5, 265, 10);
+        backdrop.paint_rows(&mut expected, 10..270);
+        backdrop.compose_rows(&mut actual, &src, 5, 265, 10);
+        assert_eq!(actual.data, expected.data);
+
+        for color in [Rgba::rgb(12, 34, 56).with_alpha(0), Rgba::rgb(12, 34, 56), Rgba::rgb(12, 34, 56).with_alpha(144)] {
+            let mut e = Canvas::new(w, h);
+            let mut a = Canvas::new(w, h);
+            e.fill_rect(0.0, 20.0, w as f32, 200.0, color);
+            backdrop.paint_rows(&mut e, 20..220);
+            backdrop.fill_rect_rows(&mut a, 20.0, 200.0, color);
+            assert_eq!(a.data, e.data, "fill_rect_rows color={color:?}");
+        }
     }
 }

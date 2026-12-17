@@ -114,7 +114,7 @@ pub fn battery_capacity(l: Lang, b: &Battery) -> Option<(&'static str, String)> 
         return Some((l.pick(texts::specs::BATTERY_CAPACITY), mah(design)));
     }
     b.full.filter(|&v| v > 0).map(|full| (
-        l.among("满充容量", "滿充容量", "Full charge capacity"), mah(full),
+        l.pick(crate::texts::ext::FULL_CHARGE_CAP), mah(full),
     ))
 }
 
@@ -295,8 +295,7 @@ pub fn backup_refusal(l: Lang, r: &BackupRefusal, restore: bool) -> String {
     use texts::backup::refused;
     match r {
         BackupRefusal::Room { needed, free } => refused::room(l, gb(*needed), gb(*free)),
-        BackupRefusal::UnlockBackup => l.among("备份密码错误，或加密清单已损坏。", "備份密碼錯誤，或加密清單已損壞。",
-            "Wrong backup password or damaged encrypted metadata.").into(),
+        BackupRefusal::UnlockBackup => l.pick(crate::texts::ext::BACKUP_PWD_WRONG).into(),
         BackupRefusal::Update(state) => l
             .pick(match (state, restore) {
                 (SnapshotState::Snapshotted | SnapshotState::Merging, false) => refused::BACKUP_UNTIL_MERGED,
@@ -360,7 +359,7 @@ pub fn data(l: Lang, d: &Data) -> &'static str {
         Data::Closed | Data::Opening | Data::Failed(_) => texts::data::NOT_MOUNTED,
         Data::Locked { .. } => texts::data::LOCKED,
         Data::Open => texts::data::DECRYPTED,
-        Data::Mounted => return l.among("\u{5df2}\u{6302}\u{8f7d}", "\u{5df2}\u{639b}\u{8f09}", "Mounted"),
+        Data::Mounted => return l.pick(crate::texts::ext::MOUNTED),
         Data::Erased => texts::data::WIPED,
     })
 }
@@ -807,8 +806,8 @@ pub fn image_kind(l: Lang, kind: ImageKind) -> (&'static str, String) {
         ImageKind::Dtbo => (image::DTBO, holds::OVERLAYS),
         ImageKind::Vbmeta => (image::VBMETA, holds::VERIFIED_BOOT_DATA),
         ImageKind::Logo => return (
-            l.among("开机画面", "開機畫面", "Boot logo"),
-            l.among("小米开机画面镜像", "小米開機畫面映像", "Xiaomi boot logo image").into(),
+            l.pick(crate::texts::ext::BOOT_LOGO),
+            l.pick(crate::texts::ext::XIAOMI_BOOT_LOGO).into(),
         ),
         ImageKind::Super => (image::WHOLE_SUPER, holds::LOGICAL_PARTITIONS),
         ImageKind::Filesystem(filesystem) => return (l.pick(image::PARTITION), holds::filesystem(l, filesystem.name())),
@@ -1657,10 +1656,10 @@ mod tests {
         assert_eq!(joining(HANS, &joined(Some(Reach::Offline("no answer in 5 s".into())))), "已连接，但无法访问互联网");
         assert_eq!(reach(HANS, &Reach::Online), None, "the page says nothing of a network that reaches the internet");
         let login = reach(HANS, &Reach::Login(Some("http://192.168.64.254:2060/redirect/".into()))).expect("a login is said");
-        assert_eq!(login, "该网络需要先在网页上登录才能访问互联网，Skyward 无法打开网页登录。可以改用无需登录的网络，例如手机热点。");
+        assert_eq!(login, "此网络需要网页登录认证，请改用无需认证的网络（如手机热点）。");
         assert_eq!(reach(HANS, &Reach::Offline("no answer in 5 s".into())).as_deref(), Some("该网络无法访问互联网：no answer in 5 s"));
-        assert!(unanswered(HANS, &Unanswered::Login).starts_with("检查更新失败，当前 WLAN 需要先在网页上登录"));
-        assert!(unanswered(Lang::En, &Unanswered::Login).starts_with("Couldn't check for updates. The Wi-Fi network joined needs a sign-in in a browser"));
+        assert!(unanswered(HANS, &Unanswered::Login).starts_with("检查失败：当前 WLAN 需要网页登录"));
+        assert!(unanswered(Lang::En, &Unanswered::Login).starts_with("Update check failed: this Wi-Fi requires a web sign-in."));
         assert_eq!(unanswered(HANS, &Unanswered::Offline("could not reach connect.rom.miui.com".into())), "检查更新失败，当前 WLAN 无法访问互联网：could not reach connect.rom.miui.com");
         assert_eq!(unanswered(HANS, &Unanswered::Failed("io: received fatal alert: HandshakeFailure".into())), "检查更新失败：io: received fatal alert: HandshakeFailure", "a network that reaches the internet leaves how asking failed");
     }

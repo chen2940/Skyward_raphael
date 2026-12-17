@@ -7,6 +7,7 @@ use std::{
     path::Path,
 };
 
+#[cfg(target_os = "android")]
 pub(super) const BROWSER_UID: u32 = 99090;
 
 pub(crate) struct Downloads {

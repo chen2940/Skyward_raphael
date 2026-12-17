@@ -162,7 +162,7 @@ impl App {
             self.redraw();
         }
         if finished {
-            self.say(self.state.lang.among("倒计时结束", "倒數計時結束", "Countdown finished"), now);
+            self.say(self.state.lang.pick(crate::texts::ext::COUNTDOWN_DONE), now);
         }
     }
 

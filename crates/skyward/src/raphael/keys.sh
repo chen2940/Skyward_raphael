@@ -330,5 +330,6 @@ while kill -0 "$recovery_pid" 2>/dev/null; do
     for child in "$keymaster_pid" "$gatekeeper_pid" ${keystore_pid:-}; do
         kill -0 "$child" 2>/dev/null || exit 1
     done
-    sleep 1
+    sleep 10 &
+    wait $!
 done

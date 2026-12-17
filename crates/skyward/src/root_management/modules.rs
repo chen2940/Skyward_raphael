@@ -198,22 +198,29 @@ impl Store {
         let mut entries = Vec::new();
         for id in ids {
             let Ok(copies) = self.copies(&id) else { continue };
-            // The UI should show the active copy's props even when an update is staged.
+            // Prefer the active copy's module.prop, falling back to a staged copy
+            // (e.g. a KernelSU stub directory containing only the `update` marker).
             let ModuleProperties { mut title, version, author, description } = copies.iter().flatten()
-                .next().and_then(|dir| properties(dir).ok()).unwrap_or_default();
+                .find_map(|dir| properties(dir).ok()).unwrap_or_default();
             if title.is_empty() { title = id.clone(); }
             let state = |name| -> Result<bool> {
                 let mut present = false;
                 for dir in copies.iter().flatten() { present |= marker(dir, name)?; }
                 Ok(present)
             };
-            let (disabled, removed) = (state("disable"), state("remove"));
+            let (disabled, removed, updated, skip_mount) = (
+                state("disable"),
+                state("remove"),
+                state("update"),
+                state("skip_mount"),
+            );
             entries.push(RootModule {
                 id, title, version, author, description,
                 disabled: disabled.as_ref().is_ok_and(|&v| v),
                 pending_removal: removed.as_ref().is_ok_and(|&v| v),
                 invalid_markers: disabled.is_err() || removed.is_err(),
-                staged: copies[1].is_some(),
+                staged: copies[1].is_some() || updated.as_ref().is_ok_and(|&v| v),
+                skip_mount: skip_mount.as_ref().is_ok_and(|&v| v),
             });
         }
         Ok(entries)

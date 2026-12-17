@@ -24,7 +24,7 @@ export SKYWARD_BUILD_VERSION="$upstream.raphael.$revision"
 export CARGO_TARGET_DIR
 CARGO_TARGET_DIR=$(realpath -m -- "${CARGO_TARGET_DIR:-$root/target}")
 python3 scripts/check-raphael-helium-image.py "$reference" --release-base
-for helper in crates/skyward/src/raphael_{keys,radio}.sh; do
+for helper in crates/skyward/src/raphael/{keys,radio}.sh; do
     if LC_ALL=C grep -q $'\r' "$helper"; then
         printf 'Expected LF line endings in embedded Android shell script: %s\n' "$helper" >&2
         exit 1

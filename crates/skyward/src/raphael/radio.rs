@@ -29,7 +29,7 @@ impl Radio {
         let output_for_probe = output.try_clone()?;
         let mut command = Command::new("/system/bin/sh");
         let runtime = if standalone { "standalone" } else if ramdisk { "ramdisk" } else { "stock" };
-        command.args(["-c", include_str!("raphael_radio.sh"), "raphael-radio"])
+        command.args(["-c", include_str!("radio.sh"), "raphael-radio"])
             .arg(&ready).arg(if owned_module { "1" } else { "0" }).arg(runtime)
             .arg(if builtin { "builtin" } else { "module" })
             .process_group(0).stdin(Stdio::null()).stdout(output.try_clone()?).stderr(output);
@@ -78,7 +78,7 @@ impl Radio {
                 if matches!(self.child.try_wait(), Ok(Some(_))) {
                     break;
                 }
-                thread::sleep(Duration::from_millis(50));
+                thread::sleep(Duration::from_millis(10));
             }
         }
         if unsafe { libc::kill(group, libc::SIGKILL) } < 0 {
@@ -94,7 +94,7 @@ impl Radio {
                 break;
             }
             ensure!(Instant::now() < until, "WLAN services still retain their mount namespace");
-            thread::sleep(Duration::from_millis(50));
+            thread::sleep(Duration::from_millis(10));
         }
         self.stopped = true;
         let _ = fs::remove_file(&self.ready);

@@ -127,6 +127,9 @@ impl Sprite {
             self.cover_row(dx, dy, scale, y, x0, &mut cov);
             let dst = &mut c.data[y * row + x0 * 4..y * row + x1 * 4];
             for (&v, px) in cov.iter().zip(dst.as_chunks_mut::<4>().0) {
+                if v == 0 {
+                    continue;
+                }
                 let k = ((v as u32 + (v as u32 >> 7)) * strength) >> 8;
                 for ch in 0..3 {
                     px[ch] = ((ink[ch] * k + px[ch] as u32 * (256 - k) + 128) >> 8) as u8;

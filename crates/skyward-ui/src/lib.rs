@@ -16,6 +16,7 @@ pub mod line;
 pub mod media;
 pub mod motion;
 pub mod pages;
+pub mod parallel;
 pub mod search;
 pub mod settings;
 pub mod sprite;

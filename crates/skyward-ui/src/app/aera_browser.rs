@@ -22,12 +22,12 @@ impl BrowserDownload {
 
     pub fn label(&self, lang: crate::Lang) -> String {
         match self {
-            Self::Progress(name, percent) => format!("{} {percent}% · {name}", lang.among("下载中", "下載中", "Downloading")),
-            Self::Saved(name) => format!("{}: {name}", lang.among("已保存", "已儲存", "Saved")),
-            Self::Failed(error) => format!("{}: {error}", lang.among("下载失败", "下載失敗", "Download failed")),
-            Self::Cancelled => lang.among("下载已取消", "下載已取消", "Download cancelled").into(),
-            Self::Unavailable => lang.among("下载目录不可用，请检查内部存储。", "下載目錄無法使用，請檢查內部儲存空間。", "Download folder unavailable. Check internal storage.").into(),
-            Self::Interrupted => lang.among("浏览器退出，下载中断", "瀏覽器退出，下載中斷", "Browser exited; download interrupted").into(),
+            Self::Progress(name, percent) => format!("{} {percent}% · {name}", lang.pick(crate::texts::ext::DOWNLOADING)),
+            Self::Saved(name) => format!("{}: {name}", lang.pick(crate::texts::ext::SAVED)),
+            Self::Failed(error) => format!("{}: {error}", lang.pick(crate::texts::ext::DOWNLOAD_FAILED)),
+            Self::Cancelled => lang.pick(crate::texts::ext::DOWNLOAD_CANCELLED).into(),
+            Self::Unavailable => lang.pick(crate::texts::ext::DOWNLOAD_DIR_UNAVAILABLE).into(),
+            Self::Interrupted => lang.pick(crate::texts::ext::BROWSER_DOWNLOAD_INTERRUPTED).into(),
         }
     }
 }
@@ -318,7 +318,7 @@ impl App {
             }
             BrowserAction::Stop if browser.manager && !browser.stopped && browser.page_progress.is_some_and(|(loading, _)| loading) => {
                 browser.page_progress = None;
-                browser.notice = self.state.lang.among("已请求停止加载", "已請求停止載入", "Stop requested").into();
+                browser.notice = self.state.lang.pick(crate::texts::ext::STOP_REQUESTED).into();
                 self.refresh();
                 return vec![Effect::WebInput(WebInput::Stop)];
             }

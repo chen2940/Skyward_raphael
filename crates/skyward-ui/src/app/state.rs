@@ -102,6 +102,8 @@ pub struct State {
     /// over.
     pub keep_recovery: bool,
     pub check_signature: bool,
+    pub verify_install: bool,
+    pub allow_low_battery: bool,
     /// How Skyward went back into the recovery partitions the install
     /// wrote over, where it did.
     pub reflash: Option<Reflash>,
@@ -306,6 +308,8 @@ impl Default for State {
             recovery_partitions: false,
             keep_recovery: true,
             check_signature: false,
+            verify_install: false,
+            allow_low_battery: false,
             reflash: None,
             mounts: Ok(Vec::new()),
             mount_failure: None,

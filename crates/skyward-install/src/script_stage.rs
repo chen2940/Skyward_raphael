@@ -69,6 +69,11 @@ impl InstallerFstab {
         let mut file = tempfile::Builder::new().prefix(".installer-fstab-").tempfile_in("/skyward/run")?;
         file.write_all(table.as_bytes())?;
         file.as_file().set_permissions(fs::Permissions::from_mode(0o644))?;
+        for mount in mounts {
+            if !Path::new(mount.point).exists() {
+                let _ = fs::create_dir_all(mount.point);
+            }
+        }
         let source = CString::new(file.path().as_os_str().as_encoded_bytes())?;
         Ok(Self { _file: file, source })
     }

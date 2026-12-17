@@ -258,6 +258,6 @@ test -f "$ready" || { echo 'WLFW did not bring up wlan0'; exit 1; }
 stamp 'wlan0 ready'
 while :; do
     check_children
-    sleep 1 &
+    sleep 10 &
     wait $!
 done

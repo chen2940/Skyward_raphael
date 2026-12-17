@@ -199,7 +199,7 @@ impl App {
                     return fx;
                 }
                 if self.state.part_work.as_ref().is_some_and(|w| w.kind == PartKind::SwitchLayout && w.outcome.is_some()) {
-                    self.say(l.among("请先重启到恢复模式。", "請先重新啟動到復原模式。", "Restart into recovery first."), now);
+                    self.say(l.pick(crate::texts::ext::REBOOT_RECOVERY_FIRST), now);
                     return fx;
                 }
                 if self.state.part_work.as_ref().is_some_and(|w| w.outcome.is_none()) {
@@ -308,6 +308,7 @@ impl App {
         // coming back to the partitions after work on one, which may have
         // changed what it holds.
         match self.screen() {
+            Screen::Root | Screen::RootProvider(_) if left == Screen::Decrypt => fx.push(Effect::ReadRoot),
             Screen::RootModules if left == Screen::Decrypt => fx.push(Effect::ReadRootModules),
             Screen::Restore => fx.push(self.find_backups()),
             Screen::BootSwitch => fx.push(Effect::ReadBootTargets),

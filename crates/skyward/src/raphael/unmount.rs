@@ -252,11 +252,16 @@ pub(crate) fn prepare_rom(points: &[&Path]) -> Result<Option<PathBuf>> {
         modem = Some(device);
     }
 
+    let started = std::time::Instant::now();
+    // Signal Android init to stop vendor-holding HALs before tearing down the
+    // private Keymaster namespace so both shutdowns run concurrently.
+    let pending_hals = crate::raphael_keys::begin_release_vendor_holders()?;
     prepare_data()?;
-    crate::raphael_keys::release_vendor_holders()?;
+    crate::raphael_keys::wait_release_vendor_holders(&pending_hals)?;
     for point in order {
         unmount(point)?;
     }
+    let _ = skyward_sys::kmsg(&format!("Raphael unmount: released ROM holders in {} ms", started.elapsed().as_millis()));
     Ok(modem)
 }
 

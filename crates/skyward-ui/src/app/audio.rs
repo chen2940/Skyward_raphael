@@ -180,7 +180,7 @@ pub(crate) fn draw(canvas: &mut Canvas, theme: &Theme, fonts: &Fonts, lang: Lang
     let total = audio.duration.map_or_else(|| "–:––".to_owned(), super::movie::stamp);
     canvas.text_center(&fonts.body, &format!("{} / {total}", super::movie::stamp(position)), track.centre().0,
         track.y + track.h + metrics.dp(16.0), metrics.dp(13.0), theme.pal.info);
-    if let Some(status) = view.status.as_deref().or_else(|| (!audio.ready).then(|| lang.among("正在打开…", "正在開啟…", "Opening…"))) {
+    if let Some(status) = view.status.as_deref().or_else(|| (!audio.ready).then(|| lang.pick(crate::texts::ext::OPENING))) {
         widgets::footnote(canvas, theme, fonts, track.y - metrics.dp(55.0), status);
     }
     let mut hits = Vec::new();
@@ -188,9 +188,9 @@ pub(crate) fn draw(canvas: &mut Canvas, theme: &Theme, fonts: &Fonts, lang: Lang
     let height = metrics.dp(46.0);
     let play = audio.paused || audio.ended || audio.failed;
     let labels = [
-        (Action::AudioSkip(false), lang.among("上一首", "上一首", "Previous"), audio.neighbor(false).is_some()),
-        (Action::AudioToggle, if play { lang.among("播放", "播放", "Play") } else { lang.among("暂停", "暫停", "Pause") }, audio.ready || audio.failed),
-        (Action::AudioSkip(true), lang.among("下一首", "下一首", "Next"), audio.neighbor(true).is_some()),
+        (Action::AudioSkip(false), lang.pick(crate::texts::ext::PREV_TRACK), audio.neighbor(false).is_some()),
+        (Action::AudioToggle, if play { lang.pick(crate::texts::ext::PLAY) } else { lang.pick(crate::texts::ext::PAUSE) }, audio.ready || audio.failed),
+        (Action::AudioSkip(true), lang.pick(crate::texts::ext::NEXT_TRACK), audio.neighbor(true).is_some()),
     ];
     for (index, (action, label, enabled)) in labels.into_iter().enumerate() {
         let rect = Rect::new(track.x + index as f32 * (width + metrics.dp(8.0)), metrics.h as f32 - metrics.dp(85.0), width, height);

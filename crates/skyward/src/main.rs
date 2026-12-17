@@ -30,14 +30,31 @@ mod merge;
 mod partwork;
 #[cfg(target_os = "android")]
 mod pty;
-#[cfg(target_os = "android")]
-mod raphael_radio;
-#[cfg(target_os = "android")]
-mod raphael_keys;
-#[cfg(any(test, target_os = "android"))]
-mod raphael_key_profile;
+mod raphael;
 #[cfg(any(target_os = "android", test))]
-mod raphael_boot;
+#[allow(unused_imports)]
+use raphael::boot as raphael_boot;
+#[cfg(any(target_os = "android", test))]
+#[allow(unused_imports)]
+use raphael::gpt as raphael_gpt;
+#[cfg(any(test, target_os = "android"))]
+#[allow(unused_imports)]
+use raphael::key_profile as raphael_key_profile;
+#[cfg(target_os = "android")]
+use raphael::keys as raphael_keys;
+#[cfg(any(target_os = "android", test))]
+#[allow(unused_imports)]
+use raphael::layout as raphael_layout;
+#[cfg(any(target_os = "android", test))]
+#[allow(unused_imports)]
+use raphael::parts as raphael_parts;
+#[cfg(target_os = "android")]
+use raphael::radio as raphael_radio;
+#[cfg(target_os = "android")]
+use raphael::resize as raphael_resize;
+#[cfg(any(target_os = "android", test))]
+#[allow(unused_imports)]
+use raphael::unmount as raphael_unmount;
 #[cfg(any(target_os = "android", all(target_os = "linux", test)))]
 mod root_management;
 #[cfg(target_os = "android")]
@@ -54,16 +71,6 @@ mod services;
 mod settings;
 #[cfg(any(target_os = "android", test))]
 mod standalone;
-#[cfg(any(target_os = "android", test))]
-mod raphael_layout;
-#[cfg(any(target_os = "android", test))]
-mod raphael_gpt;
-#[cfg(any(target_os = "android", test))]
-mod raphael_parts;
-#[cfg(any(target_os = "android", test))]
-mod raphael_unmount;
-#[cfg(target_os = "android")]
-mod raphael_resize;
 #[cfg(any(target_os = "android", test))]
 mod retrofit;
 #[cfg(all(target_os = "android", feature = "ab"))]

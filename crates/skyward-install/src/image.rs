@@ -60,7 +60,7 @@ const RECOVERY_PROGRAMS: [&str; 2] = ["system/bin/recovery", "sbin/recovery"];
 const FOOTER_MAGIC: &[u8] = b"AVBf";
 const FOOTER_LEN: u64 = 64;
 
-const CHUNK: usize = 1 << 20;
+const CHUNK: usize = 4 << 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImageKind {
@@ -694,6 +694,16 @@ pub fn flash<R: Read + Seek>(image: &mut R, len: u64, devices: &[PathBuf], progr
 /// in every partition but a logical one, which is as large as its image.
 /// `progress` hears the bytes written and read back so far, of all.
 pub fn write<R: Read + Seek>(image: &mut R, layout: &Layout, devices: &[PathBuf], footer: bool, progress: &mut dyn FnMut(u64, u64)) -> Result<()> {
+    write_with_verify(image, layout, devices, footer, true, progress)
+}
+
+/// Write what `layout` lays out of the file `image` to all of `devices`
+/// in one pass. When `verify` is true, flushes, drops page cache, and reads
+/// each device back to compare SHA-256; when false, flushes to storage and
+/// skips the read-back pass for faster flashing.
+pub fn write_with_verify<R: Read + Seek>(
+    image: &mut R, layout: &Layout, devices: &[PathBuf], footer: bool, verify: bool, progress: &mut dyn FnMut(u64, u64),
+) -> Result<()> {
     ensure!(!devices.is_empty(), "no partition to write");
     let mut outs = Vec::with_capacity(devices.len());
     for path in devices {
@@ -717,10 +727,11 @@ pub fn write<R: Read + Seek>(image: &mut R, layout: &Layout, devices: &[PathBuf]
             runs.retain(|run| run.len != 0);
         }
     }
-    let total = runs.iter().map(|run| run.len).sum::<u64>() * outs.len() as u64 * 2;
+    let bytes_per_direction = runs.iter().map(|run| run.len).sum::<u64>() * outs.len() as u64;
+    let total = if verify { bytes_per_direction * 2 } else { bytes_per_direction };
 
     let mut buf = vec![0u8; CHUNK];
-    let mut written = Sha256::new();
+    let mut written = verify.then(Sha256::new);
     #[cfg(target_os = "android")]
     let started = std::time::Instant::now();
     let mut done = 0;
@@ -742,7 +753,9 @@ pub fn write<R: Read + Seek>(image: &mut R, layout: &Layout, devices: &[PathBuf]
             if let Source::File(_) = run.source {
                 image.read_exact(&mut buf[..n]).context("read the image")?;
             }
-            written.update(&buf[..n]);
+            if let Some(hasher) = &mut written {
+                hasher.update(&buf[..n]);
+            }
             for (path, f, _) in &mut outs {
                 f.write_all(&buf[..n]).with_context(|| format!("write {}", path.display()))?;
                 done += n as u64;
@@ -751,36 +764,47 @@ pub fn write<R: Read + Seek>(image: &mut R, layout: &Layout, devices: &[PathBuf]
             left -= n as u64;
         }
     }
-    let written = written.finalize();
+    let written = written.map(Sha256::finalize);
     #[cfg(target_os = "android")]
     let wrote = std::time::Instant::now();
     for (path, f, _) in &mut outs {
         f.sync_all().with_context(|| format!("flush {}", path.display()))?;
-        drop_cache(f).with_context(|| format!("drop the cached pages of {}", path.display()))?;
+        if verify {
+            drop_cache(f).with_context(|| format!("drop the cached pages of {}", path.display()))?;
+        }
     }
     #[cfg(target_os = "android")]
     let synced = std::time::Instant::now();
-    for (path, f, _) in &mut outs {
-        let mut back = Sha256::new();
-        for run in &runs {
-            f.seek(SeekFrom::Start(run.at)).with_context(|| format!("seek to {} in {}", run.at, path.display()))?;
-            let mut left = run.len;
-            while left > 0 {
-                let n = left.min(CHUNK as u64) as usize;
-                f.read_exact(&mut buf[..n]).with_context(|| format!("read back {}", path.display()))?;
-                back.update(&buf[..n]);
-                left -= n as u64;
-                done += n as u64;
-                progress(done, total);
+    if let Some(written) = written {
+        for (path, f, _) in &mut outs {
+            let mut back = Sha256::new();
+            for run in &runs {
+                f.seek(SeekFrom::Start(run.at)).with_context(|| format!("seek to {} in {}", run.at, path.display()))?;
+                let mut left = run.len;
+                while left > 0 {
+                    let n = left.min(CHUNK as u64) as usize;
+                    f.read_exact(&mut buf[..n]).with_context(|| format!("read back {}", path.display()))?;
+                    back.update(&buf[..n]);
+                    left -= n as u64;
+                    done += n as u64;
+                    progress(done, total);
+                }
             }
+            ensure!(back.finalize() == written, "{} reads back different from what was written", path.display());
         }
-        ensure!(back.finalize() == written, "{} reads back different from what was written", path.display());
     }
     #[cfg(target_os = "android")]
-    let _ = skyward_sys::kmsg(&format!(
-        "install: image {} bytes per direction; write {} ms, flush {} ms, verify {} ms",
-        total / 2, (wrote - started).as_millis(), (synced - wrote).as_millis(), synced.elapsed().as_millis(),
-    ));
+    let _ = if verify {
+        skyward_sys::kmsg(&format!(
+            "install: image {bytes_per_direction} bytes per direction; write {} ms, flush {} ms, verify {} ms",
+            (wrote - started).as_millis(), (synced - wrote).as_millis(), synced.elapsed().as_millis(),
+        ))
+    } else {
+        skyward_sys::kmsg(&format!(
+            "install: image {bytes_per_direction} bytes; write {} ms, flush {} ms, verify skipped",
+            (wrote - started).as_millis(), (synced - wrote).as_millis(),
+        ))
+    };
     Ok(())
 }
 
@@ -1510,5 +1534,27 @@ mod tests {
         let got = std::fs::read(&slots[0]).unwrap();
         assert_eq!(&got[..image.len()], &image[..]);
         assert!(got[image.len()..].iter().all(|&b| b == 0xaa), "a sparse image says itself where everything goes");
+    }
+
+    #[test]
+    fn writing_without_readback_skips_second_pass_but_writes_and_moves_footer() {
+        let dir = tempfile::tempdir().unwrap();
+        let size = 16 * 4096;
+        let mut image = vec![0x33u8; 2 * 4096 - 64];
+        let mut footer = b"AVBf".to_vec();
+        footer.resize(FOOTER_LEN as usize, 0x44);
+        image.extend_from_slice(&footer);
+        let target = [partition(dir.path(), "boot", size)];
+        let layout = Layout::whole(image.len() as u64);
+        let mut seen = Vec::new();
+        write_with_verify(&mut Cursor::new(&image), &layout, &target, true, false, &mut |done, total| {
+            seen.push((done, total));
+        }).unwrap();
+        // Progress total is 1x the partition size (write pass only), not 2x.
+        assert_eq!(seen.last(), Some(&(size as u64, size as u64)));
+        let got = std::fs::read(&target[0]).unwrap();
+        assert_eq!(&got[..image.len()], &image[..]);
+        assert!(got[image.len()..size as usize - FOOTER_LEN as usize].iter().all(|&b| b == 0));
+        assert_eq!(&got[size as usize - FOOTER_LEN as usize..], &footer[..]);
     }
 }

@@ -83,7 +83,6 @@ struct NetworkChoice {
 /// internet gave or why they gave none, or that the screen has let the
 /// thread go.
 enum Inbox {
-    Warm,
     Telemetry(bool),
     Pause(Sender<Result<()>>),
     Resume,
@@ -148,12 +147,6 @@ impl Worker {
         }
     }
 
-    pub fn warm(&self) {
-        if self.standalone {
-            self.inbox.tell(Inbox::Warm);
-        }
-    }
-
     pub fn interlock(&self) -> Option<Interlock> {
         self.standalone.then(|| Interlock(self.inbox.clone()))
     }
@@ -199,9 +192,22 @@ impl Interlock {
         let (reply, result) = mpsc::channel();
         ensure!(self.0.tell(Inbox::Pause(reply)), "WLAN worker unavailable");
         let guard = Paused(Some(self.clone()));
-        result.recv_timeout(Duration::from_secs(90)).context("WLAN worker did not release the radio")??;
+        result.recv_timeout(Duration::from_secs(15)).context("WLAN worker did not release the radio")??;
         Ok(guard)
     }
+}
+
+/// Pause the standalone WLAN radio (if active) before a write/partition operation,
+/// logging elapsed time to `kmsg` for diagnostics when teardown actually ran.
+pub fn pause_for(interlock: Option<&Interlock>, op: &str) -> Result<Option<Paused>> {
+    let Some(lock) = interlock else { return Ok(None) };
+    let started = Instant::now();
+    let guard = lock.pause().with_context(|| format!("release WLAN resources before {op}"))?;
+    let elapsed = started.elapsed().as_millis();
+    if elapsed >= 5 {
+        let _ = skyward_sys::kmsg(&format!("{op}: WLAN paused in {elapsed} ms"));
+    }
+    Ok(Some(guard))
 }
 
 pub struct Paused(Option<Interlock>);
@@ -326,7 +332,6 @@ impl Station {
             }
             for message in asked.take() {
                 match message {
-                    Inbox::Warm => self.warm(),
                     Inbox::Telemetry(enabled) => {
                         self.telemetry = enabled;
                         if let Some(r) = &mut self.running && !enabled && r.counted.take().is_some() {
@@ -342,8 +347,12 @@ impl Station {
                                 .and(self.network.take());
                         }
                         self.pause_count += 1;
-                        self.off();
-                        let result = self.release_radio();
+                        let result = if self.running.is_none() && self.radio.is_none() && !self.owns_firmware_mount {
+                            Ok(())
+                        } else {
+                            self.off();
+                            self.release_radio()
+                        };
                         if result.is_ok() {
                             let _ = skyward_sys::kmsg("Raphael WLAN released for partition work");
                         }
@@ -351,14 +360,12 @@ impl Station {
                     }
                     Inbox::Resume => {
                         self.pause_count -= 1;
-                        if self.pause_count == 0 {
-                            if let Some(wanted) = self.wanted.clone() {
-                                self.on(wanted);
-                                if self.running.is_some() && let Some(network) = self.resume_network.take() {
-                                    self.connect(network, None);
-                                }
-                            } else {
-                                self.warm();
+                        if self.pause_count == 0
+                            && let Some(wanted) = self.wanted.clone()
+                        {
+                            self.on(wanted);
+                            if self.running.is_some() && let Some(network) = self.resume_network.take() {
+                                self.connect(network, None);
                             }
                         }
                     }
@@ -402,7 +409,7 @@ impl Station {
     fn next(&self) -> Option<Duration> {
         let now = Instant::now();
         let radio = self.radio.as_ref().or_else(|| self.running.as_ref().and_then(|r| r.radio.as_ref()))
-            .map(|_| Duration::from_secs(2));
+            .map(|_| if self.telemetry { Duration::from_secs(2) } else { Duration::from_secs(10) });
         let Some(r) = self.running.as_ref() else { return radio };
         let left = |at: Instant| at.saturating_duration_since(now);
         let poll = (self.telemetry && matches!(self.state.joined, Some(Joined { stage: Stage::Connected(_), .. }))).then(|| left(r.polled_at + POLL));
@@ -418,6 +425,9 @@ impl Station {
                 self.network = None;
                 self.resume_network = None;
                 self.off();
+                if let Err(e) = self.release_radio() {
+                    let _ = skyward_sys::kmsg(&format!("Raphael WLAN radio release failed: {e:#}"));
+                }
             }
             Command::Scan => {
                 if let Some(r) = &self.running {
@@ -481,19 +491,9 @@ impl Station {
             }
             Err(e) => {
                 let _ = skyward_sys::kmsg(&format!("the WLAN did not come up: {e:#}"));
+                let _ = self.release_radio();
                 self.state.power = Power::Failed(format!("{e:#}"));
             }
-        }
-    }
-
-    fn warm(&mut self) {
-        if self.pause_count != 0 || self.radio.is_some() {
-            return;
-        }
-        let started = Instant::now();
-        match self.prepare_radio() {
-            Ok(()) => { let _ = skyward_sys::kmsg(&format!("Raphael WLAN preheat ready in {} ms", started.elapsed().as_millis())); }
-            Err(error) => { let _ = skyward_sys::kmsg(&format!("Raphael WLAN preheat failed; enable can retry: {error:#}")); }
         }
     }
 
@@ -595,6 +595,7 @@ impl Station {
     fn lost(&mut self, e: anyhow::Error) {
         let _ = skyward_sys::kmsg(&format!("the WLAN went away: {e:#}"));
         self.off();
+        let _ = self.release_radio();
         self.state.power = Power::Failed(format!("{e:#}"));
     }
 
@@ -1083,7 +1084,7 @@ fn start_supplicant(cfg: &Config, libraries: Option<&Path>) -> Result<Child> {
             end(&mut child, None);
             bail!("wpa_supplicant opened no control socket in {} seconds", SOCKET_WAIT.as_secs());
         }
-        thread::sleep(Duration::from_millis(100));
+        thread::sleep(Duration::from_millis(25));
     }
     Ok(child)
 }
@@ -1097,7 +1098,7 @@ fn end(child: &mut Child, control: Option<&Control>) {
             if let Ok(Some(_)) = child.try_wait() {
                 return;
             }
-            thread::sleep(Duration::from_millis(50));
+            thread::sleep(Duration::from_millis(10));
         }
     }
     let _ = child.kill();

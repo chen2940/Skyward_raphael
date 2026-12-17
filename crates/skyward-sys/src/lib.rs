@@ -112,7 +112,7 @@ pub fn wait_prop(name: &str, value: &str, timeout: Duration) -> Result<()> {
         if Instant::now() >= until {
             bail!("{name} is {now:?} after {} ms, not {value:?}", timeout.as_millis());
         }
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 

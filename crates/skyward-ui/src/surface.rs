@@ -964,16 +964,28 @@ pub mod kms {
             let pitch = buffer::Buffer::pitch(&buf.db) as usize;
             let row = self.w as usize * 4;
             let dst = unsafe { std::slice::from_raw_parts_mut(buf.map, buf.len) };
-            for y in top..bottom {
-                let src = &canvas.data[y * row + left * 4..y * row + right * 4];
-                let out = &mut dst[y * pitch + left * 4..y * pitch + right * 4];
-                match order {
-                    Order::Rgba => out.copy_from_slice(src),
-                    Order::Bgra => {
-                        for (o, s) in out.as_chunks_mut::<4>().0.iter_mut().zip(src.as_chunks::<4>().0) {
-                            *o = [s[2], s[1], s[0], s[3]];
+            let rows = bottom.saturating_sub(top);
+            let span_bytes = right.saturating_sub(left) * 4;
+            if rows > 0 && span_bytes > 0 {
+                let src_data = &canvas.data;
+                let left_bytes = left * 4;
+                if matches!(order, Order::Rgba) && left == 0 && right == self.w as usize && pitch == row {
+                    crate::parallel::for_rows_mut(&mut dst[top * pitch..bottom * pitch], rows, pitch, 192, |dy, band| {
+                        let s0 = (top + dy) * row;
+                        band.copy_from_slice(&src_data[s0..s0 + band.len()]);
+                    });
+                } else {
+                    crate::parallel::for_rows_mut(&mut dst[top * pitch..bottom * pitch], rows, pitch, 192, |dy, band| {
+                        for (i, dst_line) in band.chunks_exact_mut(pitch).enumerate() {
+                            let y = top + dy + i;
+                            let src = &src_data[y * row + left_bytes..y * row + left_bytes + span_bytes];
+                            let out = &mut dst_line[left_bytes..left_bytes + span_bytes];
+                            match order {
+                                Order::Rgba => out.copy_from_slice(src),
+                                Order::Bgra => copy_rgba_to_bgra(out, src),
+                            }
                         }
-                    }
+                    });
                 }
             }
             let copied = start.elapsed();
@@ -1011,6 +1023,41 @@ pub mod kms {
             self.back = (self.back + 1) % self.bufs.len();
             Ok((copied, start.elapsed().saturating_sub(copied)))
         }
+    }
 
+    /// Copy RGBA8 pixels into a BGRA8 / XRGB8888 scanout buffer using
+    /// sequential 16-byte NEON stores on AArch64 so write-combining dumb
+    /// buffers flush whole bursts instead of 4-byte writes.
+    #[inline]
+    fn copy_rgba_to_bgra(out: &mut [u8], src: &[u8]) {
+        debug_assert_eq!(out.len(), src.len());
+        #[cfg(target_arch = "aarch64")]
+        let (out, src) = {
+            use std::arch::aarch64::*;
+            const IDX: [u8; 16] = [2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15];
+            let len64 = out.len() / 64 * 64;
+            let len16 = out.len() / 16 * 16;
+            unsafe {
+                let mask = vld1q_u8(IDX.as_ptr());
+                for i in (0..len64).step_by(64) {
+                    let s0 = vqtbl1q_u8(vld1q_u8(src.as_ptr().add(i)), mask);
+                    let s1 = vqtbl1q_u8(vld1q_u8(src.as_ptr().add(i + 16)), mask);
+                    let s2 = vqtbl1q_u8(vld1q_u8(src.as_ptr().add(i + 32)), mask);
+                    let s3 = vqtbl1q_u8(vld1q_u8(src.as_ptr().add(i + 48)), mask);
+                    vst1q_u8(out.as_mut_ptr().add(i), s0);
+                    vst1q_u8(out.as_mut_ptr().add(i + 16), s1);
+                    vst1q_u8(out.as_mut_ptr().add(i + 32), s2);
+                    vst1q_u8(out.as_mut_ptr().add(i + 48), s3);
+                }
+                for i in (len64..len16).step_by(16) {
+                    let s0 = vqtbl1q_u8(vld1q_u8(src.as_ptr().add(i)), mask);
+                    vst1q_u8(out.as_mut_ptr().add(i), s0);
+                }
+            }
+            (&mut out[len16..], &src[len16..])
+        };
+        for (o, s) in out.as_chunks_mut::<4>().0.iter_mut().zip(src.as_chunks::<4>().0) {
+            *o = [s[2], s[1], s[0], s[3]];
+        }
     }
 }

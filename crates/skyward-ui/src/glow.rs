@@ -234,10 +234,16 @@ pub fn sample(clock: &GlowClock, w: usize, h: usize, cell: usize, top: f32, bg: 
     });
     let (cols, rows) = (w / cell + 2, h / cell + 2);
     let bg = [bg.r as f32, bg.g as f32, bg.b as f32];
+    let min_by = discs.iter().map(|&(_, y, r)| y - r).fold(f32::INFINITY, f32::min);
     let mut rgb = vec![[0.0; 3]; cols * rows];
     for (j, line) in rgb.chunks_exact_mut(cols).enumerate() {
+        let v = 1.0 - ((j * cell) as f32 + 0.5) / h as f32;
+        if (v - (1.0 - top)) / top <= min_by {
+            line.fill(bg);
+            continue;
+        }
         for (i, px) in line.iter_mut().enumerate() {
-            let (u, v) = (((i * cell) as f32 + 0.5) / w as f32, 1.0 - ((j * cell) as f32 + 0.5) / h as f32);
+            let u = ((i * cell) as f32 + 0.5) / w as f32;
             let (c, a) = shade(g, &discs, &colors, t, u, v, top);
             *px = std::array::from_fn(|k| bg[k] + (c[k] * 255.0 * a + bg[k] * (1.0 - a) - bg[k]) * fade);
         }
@@ -274,10 +280,12 @@ fn shade(g: &Glow, discs: &[(f32, f32, f32); 4], colors: &[[f32; 4]; 4], t: f32,
     let mut c = [0.0f32; 3];
     let mut a = 0.0f32;
     for (i, &(x, y, r)) in discs.iter().enumerate() {
-        let d = (bx - x).hypot(by - y);
-        if d >= r {
+        let (dx, dy) = (bx - x, by - y);
+        let d2 = dx * dx + dy * dy;
+        if d2 >= r * r {
             continue;
         }
+        let d = d2.sqrt();
         let s = 1.0 - d / r;
         let k = s * s * (3.0 - 2.0 * s);
         let col = colors[i];
@@ -348,21 +356,24 @@ pub fn dither(x: usize, y: usize) -> f32 {
 }
 
 /// The field's dither over a whole screen, in sixteenths of a step,
-/// worked out once.
+/// worked out once (stored as two's-complement `i8` bits).
 pub struct Dither {
     w: usize,
-    steps: Vec<i8>,
+    steps: Vec<u8>,
 }
 
 impl Dither {
     /// Worked out a row at a time, many pixels at once.
     pub fn new(w: usize, h: usize) -> Dither {
-        let mut steps = vec![0i8; w * h];
-        for (y, row) in steps.chunks_exact_mut(w).enumerate() {
-            for (x, step) in row.iter_mut().enumerate() {
-                *step = (dither(x, y) * 16.0).round() as i8;
+        let mut steps = vec![0u8; w * h];
+        crate::parallel::for_rows_mut(&mut steps, h, w, 128, |y0, band| {
+            for (dy, row) in band.chunks_exact_mut(w).enumerate() {
+                let y = y0 + dy;
+                for (x, step) in row.iter_mut().enumerate() {
+                    *step = ((dither(x, y) * 16.0).round() as i8) as u8;
+                }
             }
-        }
+        });
         Dither { w, steps }
     }
 }
@@ -379,76 +390,143 @@ pub struct Layer<'a> {
 /// and lay `layer` over it.
 pub fn paint(out: &mut Canvas, field: &Field, fade: f32, layer: &Layer, dither: &Dither) {
     let w = out.w as usize;
+    let h = out.h as usize;
     assert_eq!(dither.w, w, "the dither was made for this screen");
     assert!(out.whole() && layer.canvas.whole(), "the field fills a whole screen under a whole page");
     let clear = [Run { x0: 0, x1: w as u16, cover: Cover::Clear }];
-    let mut start = vec![[0i32; 3]; field.cols - 1];
-    let mut step = vec![[0i32; 3]; field.cols - 1];
     // A dither value in sixteenths times this gives 16.16 fixed point.
     let shade = (fade * 4096.0).round() as i32;
-    for (y, row) in out.data.chunks_exact_mut(w * 4).enumerate() {
-        field.row(y, &mut start, &mut step);
-        let row = row.as_chunks_mut::<4>().0;
-        let noise = &dither.steps[y * w..(y + 1) * w];
-        let py = y as isize + layer.offset;
-        let inside = usize::try_from(py).ok().filter(|&p| p < layer.runs.len());
-        let runs: &[Run] = inside.map_or(&clear, |p| &layer.runs[p]);
-        let src = inside.map(|p| layer.canvas.data[p * w * 4..(p + 1) * w * 4].as_chunks::<4>().0);
-        for run in runs {
-            let (x0, x1) = (run.x0 as usize, run.x1 as usize);
-            let px = &mut row[x0..x1];
-            match (run.cover, src) {
-                (Cover::Solid, Some(src)) => px.copy_from_slice(&src[x0..x1]),
-                (Cover::Partial, Some(src)) => {
-                    field_span(px, &noise[x0..x1], x0, field.cell, &start, &step, shade);
-                    lay_span(px, &src[x0..x1]);
+    let stride = w * 4;
+    crate::parallel::for_rows_mut(&mut out.data, h, stride, 128, |y0, band| {
+        let mut start = vec![[0i32; 3]; field.cols - 1];
+        let mut step = vec![[0i32; 3]; field.cols - 1];
+        for (dy, row) in band.chunks_exact_mut(stride).enumerate() {
+            let y = y0 + dy;
+            field.row(y, &mut start, &mut step);
+            let row = row.as_chunks_mut::<4>().0;
+            let noise = &dither.steps[y * w..(y + 1) * w];
+            let py = y as isize + layer.offset;
+            let inside = usize::try_from(py).ok().filter(|&p| p < layer.runs.len());
+            let runs: &[Run] = inside.map_or(&clear, |p| &layer.runs[p]);
+            let src = inside.map(|p| layer.canvas.data[p * stride..(p + 1) * stride].as_chunks::<4>().0);
+            for run in runs {
+                let (x0, x1) = (run.x0 as usize, run.x1 as usize);
+                let px = &mut row[x0..x1];
+                match (run.cover, src) {
+                    (Cover::Solid, Some(src)) => px.copy_from_slice(&src[x0..x1]),
+                    (Cover::Partial, Some(src)) => {
+                        field_span(px, &noise[x0..x1], x0, field.cell, &start, &step, shade);
+                        lay_span(px, &src[x0..x1]);
+                    }
+                    _ => field_span(px, &noise[x0..x1], x0, field.cell, &start, &step, shade),
                 }
-                _ => field_span(px, &noise[x0..x1], x0, field.cell, &start, &step, shade),
             }
         }
-    }
+    });
 }
 
 /// With the field fully faded, keep the same card blending without
 /// sampling the field or running its interpolator on every pixel.
 pub fn paint_flat(out: &mut Canvas, bg: Rgba, layer: &Layer) {
     let w = out.w as usize;
+    let h = out.h as usize;
     assert!(out.whole() && layer.canvas.whole());
     let bg = [bg.r, bg.g, bg.b, 255];
-    for (y, row) in out.data.chunks_exact_mut(w * 4).enumerate() {
-        let row = row.as_chunks_mut::<4>().0;
-        let Some(p) = usize::try_from(y as isize + layer.offset).ok().filter(|&p| p < layer.runs.len()) else {
-            row.fill(bg);
-            continue;
-        };
-        let src = layer.canvas.data[p * w * 4..(p + 1) * w * 4].as_chunks::<4>().0;
-        for run in &layer.runs[p] {
-            let (x0, x1) = (run.x0 as usize, run.x1 as usize);
-            let px = &mut row[x0..x1];
-            match run.cover {
-                Cover::Solid => px.copy_from_slice(&src[x0..x1]),
-                Cover::Clear => px.fill(bg),
-                Cover::Partial => {
-                    px.fill(bg);
-                    lay_span(px, &src[x0..x1]);
+    let stride = w * 4;
+    crate::parallel::for_rows_mut(&mut out.data, h, stride, 128, |y0, band| {
+        for (dy, row) in band.chunks_exact_mut(stride).enumerate() {
+            let y = y0 + dy;
+            let row = row.as_chunks_mut::<4>().0;
+            let Some(p) = usize::try_from(y as isize + layer.offset).ok().filter(|&p| p < layer.runs.len()) else {
+                row.fill(bg);
+                continue;
+            };
+            let src = layer.canvas.data[p * stride..(p + 1) * stride].as_chunks::<4>().0;
+            for run in &layer.runs[p] {
+                let (x0, x1) = (run.x0 as usize, run.x1 as usize);
+                let px = &mut row[x0..x1];
+                match run.cover {
+                    Cover::Solid => px.copy_from_slice(&src[x0..x1]),
+                    Cover::Clear => px.fill(bg),
+                    Cover::Partial => {
+                        px.fill(bg);
+                        lay_span(px, &src[x0..x1]);
+                    }
                 }
             }
         }
-    }
+    });
 }
 
 /// Pixels from column `x0` of a grid row laid out by [`Field::row`], one
 /// per entry of `px`, dithered by `noise` at `shade`. Each cell's loop is
-/// straight enough for the compiler to run on vector registers.
-fn field_span(px: &mut [[u8; 4]], noise: &[i8], x0: usize, cell: usize, start: &[[i32; 3]], step: &[[i32; 3]], shade: i32) {
+/// vectorized on AArch64 NEON.
+fn field_span(px: &mut [[u8; 4]], noise: &[u8], x0: usize, cell: usize, start: &[[i32; 3]], step: &[[i32; 3]], shade: i32) {
     let x1 = x0 + px.len();
     let mut x = x0;
     while x < x1 {
         let i = (x / cell).min(start.len() - 1);
         let end = if i + 1 == start.len() { x1 } else { ((i + 1) * cell).min(x1) };
         let (s, st, from) = (start[i], step[i], (x - i * cell) as i32);
-        for (j, (p, &d)) in px[x - x0..end - x0].iter_mut().zip(&noise[x - x0..end - x0]).enumerate() {
-            let (k, d) = (from + j as i32, d as i32 * shade);
+        let px_cell = &mut px[x - x0..end - x0];
+        let noise_cell = &noise[x - x0..end - x0];
+        #[cfg(target_arch = "aarch64")]
+        let (px_cell, noise_cell, from) = {
+            use std::arch::aarch64::*;
+            let count = px_cell.len() / 8 * 8;
+            if count > 0 {
+                unsafe {
+                    let v_shade = vdupq_n_s32(shade);
+                    let opaque = vdup_n_u8(255);
+                    let init = |s0: i32, st0: i32| -> (int32x4_t, int32x4_t) {
+                        let base = s0.wrapping_add(st0.wrapping_mul(from));
+                        let lo = [
+                            base,
+                            base.wrapping_add(st0),
+                            base.wrapping_add(st0.wrapping_mul(2)),
+                            base.wrapping_add(st0.wrapping_mul(3)),
+                        ];
+                        let hi = [
+                            base.wrapping_add(st0.wrapping_mul(4)),
+                            base.wrapping_add(st0.wrapping_mul(5)),
+                            base.wrapping_add(st0.wrapping_mul(6)),
+                            base.wrapping_add(st0.wrapping_mul(7)),
+                        ];
+                        (vld1q_s32(lo.as_ptr()), vld1q_s32(hi.as_ptr()))
+                    };
+                    let (mut r_lo, mut r_hi) = init(s[0], st[0]);
+                    let (mut g_lo, mut g_hi) = init(s[1], st[1]);
+                    let (mut b_lo, mut b_hi) = init(s[2], st[2]);
+                    let dr = vdupq_n_s32(st[0].wrapping_mul(8));
+                    let dg = vdupq_n_s32(st[1].wrapping_mul(8));
+                    let db = vdupq_n_s32(st[2].wrapping_mul(8));
+                    let pack = |lo: int32x4_t, hi: int32x4_t, d_lo: int32x4_t, d_hi: int32x4_t| -> uint8x8_t {
+                        let a = vqmovun_s32(vshrq_n_s32::<16>(vaddq_s32(lo, d_lo)));
+                        let b = vqmovun_s32(vshrq_n_s32::<16>(vaddq_s32(hi, d_hi)));
+                        vqmovn_u16(vcombine_u16(a, b))
+                    };
+                    for j in (0..count).step_by(8) {
+                        let n8 = vreinterpret_s8_u8(vld1_u8(noise_cell.as_ptr().add(j)));
+                        let n16 = vmovl_s8(n8);
+                        let d_lo = vmulq_s32(vmovl_s16(vget_low_s16(n16)), v_shade);
+                        let d_hi = vmulq_s32(vmovl_high_s16(n16), v_shade);
+                        let r = pack(r_lo, r_hi, d_lo, d_hi);
+                        let g = pack(g_lo, g_hi, d_lo, d_hi);
+                        let b = pack(b_lo, b_hi, d_lo, d_hi);
+                        vst4_u8(px_cell.as_mut_ptr().add(j).cast(), uint8x8x4_t(r, g, b, opaque));
+                        r_lo = vaddq_s32(r_lo, dr);
+                        r_hi = vaddq_s32(r_hi, dr);
+                        g_lo = vaddq_s32(g_lo, dg);
+                        g_hi = vaddq_s32(g_hi, dg);
+                        b_lo = vaddq_s32(b_lo, db);
+                        b_hi = vaddq_s32(b_hi, db);
+                    }
+                }
+            }
+            (&mut px_cell[count..], &noise_cell[count..], from + count as i32)
+        };
+        for (j, (p, &d)) in px_cell.iter_mut().zip(noise_cell).enumerate() {
+            let (k, d) = (from + j as i32, (d as i8) as i32 * shade);
             *p = [
                 ((s[0] + st[0] * k + d) >> 16).clamp(0, 255) as u8,
                 ((s[1] + st[1] * k + d) >> 16).clamp(0, 255) as u8,
@@ -468,18 +546,64 @@ pub fn paint_band(out: &mut Canvas, field: &Field, top: usize, dither: &Dither) 
     assert_eq!(dither.w, w, "the dither was made for this screen");
     assert!(out.whole(), "the field fills whole rows of a whole screen");
     let bottom = (top + (field.rows - 1) * field.cell).min(out.h as usize);
-    let mut start = vec![[0i32; 3]; field.cols - 1];
-    let mut step = vec![[0i32; 3]; field.cols - 1];
-    for y in top..bottom {
-        field.row(y - top, &mut start, &mut step);
-        let row = out.data[y * w * 4..(y + 1) * w * 4].as_chunks_mut::<4>().0;
-        field_span(row, &dither.steps[y * w..(y + 1) * w], 0, field.cell, &start, &step, 4096);
+    if top >= bottom {
+        return;
     }
+    let stride = w * 4;
+    let dst = &mut out.data[top * stride..bottom * stride];
+    crate::parallel::for_rows_mut(dst, bottom - top, stride, 128, |offset, band| {
+        let mut start = vec![[0i32; 3]; field.cols - 1];
+        let mut step = vec![[0i32; 3]; field.cols - 1];
+        for (dy, row) in band.chunks_exact_mut(stride).enumerate() {
+            let y = top + offset + dy;
+            field.row(offset + dy, &mut start, &mut step);
+            let row = row.as_chunks_mut::<4>().0;
+            field_span(row, &dither.steps[y * w..(y + 1) * w], 0, field.cell, &start, &step, 4096);
+        }
+    });
 }
 
 /// Lay straight-alpha pixels `src` over opaque pixels `dst`.
 fn lay_span(dst: &mut [[u8; 4]], src: &[[u8; 4]]) {
+    #[cfg(target_arch = "aarch64")]
+    let (dst, src) = {
+        use std::arch::aarch64::*;
+        let count = dst.len() / 16 * 16;
+        unsafe {
+            let opaque = vdupq_n_u8(255);
+            let c256 = vdupq_n_u16(256);
+            let c128 = vdupq_n_u16(128);
+            for i in (0..count).step_by(16) {
+                let s = vld4q_u8(src.as_ptr().add(i).cast());
+                if vmaxvq_u8(s.3) == 0 {
+                    continue;
+                }
+                let d_ptr = dst.as_mut_ptr().add(i).cast();
+                if vminvq_u8(s.3) == 255 {
+                    vst4q_u8(d_ptr, uint8x16x4_t(s.0, s.1, s.2, opaque));
+                    continue;
+                }
+                let d = vld4q_u8(d_ptr);
+                let a_lo = vmovl_u8(vget_low_u8(s.3));
+                let a_hi = vmovl_high_u8(s.3);
+                let a_lo = vaddq_u16(a_lo, vshrq_n_u16::<7>(a_lo));
+                let a_hi = vaddq_u16(a_hi, vshrq_n_u16::<7>(a_hi));
+                let inv_lo = vsubq_u16(c256, a_lo);
+                let inv_hi = vsubq_u16(c256, a_hi);
+                let mix = |sc, dc| {
+                    let lo = vmlaq_u16(vmlaq_u16(c128, vmovl_u8(vget_low_u8(sc)), a_lo), vmovl_u8(vget_low_u8(dc)), inv_lo);
+                    let hi = vmlaq_u16(vmlaq_u16(c128, vmovl_high_u8(sc), a_hi), vmovl_high_u8(dc), inv_hi);
+                    vcombine_u8(vshrn_n_u16::<8>(lo), vshrn_n_u16::<8>(hi))
+                };
+                vst4q_u8(d_ptr, uint8x16x4_t(mix(s.0, d.0), mix(s.1, d.1), mix(s.2, d.2), opaque));
+            }
+        }
+        (&mut dst[count..], &src[count..])
+    };
     for (p, s) in dst.iter_mut().zip(src) {
+        if s[3] == 0 {
+            continue;
+        }
         let a = s[3] as u32 + (s[3] as u32 >> 7);
         for k in 0..3 {
             p[k] = ((s[k] as u32 * a + p[k] as u32 * (256 - a) + 128) >> 8) as u8;
@@ -519,6 +643,9 @@ pub fn ink_wordmark(out: &mut Canvas, field: &Field, look: &Ink, sprite: &Sprite
         inks.row(y - j0 * cell, &mut start, &mut step);
         field_span(&mut colors, &dither.steps[y * w + x0..y * w + x1], x0 - i0 * cell, cell, &start, &step, shade);
         for ((p, c), &v) in row.as_chunks_mut::<4>().0[x0..x1].iter_mut().zip(colors.iter()).zip(cov.iter()) {
+            if v == 0 {
+                continue;
+            }
             let k = ((v as u32 + (v as u32 >> 7)) * strength) >> 8;
             for ch in 0..3 {
                 p[ch] = ((c[ch] as u32 * k + p[ch] as u32 * (256 - k) + 128) >> 8) as u8;

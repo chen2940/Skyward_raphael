@@ -8,31 +8,7 @@ use std::path::Path;
 type Hash = [u8; 32];
 
 fn kernel_markers(boot: &mut (impl Read + Seek), len: u64) -> Result<Vec<bool>> {
-    const KERNEL_OFFSET: u64 = 4096;
-    const RAW_WRAPPER: &[u8; 16] = b"UNCOMPRESSED_IMG";
-
-    boot.seek(SeekFrom::Start(KERNEL_OFFSET))?;
-    let mut prefix = [0; RAW_WRAPPER.len()];
-    (&mut *boot).take(len).read_exact(&mut prefix)?;
-    let mut bytes: Box<dyn Read> = if &prefix == RAW_WRAPPER {
-        // Raphael stores a little-endian Image length before the raw ARM64
-        // Image; appended DTBs are counted only in the Boot header's length.
-        let mut size = [0; 4];
-        let mut payload = boot.take(len - prefix.len() as u64);
-        payload.read_exact(&mut size)?;
-        let size = u64::from(u32::from_le_bytes(size));
-        ensure!((64..=payload.limit()).contains(&size), "invalid wrapped ARM64 kernel size");
-        Box::new(payload.take(size))
-    } else {
-        boot.seek(SeekFrom::Start(KERNEL_OFFSET))?;
-        let kernel = boot.take(len);
-        if prefix.starts_with(&[0x1f, 0x8b]) {
-            // A Raphael gzip member can be followed by uncompressed device trees.
-            Box::new(flate2::read::GzDecoder::new(kernel))
-        } else {
-            Box::new(kernel)
-        }
-    };
+    let mut bytes = super::open_kernel_reader(boot, len)?;
     let mut header = [0; 64];
     bytes.read_exact(&mut header)?;
     ensure!(&header[56..60] == b"ARM\x64", "not a supported ARM64 Android kernel");
@@ -133,7 +109,7 @@ fn write_checked(
 #[cfg(target_os = "android")]
 mod device {
     use super::super::{
-        Event, RootTarget, inspect,
+        Event, KernelSuStatus, MagiskStatus, RootTarget, inspect, inspect_status,
     };
     use super::*;
     use anyhow::Context;
@@ -143,7 +119,7 @@ mod device {
     use std::time::{Duration, Instant};
 
     const BOOT_SIZE: u64 = 128 << 20;
-    type End = Result<RootTarget, (anyhow::Error, bool)>;
+    type End = Result<(RootTarget, MagiskStatus), (anyhow::Error, bool)>;
     const STOCK: RootTarget = RootTarget::Android {
         ksu_ramdisk: false,
         ksu_kernel: false,
@@ -174,15 +150,12 @@ mod device {
 
     fn unpack_apk(apk: File, directory: &Path) -> Result<()> {
         let mut zip = zip::ZipArchive::new(apk)?;
-        for (entry, name) in [
-            ("assets/boot_patch.sh", "boot_patch.sh"),
-            ("lib/arm64-v8a/libbusybox.so", "busybox"),
-            ("lib/arm64-v8a/libmagiskboot.so", "magiskboot"),
-            ("lib/arm64-v8a/libmagiskinit.so", "magiskinit"),
-            ("lib/arm64-v8a/libmagisk.so", "magisk"),
-            ("lib/arm64-v8a/libinit-ld.so", "init-ld"),
-        ] {
-            let mut item = zip.by_name(entry).with_context(|| format!("open Magisk component {entry}"))?;
+        let extract = |zip: &mut zip::ZipArchive<File>, entry: &str, name: &str, required: bool| -> Result<bool> {
+            let mut item = match zip.by_name(entry) {
+                Ok(item) => item,
+                Err(zip::result::ZipError::FileNotFound) if !required => return Ok(false),
+                Err(err) => return Err(err).with_context(|| format!("open Magisk component {entry}")),
+            };
             ensure!(
                 item.is_file() && (1..=8 << 20).contains(&item.size()),
                 "invalid Magisk component {entry}"
@@ -197,7 +170,24 @@ mod device {
                 io::copy(&mut item, &mut file)? == expected,
                 "truncated Magisk component {entry}"
             );
+            Ok(true)
+        };
+        for (entry, name) in [
+            ("assets/boot_patch.sh", "boot_patch.sh"),
+            ("lib/arm64-v8a/libbusybox.so", "busybox"),
+            ("lib/arm64-v8a/libmagiskboot.so", "magiskboot"),
+            ("lib/arm64-v8a/libmagiskinit.so", "magiskinit"),
+            ("lib/arm64-v8a/libinit-ld.so", "init-ld"),
+        ] {
+            extract(&mut zip, entry, name, true)?;
         }
+        // Magisk v29+ ships unified libmagisk.so; earlier releases shipped libmagisk64.so (+ libmagisk32.so).
+        let has_unified = extract(&mut zip, "lib/arm64-v8a/libmagisk.so", "magisk", false)?;
+        if !has_unified {
+            extract(&mut zip, "lib/arm64-v8a/libmagisk64.so", "magisk64", true)?;
+            extract(&mut zip, "lib/armeabi-v7a/libmagisk32.so", "magisk32", false)?;
+        }
+        extract(&mut zip, "assets/stub.apk", "stub.apk", false)?;
         Ok(())
     }
 
@@ -276,8 +266,11 @@ mod device {
 
     fn run_patcher(dir: &Path, executables: &Path, legacy: bool) -> Result<()> {
         // Source only the image patcher, without the installer's mount/flash/migration hooks.
-        for name in ["boot_patch.sh", "magiskboot", "magiskinit", "magisk", "init-ld"] {
-            symlink(executables.join(name), dir.join(name))?;
+        for name in ["boot_patch.sh", "magiskboot", "magiskinit", "magisk", "magisk64", "magisk32", "init-ld", "stub.apk"] {
+            let src = executables.join(name);
+            if src.exists() {
+                symlink(src, dir.join(name))?;
+            }
         }
         let mut log = tempfile::tempfile_in(dir)?;
         let mut child = Command::new(executables.join("busybox")).args([
@@ -362,8 +355,9 @@ mod device {
                 stat.is_file() && stat.nlink() == 1 && (4096..=BOOT_SIZE).contains(&stat.len()),
                 "invalid Magisk output size"
             );
+            let mut patched_status = MagiskStatus::default();
             ensure!(
-                inspect(&mut new)? == MAGISK,
+                inspect_status(&mut new, &mut patched_status, &mut KernelSuStatus::default())? == MAGISK,
                 "Magisk output did not pass Android Boot verification"
             );
             let (len, ramdisk) = header(&mut new)?;
@@ -408,13 +402,14 @@ mod device {
                 saved,
                 old_hash,
                 patched,
+                patched_status,
                 work,
             ))
         };
-        let (mut live, new, original, old_hash, patched, _work) =
+        let (mut live, new, original, old_hash, patched, patched_status, _work) =
             prepare().map_err(|e| (e, false))?;
         write_checked(&mut live, BOOT_SIZE, new, old_hash, patched, original)?;
-        Ok(MAGISK)
+        Ok((MAGISK, patched_status))
     }
 
     fn restore() -> End {
@@ -425,8 +420,9 @@ mod device {
             let dtbo_hash = dtbo()?;
             let (mut original, original_hash) = available(&root, &mut live)?;
             original.rewind()?;
+            let mut restored_status = MagiskStatus::default();
             ensure!(
-                inspect(&mut original)? == STOCK,
+                inspect_status(&mut original, &mut restored_status, &mut KernelSuStatus::default())? == STOCK,
                 "rollback image is not unrooted Android Boot"
             );
             original.rewind()?;
@@ -438,9 +434,9 @@ mod device {
                 dtbo()? == dtbo_hash && crate::raphael_layout::battery_ready()?,
                 "DTBO changed or battery is below 40%"
             );
-            Ok((live, original, previous, patched, original_hash, folder))
+            Ok((live, original, previous, patched, original_hash, restored_status, folder))
         };
-        let (mut live, original, previous, patched, original_hash, _folder) =
+        let (mut live, original, previous, patched, original_hash, restored_status, _folder) =
             prepare().map_err(|e| (e, false))?;
         write_checked(
             &mut live,
@@ -450,7 +446,7 @@ mod device {
             original_hash,
             previous,
         )?;
-        Ok(STOCK)
+        Ok((STOCK, restored_status))
     }
 
     pub fn start(

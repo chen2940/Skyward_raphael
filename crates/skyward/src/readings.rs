@@ -22,9 +22,15 @@ pub enum Reading {
     All(Box<Result<DeviceInfo>>, Instant),
 }
 
+enum Ask {
+    Now,
+    Active(bool),
+}
+
 pub struct Readings {
     taken: Told<Reading>,
-    asks: Sender<()>,
+    asks: Sender<Ask>,
+    active: bool,
 }
 
 impl Readings {
@@ -32,21 +38,47 @@ impl Readings {
     /// second from now. The thread ends once the screen lets them go.
     pub fn start(cfg: &DeviceConfig) -> Result<Readings> {
         let (tell, taken) = worker::telling().context("make the readings' wake pipe")?;
-        let (asks, asked) = mpsc::channel::<()>();
+        let (asks, asked) = mpsc::channel::<Ask>();
         let cfg = cfg.clone();
         thread::Builder::new()
             .name("readings".into())
             .spawn(move || {
                 let mut ticks = 0u32;
+                let mut active = true;
                 loop {
-                    let at_once = match asked.recv_timeout(BATTERY_EVERY) {
-                        Ok(()) => {
-                            while asked.try_recv().is_ok() {}
-                            true
+                    let mut at_once = false;
+                    let first = if active {
+                        match asked.recv_timeout(BATTERY_EVERY) {
+                            Ok(msg) => Some(msg),
+                            Err(RecvTimeoutError::Timeout) => None,
+                            Err(RecvTimeoutError::Disconnected) => return,
                         }
-                        Err(RecvTimeoutError::Timeout) => false,
-                        Err(RecvTimeoutError::Disconnected) => return,
+                    } else {
+                        match asked.recv() {
+                            Ok(msg) => Some(msg),
+                            Err(_) => return,
+                        }
                     };
+                    let mut handle = |msg: Ask| {
+                        match msg {
+                            Ask::Now => at_once = true,
+                            Ask::Active(on) => {
+                                if on && !active {
+                                    at_once = true;
+                                }
+                                active = on;
+                            }
+                        }
+                    };
+                    if let Some(msg) = first {
+                        handle(msg);
+                        while let Ok(msg) = asked.try_recv() {
+                            handle(msg);
+                        }
+                        if !at_once {
+                            continue;
+                        }
+                    }
                     if !at_once {
                         ticks += 1;
                     }
@@ -62,7 +94,7 @@ impl Readings {
                 }
             })
             .context("start the readings thread")?;
-        Ok(Readings { taken, asks })
+        Ok(Readings { taken, asks, active: true })
     }
 
     /// Readable while readings wait.
@@ -72,7 +104,16 @@ impl Readings {
 
     /// Read the battery at once.
     pub fn ask(&self) {
-        self.asks.send(()).expect("the readings thread runs while its readings are taken");
+        self.asks.send(Ask::Now).expect("the readings thread runs while its readings are taken");
+    }
+
+    /// Pause periodic polling while the screen is off, keeping immediate
+    /// event-driven reads active.
+    pub fn set_active(&mut self, active: bool) {
+        if self.active != active {
+            self.active = active;
+            self.asks.send(Ask::Active(active)).expect("the readings thread runs while its readings are taken");
+        }
     }
 
     /// The readings taken since the last call.

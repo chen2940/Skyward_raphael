@@ -677,15 +677,31 @@ mod tests {
     }
 
     #[test]
-    fn the_install_page_has_a_persistent_signature_switch() {
+    fn the_settings_page_has_persistent_install_switches() {
         let (f, i) = (fonts(), info());
-        let mut app = opened(Screen::Install, &f, &i);
-        assert!(!app.state.check_signature);
-        assert!(app.frame(&f, &i).hits.iter().any(|h| h.action == Action::Toggle(Switch::Signature)));
+        let mut app = opened(Screen::Settings, &f, &i);
+        assert!(!app.state.check_signature && !app.state.verify_install && !app.state.allow_low_battery);
+        assert!(tap(&mut app, &f, &i, Action::Open(Screen::InstallSettings)).is_empty());
+        assert_eq!(app.screen(), Screen::InstallSettings);
+        let hits = &app.frame(&f, &i).hits;
+        assert!(hits.iter().any(|h| h.action == Action::Toggle(Switch::Signature)));
+        assert!(hits.iter().any(|h| h.action == Action::Toggle(Switch::VerifyInstall)));
+        assert!(hits.iter().any(|h| h.action == Action::Toggle(Switch::AllowLowBattery)));
+
         tap(&mut app, &f, &i, Action::Toggle(Switch::Signature));
         assert!(app.state.check_signature && app.settings().install.check_signature);
         tap(&mut app, &f, &i, Action::Toggle(Switch::Signature));
         assert!(!app.settings().install.check_signature);
+
+        tap(&mut app, &f, &i, Action::Toggle(Switch::VerifyInstall));
+        assert!(app.state.verify_install && app.settings().install.verify_install);
+        tap(&mut app, &f, &i, Action::Toggle(Switch::VerifyInstall));
+        assert!(!app.settings().install.verify_install);
+
+        tap(&mut app, &f, &i, Action::Toggle(Switch::AllowLowBattery));
+        assert!(app.state.allow_low_battery && app.settings().install.allow_low_battery);
+        tap(&mut app, &f, &i, Action::Toggle(Switch::AllowLowBattery));
+        assert!(!app.settings().install.allow_low_battery);
     }
 
     #[test]

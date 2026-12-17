@@ -75,7 +75,7 @@ pub trait Source {
 
 /// The computer, sending the package with `adb sideload`.
 impl<L: Link> Source for Connection<L> {
-    fn sequential_window(&self) -> u32 { 256 * 1024 }
+    fn sequential_window(&self) -> u32 { READ_BATCH }
 
     fn read_block(&mut self, index: u64, out: &mut [u8]) -> Result<(), String> {
         self.read_blocks(index, out.len(), out)
@@ -117,6 +117,8 @@ impl LocalFile {
 }
 
 impl Source for LocalFile {
+    fn sequential_window(&self) -> u32 { READ_BATCH }
+
     fn read_block(&mut self, index: u64, out: &mut [u8]) -> Result<(), String> {
         self.file.read_exact_at(out, index * self.block_size).map_err(|e| e.to_string())
     }
@@ -194,7 +196,9 @@ impl Followed {
 /// The filesystem's state: the package's blocks as served so far.
 pub struct Server {
     offer: Offer,
-    /// Each block's hash from the first time it was read.
+    /// When true, each block's SHA-256 is recorded on first read and checked on refetch.
+    verify_blocks: bool,
+    /// Each block's hash from the first time it was read (empty when `!verify_blocks`).
     hashes: Vec<Option<[u8; 32]>>,
     /// The half-open range of checked blocks currently stored in `batch`.
     current: Option<std::ops::Range<u64>>,
@@ -206,9 +210,14 @@ pub struct Server {
 
 impl Server {
     pub fn new(offer: Offer) -> Server {
+        Server::with_verify(offer, true)
+    }
+
+    pub fn with_verify(offer: Offer, verify_blocks: bool) -> Server {
         Server {
             offer,
-            hashes: vec![None; offer.blocks() as usize],
+            verify_blocks,
+            hashes: if verify_blocks { vec![None; offer.blocks() as usize] } else { Vec::new() },
             current: None,
             batch: Vec::new(),
             fault: None,
@@ -373,13 +382,15 @@ impl Server {
         self.batch.resize(count as usize * block_size, 0);
         self.batch[len..].fill(0);
         source.read_blocks(index, block_size, &mut self.batch[..len]).map_err(Fault::Transfer)?;
-        for (n, block) in self.batch.chunks_exact(block_size).enumerate() {
-            let hash: [u8; 32] = Sha256::digest(block).into();
-            let seen = &mut self.hashes[index as usize + n];
-            if seen.is_some_and(|h| h != hash) {
-                return Err(Fault::Changed(index + n as u64));
+        if self.verify_blocks {
+            for (n, block) in self.batch.chunks_exact(block_size).enumerate() {
+                let hash: [u8; 32] = Sha256::digest(block).into();
+                let seen = &mut self.hashes[index as usize + n];
+                if seen.is_some_and(|h| h != hash) {
+                    return Err(Fault::Changed(index + n as u64));
+                }
+                *seen = Some(hash);
             }
-            *seen = Some(hash);
         }
         self.current = Some(index..index + count);
         Ok(())
@@ -467,9 +478,14 @@ mod device {
     }
 
     impl Mounted {
-        /// Serve the package from `source`.
+        /// Serve the package from `source` with per-block SHA-256 verification.
         pub fn serve<S: Source + Send + 'static>(self, source: S) -> Mount<S> {
-            let mut server = Server::new(self.offer);
+            self.serve_with_verify(source, true)
+        }
+
+        /// Serve the package from `source`, optionally verifying refetched blocks.
+        pub fn serve_with_verify<S: Source + Send + 'static>(self, source: S, verify_blocks: bool) -> Mount<S> {
+            let mut server = Server::with_verify(self.offer, verify_blocks);
             let followed = server.followed();
             let thread = thread::Builder::new()
                 .name("sideload-fuse".into())
@@ -937,5 +953,17 @@ mod tests {
         let size = 100 << 30;
         let offer = Offer { size, block_size: file_block(size) };
         assert!(offer.check().is_ok());
+    }
+
+    #[test]
+    fn unverified_server_reads_blocks_without_allocating_hashes() {
+        let (pkg, fetches) = (package(), Cell::new(0));
+        let mut server = Server::with_verify(Offer { size: pkg.len() as u64, block_size: 4096 }, false);
+        assert!(server.hashes.is_empty());
+        let mut fetch = fetch_from(&pkg, &fetches);
+        let (h, body) = split(server.handle(&read_request(0, pkg.len() as u32), &mut fetch).unwrap());
+        assert_eq!(h.error, 0);
+        assert_eq!(body, pkg);
+        assert!(server.fault().is_none());
     }
 }

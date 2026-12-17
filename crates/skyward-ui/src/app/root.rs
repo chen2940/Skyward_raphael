@@ -28,6 +28,7 @@ pub struct RootModule {
     pub pending_removal: bool,
     pub invalid_markers: bool,
     pub staged: bool,
+    pub skip_mount: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,15 +54,20 @@ pub struct RootState {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct KernelSuStatus {
+    pub boot_ramdisk: Option<bool>,
+    pub kernel_version: Option<String>,
     pub module_version: Option<String>,
+    pub ksud_present: Option<bool>,
     pub managers: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MagiskStatus {
     pub boot_ramdisk: Option<bool>,
-    pub patch_version: Option<&'static str>,
+    pub patch_version: Option<String>,
     pub zygisk: ZygiskSetting,
+    pub denylist: ZygiskSetting,
+    pub managers: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -75,6 +81,29 @@ pub enum ZygiskSetting {
 
 impl RootState {
     pub fn android(&self) -> bool { matches!(self.target, RootTarget::Android { .. }) }
+
+    pub fn provider_detected(&self, provider: RootProvider) -> bool {
+        match (self.target, provider) {
+            (RootTarget::Android { magisk, .. }, RootProvider::Magisk) => magisk,
+            (RootTarget::Android { ksu_ramdisk, ksu_kernel, .. }, RootProvider::KernelSu) => ksu_ramdisk || ksu_kernel,
+            _ => false,
+        }
+    }
+
+    pub fn kernelsu_core_version(&self) -> Option<String> {
+        let (built_in, lkm) = match self.target {
+            RootTarget::Android { ksu_ramdisk, ksu_kernel, .. } => (ksu_kernel, ksu_ramdisk),
+            _ => return None,
+        };
+        let k = self.kernelsu.kernel_version.as_deref().filter(|_| built_in);
+        let m = self.kernelsu.module_version.as_deref().filter(|_| lkm);
+        match (k, m) {
+            (Some(k), Some(m)) if k != m => Some(format!("{k} / {m}")),
+            (Some(k), _) => Some(k.to_owned()),
+            (None, Some(m)) => Some(m.to_owned()),
+            (None, None) => None,
+        }
+    }
 }
 
 impl State {
@@ -173,7 +202,7 @@ mod tests {
             id: "sample".into(), title: "Stateful module".into(),
             version: "v2.1".into(), author: "Test author".into(),
             description: "Status=running and this text is not limited to one screen. ".repeat(220),
-            disabled: false, pending_removal: false, invalid_markers: false, staged: false,
+            disabled: false, pending_removal: false, invalid_markers: false, staged: false, skip_mount: false,
         }]);
         app.refresh();
         assert_eq!(app.frame(&f, &i).button, Some((widgets::Glyph::Refresh, Action::ReadRootModules)));
@@ -210,5 +239,37 @@ mod tests {
         assert_eq!(tap(&mut app, &f, &i, Action::CancelRootModuleRemoval), vec![Effect::ChangeRootModule {
             id: "sample".into(), action: ModuleAction::CancelRemoval,
         }]);
+    }
+
+    #[test]
+    fn provider_pages_share_unified_layout_and_refresh_action() {
+        let (f, i) = (fonts(), info());
+        let mut app = App::new(Screen::Root, W, H, PPD);
+        app.state.raphael_boot_switch = true;
+        app.state.data = Data::Open;
+        app.state.root.target = RootTarget::Android { ksu_ramdisk: false, ksu_kernel: true, magisk: false };
+        app.state.root.kernelsu.boot_ramdisk = Some(false);
+        app.state.root.kernelsu.kernel_version = Some("32767".into());
+        app.state.root.kernelsu.ksud_present = Some(true);
+        app.state.root.kernelsu.managers = vec!["SukiSU Nova 3.0.0".into()];
+        app.refresh();
+        assert_eq!(app.frame(&f, &i).button, Some((widgets::Glyph::Refresh, Action::ReadRoot)));
+        assert_eq!(tap_button(&mut app, &f, &i, 0), vec![Effect::ReadRoot]);
+
+        // Open KernelSU provider page and verify unified refresh button
+        assert!(tap(&mut app, &f, &i, Action::Open(Screen::RootProvider(RootProvider::KernelSu))).is_empty());
+        assert_eq!(app.screen(), Screen::RootProvider(RootProvider::KernelSu));
+        assert_eq!(app.frame(&f, &i).button, Some((widgets::Glyph::Refresh, Action::ReadRoot)));
+        assert_eq!(app.state.root.kernelsu_core_version().as_deref(), Some("32767"));
+
+        // Switch to Magisk provider page when stock Android Boot is detected
+        app.state.root.target = RootTarget::Android { ksu_ramdisk: false, ksu_kernel: false, magisk: false };
+        app.state.root.magisk.boot_ramdisk = Some(true);
+        app.state.root.magisk.managers = vec!["Magisk 31.1".into()];
+        let mut magisk_app = App::new(Screen::RootProvider(RootProvider::Magisk), W, H, PPD);
+        magisk_app.state = app.state.clone();
+        magisk_app.refresh();
+        assert_eq!(magisk_app.frame(&f, &i).button, Some((widgets::Glyph::Refresh, Action::ReadRoot)));
+        assert!(magisk_app.frame(&f, &i).hits.iter().any(|h| h.action == Action::Confirm(Confirm::PatchBoot)));
     }
 }

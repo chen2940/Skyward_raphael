@@ -13,12 +13,11 @@ Use Ubuntu or WSL on x86-64, with the Rust toolchain pinned by the repository, A
 ```bash
 cargo test --locked --workspace
 
-# Choose an unused test number above devices/local/raphael-ota-build.
 export SKYWARD_RAPHAEL_BUILD=test999
-bash scripts/build-raphael-release.sh /path/to/skyward-test156.img target/raphael-test999
+bash scripts/build-raphael-release.sh /path/to/base-recovery.img target/raphael-test999
 bash scripts/package-raphael-dynamic.sh target/raphael-test999
 ```
 
-`test999` 仅为命令示例，不表示可用编号。输出目录在构建前必须不存在。成功后，目录内包含 `recovery.img`、镜像校验文件和包含单个镜像的 ZIP。正式包使用 `r<正整数>`，由对应的发布标签触发构建。
+`test999` 仅为命令示例，不表示可用编号；构建编号需高于当前已分配的正式版本号，且输出目录在构建前必须不存在。成功后，目录内包含 `recovery.img`、镜像校验文件和包含单个镜像的 ZIP。正式包使用 `r<正整数>`，由对应的发布标签触发构建。
 
-`test999` is a placeholder. Choose an unused build number and a new output directory. The output includes `recovery.img`, its checksum, and a ZIP containing the image. For a release, use the tagged CI build and follow the OTA policy.
+`test999` is a placeholder. Choose an unused build number above the current release build and a new output directory. The output includes `recovery.img`, its checksum, and a ZIP containing the image. For a release, use the tagged CI build and follow the OTA policy.

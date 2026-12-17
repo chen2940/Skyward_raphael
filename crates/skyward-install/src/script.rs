@@ -29,10 +29,14 @@ pub enum Request {
 /// recovery does not know, or whose numbers do not read.
 pub fn parse(line: &str) -> Option<Request> {
     let line = line.trim_end_matches(['\r', '\n']);
-    let (command, args) = line.split_once(' ').unwrap_or((line, ""));
-    let numbers = || args.split_whitespace().map(|n| n.parse::<f32>().ok()).collect::<Option<Vec<f32>>>();
+    let (command, args) = line.split_once([' ', '\t']).unwrap_or((line, ""));
+    let numbers = || {
+        args.split_whitespace()
+            .map(|n| n.parse::<f32>().ok().filter(|v| v.is_finite()))
+            .collect::<Option<Vec<f32>>>()
+    };
     match command {
-        "progress" => match numbers()?.as_slice() {
+        "progress" | "show_progress" => match numbers()?.as_slice() {
             [share, seconds] => Some(Request::Progress { share: *share, seconds: *seconds }),
             _ => None,
         },
@@ -45,7 +49,9 @@ pub fn parse(line: &str) -> Option<Request> {
         "ui_print" => Some(Request::Print(args.to_string())),
         "wipe_cache" => Some(Request::WipeCache),
         "log" => Some(Request::Log(args.trim().to_string())),
-        "clear_display" | "enable_reboot" | "retry_update" => Some(Request::Other(command.to_string())),
+        "clear_display" | "enable_reboot" | "retry_update" | "set_metadata" | "set_metadata_recursive" => {
+            Some(Request::Other(command.to_string()))
+        }
         _ => None,
     }
 }
@@ -115,6 +121,10 @@ mod tests {
         assert_eq!(parse("wipe_cache"), Some(Request::WipeCache));
         assert_eq!(parse("log E1001: Failed to update system image."), Some(Request::Log("E1001: Failed to update system image.".into())));
         assert_eq!(parse("enable_reboot"), Some(Request::Other("enable_reboot".into())));
+        assert_eq!(parse("ui_print\tTabbed line"), Some(Request::Print("Tabbed line".into())));
+        assert_eq!(parse("show_progress 0.2 5"), Some(Request::Progress { share: 0.2, seconds: 5.0 }));
+        assert_eq!(parse("set_progress NaN"), None);
+        assert_eq!(parse("progress inf 10"), None);
     }
 
     #[test]

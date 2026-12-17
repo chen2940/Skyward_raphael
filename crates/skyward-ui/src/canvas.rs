@@ -351,9 +351,11 @@ impl Canvas {
         if keep >= 256 {
             return;
         }
-        for p in self.data.as_chunks_mut::<4>().0 {
-            *p = darken(*p, keep);
-        }
+        let rows = (self.bottom - self.top) as usize;
+        let stride = self.span as usize * 4;
+        crate::parallel::for_rows_mut(&mut self.data, rows, stride, 128, |_, band| {
+            shade_span_in_place(band.as_chunks_mut::<4>().0, keep);
+        });
     }
 
     /// Lay `layer`, whose top-left corner goes at (`x`, `y`), over this
@@ -477,7 +479,12 @@ impl Canvas {
         let (at, shift) = (at.clamp(0, w), shift.clamp(0, w));
         let keep = ((1.0 - dim.clamp(0.0, 1.0)) * 256.0).round() as u32;
         if at == 0 && radius <= 0.0 {
-            self.data.copy_from_slice(&front.data);
+            let stride = w as usize * 4;
+            let src = &front.data;
+            crate::parallel::for_rows_mut(&mut self.data, h as usize, stride, 128, |y0, band| {
+                let s0 = y0 * stride;
+                band.copy_from_slice(&src[s0..s0 + band.len()]);
+            });
             return;
         }
         let row = w as usize * 4;
@@ -486,41 +493,47 @@ impl Canvas {
         // behind reaches the first `reach` columns, black past them.
         let reach = (w - shift) as usize;
         let at_col = at as usize;
-        for y in 0..h {
-            let rows = y as usize * row..(y as usize + 1) * row;
-            let line = self.data[rows.clone()].as_chunks_mut::<4>().0;
-            let ahead = front.data[rows.clone()].as_chunks::<4>().0;
-            let back = behind.data[rows].as_chunks::<4>().0;
-            // The leading edge is a hard pixel boundary between the corners.
-            let corner = radius > (y.min(h - 1 - y) as f32 + 0.5) && at < w;
-            let plain = if corner { at_col.saturating_sub(1) } else { at_col };
-            let lit = plain.min(reach);
-            shade_span(&mut line[..lit], &back[shift as usize..shift as usize + lit], keep);
-            line[lit..plain].fill([0, 0, 0, 255]);
-            let mut x = plain as i32;
-            while corner && x < w {
-                let cover = front_cover(x, y, at, h, radius);
-                if cover >= 1.0 {
-                    break;
+        let front_data = &front.data;
+        let behind_data = &behind.data;
+        let corners = self.h as i32;
+        crate::parallel::for_rows_mut(&mut self.data, h as usize, row, 128, |y0, band| {
+            for (dy, dst_row) in band.chunks_exact_mut(row).enumerate() {
+                let y = (y0 + dy) as i32;
+                let rows = y as usize * row..(y as usize + 1) * row;
+                let line = dst_row.as_chunks_mut::<4>().0;
+                let ahead = front_data[rows.clone()].as_chunks::<4>().0;
+                let back = behind_data[rows].as_chunks::<4>().0;
+                // The leading edge is a hard pixel boundary between the corners.
+                let corner = radius > (y.min(corners - 1 - y) as f32 + 0.5) && at < w;
+                let plain = if corner { at_col.saturating_sub(1) } else { at_col };
+                let lit = plain.min(reach);
+                shade_span(&mut line[..lit], &back[shift as usize..shift as usize + lit], keep);
+                line[lit..plain].fill([0, 0, 0, 255]);
+                let mut x = plain as i32;
+                while corner && x < w {
+                    let cover = front_cover(x, y, at, corners, radius);
+                    if cover >= 1.0 {
+                        break;
+                    }
+                    let k = x as usize;
+                    let under = if k >= reach { [0, 0, 0, 255] } else { darken(back[k + shift as usize], keep) };
+                    // A pixel the front page covers at all lies right of its
+                    // edge.
+                    line[k] = if cover <= 0.0 {
+                        under
+                    } else {
+                        let over = ahead[(x - at) as usize];
+                        let a = (cover * 256.0).round() as u32;
+                        let mix = |f: u8, b: u8| ((f as u32 * a + b as u32 * (256 - a) + 128) >> 8) as u8;
+                        [mix(over[0], under[0]), mix(over[1], under[1]), mix(over[2], under[2]), 255]
+                    };
+                    x += 1;
                 }
-                let k = x as usize;
-                let under = if k >= reach { [0, 0, 0, 255] } else { darken(back[k + shift as usize], keep) };
-                // A pixel the front page covers at all lies right of its
-                // edge.
-                line[k] = if cover <= 0.0 {
-                    under
-                } else {
-                    let over = ahead[(x - at) as usize];
-                    let a = (cover * 256.0).round() as u32;
-                    let mix = |f: u8, b: u8| ((f as u32 * a + b as u32 * (256 - a) + 128) >> 8) as u8;
-                    [mix(over[0], under[0]), mix(over[1], under[1]), mix(over[2], under[2]), 255]
-                };
-                x += 1;
+                if x < w {
+                    line[x as usize..].copy_from_slice(&ahead[(x - at) as usize..(w - at) as usize]);
+                }
             }
-            if x < w {
-                line[x as usize..].copy_from_slice(&ahead[(x - at) as usize..(w - at) as usize]);
-            }
-        }
+        });
     }
 
     /// A copy of the `w` × `h` pixels from (`x`, `y`), which lie in the rows
@@ -689,11 +702,43 @@ impl Canvas {
         let run = self.data[start..end].as_chunks_mut::<4>().0;
         if color.a == 255 {
             run.fill([color.r, color.g, color.b, 255]);
-        } else if run.iter().fold(255, |all, p| all & p[3]) == 255 {
+        } else if run.iter().fold(0u8, |any, p| any | p[3]) == 0 {
+            // Over clear pixels (e.g. wallpaper pages whose background has
+            // alpha 0), straight-alpha source-over is a plain fill.
+            if color.a > 0 {
+                run.fill([color.r, color.g, color.b, color.a]);
+            }
+        } else if run.iter().fold(255u8, |all, p| all & p[3]) == 255 {
             // Over opaque pixels each colour byte is the same mix, divided
             // by 255 with a shift and an add, exactly for the sums a mix
             // makes; red and blue together, then green.
             let a = color.a as u32;
+            #[cfg(target_arch = "aarch64")]
+            let run = {
+                use std::arch::aarch64::*;
+                let count = run.len() / 16 * 16;
+                unsafe {
+                    let inv = vdup_n_u8(255 - color.a);
+                    let one = vdupq_n_u16(1);
+                    let opaque = vdupq_n_u8(255);
+                    let lit_r = vdupq_n_u16(u16::from(color.r) * u16::from(color.a) + 127);
+                    let lit_g = vdupq_n_u16(u16::from(color.g) * u16::from(color.a) + 127);
+                    let lit_b = vdupq_n_u16(u16::from(color.b) * u16::from(color.a) + 127);
+                    let mix_ch = |lane, lit| {
+                        let lo = vmlal_u8(lit, vget_low_u8(lane), inv);
+                        let hi = vmlal_u8(lit, vget_high_u8(lane), inv);
+                        let lo = vshrn_n_u16::<8>(vaddq_u16(vaddq_u16(lo, one), vshrq_n_u16::<8>(lo)));
+                        let hi = vshrn_n_u16::<8>(vaddq_u16(vaddq_u16(hi, one), vshrq_n_u16::<8>(hi)));
+                        vcombine_u8(lo, hi)
+                    };
+                    for i in (0..count).step_by(16) {
+                        let ptr = run.as_mut_ptr().add(i).cast();
+                        let p = vld4q_u8(ptr);
+                        vst4q_u8(ptr, uint8x16x4_t(mix_ch(p.0, lit_r), mix_ch(p.1, lit_g), mix_ch(p.2, lit_b), opaque));
+                    }
+                }
+                &mut run[count..]
+            };
             let lit_rb = (color.r as u32 | (color.b as u32) << 16) * a + 0x007f_007f;
             let lit_g = color.g as u32 * a + 0x7f;
             let by255 = |y: u32| ((y + 0x0001_0001 + ((y >> 8) & 0x00ff_00ff)) >> 8) & 0x00ff_00ff;
@@ -1222,6 +1267,38 @@ fn darken(p: [u8; 4], keep: u32) -> [u8; 4] {
     let rb = (((v & 0x00ff_00ff) * keep) >> 8) & 0x00ff_00ff;
     let g = ((((v >> 8) & 0xff) * keep) >> 8) & 0xff;
     (rb | (g << 8) | 0xff00_0000).to_le_bytes()
+}
+
+fn shade_span_in_place(dst: &mut [[u8; 4]], keep: u32) {
+    if keep == 256 {
+        return;
+    }
+    if keep == 0 {
+        dst.fill([0, 0, 0, 255]);
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    let dst = {
+        use std::arch::aarch64::*;
+        let count = dst.len() / 16 * 16;
+        unsafe {
+            let factor = vdup_n_u8(keep as u8);
+            let opaque = vdupq_n_u8(255);
+            let scale = |lane| vcombine_u8(
+                vshrn_n_u16::<8>(vmull_u8(vget_low_u8(lane), factor)),
+                vshrn_n_u16::<8>(vmull_u8(vget_high_u8(lane), factor)),
+            );
+            for i in (0..count).step_by(16) {
+                let ptr = dst.as_mut_ptr().add(i).cast();
+                let p = vld4q_u8(ptr);
+                vst4q_u8(ptr, uint8x16x4_t(scale(p.0), scale(p.1), scale(p.2), opaque));
+            }
+        }
+        &mut dst[count..]
+    };
+    for d in dst {
+        *d = darken(*d, keep);
+    }
 }
 
 fn shade_span(dst: &mut [[u8; 4]], src: &[[u8; 4]], keep: u32) {

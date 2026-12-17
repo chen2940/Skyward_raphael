@@ -66,9 +66,14 @@ const RETRY: &str = "retry";
 /// Scripts written for other recoveries start with the shell they find
 /// here, and look for programs where those recoveries keep them.
 const SBIN_SHELL: &str = "/sbin/sh";
+const BIN_SHELL: &str = "/bin/sh";
 const SHELL: &str = "/system/bin/sh";
 const WIDE_SHELL: &str = "/system/bin/bash";
-const SCRIPT_PATH: &str = "/sbin:/system/bin:/system/xbin";
+const RECOVERY_BIN: &str = "/system/bin/recovery";
+const SCRIPT_PATH: &str = "/sbin:/system/bin:/system/xbin:/vendor/bin:/bin";
+/// Built-in commands exposed in `/sbin` so TWRP/OrangeFox scripts find them
+/// ahead of stock recovery tools regardless of sealed ramdisk symlinks.
+const SBIN_BUILTINS: [&str; 6] = ["7za", "7z", "zstd", "unzstd", "zstdcat", "unzip"];
 
 /// How long what an install script leaves running may keep its output open
 /// once the script has ended, before it is ended too; and after that, how
@@ -287,26 +292,99 @@ fn receive(ctx: &mut Context, mut conn: Connection<Endpoints>, offer: Offer, res
             return (outcome, conn);
         }
     };
-    let mount = mounted.serve(conn);
-    let done = install(ctx, &mount, offer.size, None).unwrap_or_else(Done::Error);
+    let verify_blocks = ctx.options.verify_install || ctx.options.check_signature;
+    let mount = mounted.serve_with_verify(conn, verify_blocks);
+    let done = install(ctx, Some(&mount), offer.size, None).unwrap_or_else(Done::Error);
     let (mut conn, served) = mount.unmount();
     let adb::Transfer { bytes, elapsed } = conn.take_transfer();
     let rate = if elapsed.is_zero() { 0.0 } else { bytes as f64 / (1 << 20) as f64 / elapsed.as_secs_f64() };
-    let _ = kmsg(&format!("install: sideload fetched {bytes} bytes in {} ms ({rate:.2} MiB/s); install elapsed {} ms",
-        elapsed.as_millis(), started.elapsed().as_millis()));
+    let _ = kmsg(&format!(
+        "install: sideload fetched {bytes} bytes in {} ms ({rate:.2} MiB/s, verify={verify_blocks}); install elapsed {} ms",
+        elapsed.as_millis(), started.elapsed().as_millis(),
+    ));
     let outcome = conclude(done, served, ctx.origin);
     finish(&mut conn, ending(&outcome));
     (outcome, conn)
 }
 
+/// Read-only bind mount of a local/OTG file directly at `/sideload/package.zip`,
+/// bypassing FUSE copies and per-block hashing when verification is disabled.
+struct DirectPackage;
+
+impl DirectPackage {
+    fn mount(source: &Path) -> Result<Self> {
+        let dir = Path::new(fuse::MOUNT_POINT);
+        let target = Path::new(fuse::PACKAGE);
+        if !dir.try_exists().with_context(|| format!("look for {}", dir.display()))? {
+            fs::create_dir(dir).with_context(|| format!("create {}", dir.display()))?;
+        }
+        if skyward_block::mount::is_mount_point(target).unwrap_or(false) {
+            skyward_block::mount::umount_detach(target)?;
+        }
+        if skyward_block::mount::is_mount_point(dir)? {
+            skyward_block::mount::umount_detach(dir)?;
+        }
+        File::create(target).with_context(|| format!("create {}", target.display()))?;
+        let src = CString::new(source.as_os_str().as_encoded_bytes())?;
+        let dst = CString::new(fuse::PACKAGE)?;
+        if unsafe { libc::mount(src.as_ptr(), dst.as_ptr(), std::ptr::null(), libc::MS_BIND, std::ptr::null()) } != 0 {
+            let err = io::Error::last_os_error();
+            let _ = fs::remove_file(target);
+            return Err(err).with_context(|| format!("bind-mount {} at {}", source.display(), target.display()));
+        }
+        let ro_flags = libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
+        if unsafe { libc::mount(std::ptr::null(), dst.as_ptr(), std::ptr::null(), ro_flags, std::ptr::null()) } != 0 {
+            let err = io::Error::last_os_error();
+            let _ = skyward_block::mount::umount_detach(target);
+            let _ = fs::remove_file(target);
+            return Err(err).with_context(|| format!("remount {} read-only", target.display()));
+        }
+        Ok(Self)
+    }
+}
+
+impl Drop for DirectPackage {
+    fn drop(&mut self) {
+        let _ = skyward_block::mount::umount_detach(Path::new(fuse::PACKAGE));
+        let _ = fs::remove_file(fuse::PACKAGE);
+    }
+}
+
 /// Install the file at `path`, read where it is.
 fn run_file(ctx: &mut Context, path: &Path) -> Outcome {
+    let file_name = path.file_name().and_then(|name| name.to_str());
+    let verify_blocks = ctx.options.verify_install || ctx.options.check_signature;
+    if !cfg!(feature = "ab") && !verify_blocks && ctx.origin == Origin::File {
+        let meta = match fs::metadata(path) {
+            Ok(meta) => meta,
+            Err(e) => return Outcome::Failed(Failure::Unreadable(format!("{e:#}"))),
+        };
+        if meta.len() == 0 {
+            return Outcome::Refused(Refusal::Unknown);
+        }
+        if meta.is_file() {
+            match DirectPackage::mount(path) {
+                Ok(direct) => {
+                    let started = Instant::now();
+                    let _ = kmsg(&format!("install: {}, {} bytes (direct bind mount)", path.display(), meta.len()));
+                    ctx.send(Event::Checking { size: meta.len() });
+                    let done = install::<LocalFile>(ctx, None, meta.len(), file_name).unwrap_or_else(Done::Error);
+                    drop(direct);
+                    let _ = kmsg(&format!("install: direct local install elapsed {} ms", started.elapsed().as_millis()));
+                    return conclude(done, Ok(None), ctx.origin);
+                }
+                Err(e) => {
+                    let _ = kmsg(&format!("install: direct bind mount unavailable ({e:#}); falling back to FUSE"));
+                }
+            }
+        }
+    }
     let (file, offer) = match LocalFile::open(path) {
         Ok(opened) => opened,
         Err(e) => return Outcome::Failed(Failure::Unreadable(format!("{e:#}"))),
     };
     let _ = kmsg(&format!("install: {}, {} bytes", path.display(), offer.size));
-    serve_local(ctx, file, offer, path, path.file_name().and_then(|name| name.to_str()))
+    serve_local(ctx, file, offer, path, file_name)
 }
 
 /// Install the package the system left on a partition, read through the
@@ -334,8 +412,9 @@ fn serve_local<S: fuse::Source + Send + 'static>(ctx: &mut Context, source: S, o
         Ok(mounted) => mounted,
         Err(e) => return failed(e),
     };
-    let mount = mounted.serve(source);
-    let done = install(ctx, &mount, offer.size, file_name).unwrap_or_else(Done::Error);
+    let verify_blocks = ctx.options.verify_install || ctx.options.check_signature;
+    let mount = mounted.serve_with_verify(source, verify_blocks);
+    let done = install(ctx, Some(&mount), offer.size, file_name).unwrap_or_else(Done::Error);
     let (_, served) = mount.unmount();
     conclude(done, served, ctx.origin)
 }
@@ -464,7 +543,7 @@ fn conclude(done: Done, served: Result<Option<Fault>>, origin: Origin) -> Outcom
 
 /// Install the package being served; `file_name` is the name
 /// of its file, where it is one on the phone.
-fn install<S>(ctx: &mut Context, _mount: &Mount<S>, size: u64, file_name: Option<&str>) -> Result<Done> {
+fn install<S>(ctx: &mut Context, _mount: Option<&Mount<S>>, size: u64, file_name: Option<&str>) -> Result<Done> {
     let opened = Instant::now();
     let file = File::open(fuse::PACKAGE).context("open the package")?;
     let retrofit = ctx.options.prepare_raphael_system.is_some();
@@ -483,7 +562,7 @@ fn install<S>(ctx: &mut Context, _mount: &Mount<S>, size: u64, file_name: Option
     }
     match package {
         #[cfg(feature = "ab")]
-        Package::Update(update) => update_system(ctx, _mount, &update),
+        Package::Update(update) => update_system(ctx, _mount.expect("A/B updates use FUSE"), &update),
         // The system asks for packages that install themselves, as Android's
         // own recovery takes nothing else; an image needs someone to say
         // where it goes.
@@ -557,7 +636,7 @@ fn install_system(ctx: &Context, contents: &skyward_systems::package::Contents) 
     if matches!(ctx.origin, Origin::Asked { .. }) {
         return refused(Refusal::SystemAsked);
     }
-    if let Some(refusal) = short_of_charge(ctx.origin)? {
+    if let Some(refusal) = short_of_charge(ctx.origin, ctx.options.allow_low_battery)? {
         return refused(refusal);
     }
     let state = skyward_vab::snapshot_state()?;
@@ -624,7 +703,10 @@ fn waits(origin: Origin, wipe: bool) -> bool {
 /// Why there is too little charge to install, if there is: an install the
 /// system asked for that a restart cut off goes on whatever the charge, as
 /// Android's own recovery has it, the charge having been enough to start.
-fn short_of_charge(origin: Origin) -> Result<Option<Refusal>> {
+fn short_of_charge(origin: Origin, allow_low_battery: bool) -> Result<Option<Refusal>> {
+    if allow_low_battery {
+        return Ok(None);
+    }
     match origin {
         Origin::Asked { retry: true } => Ok(None),
         _ => battery(),
@@ -678,7 +760,7 @@ fn update_system<S>(ctx: &mut Context, mount: &Mount<S>, update: &Update) -> Res
     if let Err(refusal) = package::check(update, &phone(slot)?) {
         return Ok(Done::Decided(Outcome::Refused(refusal)));
     }
-    if let Some(refusal) = short_of_charge(ctx.origin)? {
+    if let Some(refusal) = short_of_charge(ctx.origin, ctx.options.allow_low_battery)? {
         return Ok(Done::Decided(Outcome::Refused(refusal)));
     }
     let state = skyward_vab::snapshot_state()?;
@@ -952,7 +1034,7 @@ fn flash_slotted_image(ctx: &mut Context, image: &Image, file_name: Option<&str>
         Ok(other) => bail!("an image waiting for its partition was told {other:?}"),
     };
     let target = partitions.iter().find(|t| t.name == partition).with_context(|| format!("{partition} is not among {partitions:?}"))?;
-    let mut file = BufReader::with_capacity(1 << 20, File::open(fuse::PACKAGE).context("open the package")?);
+    let mut file = File::open(fuse::PACKAGE).context("open the package")?;
     match target.place {
         Place::Slotted => {
             ensure!(!slots.is_empty(), "no slot chosen for {partition}");
@@ -996,7 +1078,7 @@ fn prepare_raphael_write(ctx: &Context) -> Result<()> {
 }
 
 fn flash_raphael_image(ctx: &mut Context, image: &Image, dynamic: bool, named: Option<&str>) -> Result<Done> {
-    if let Some(refusal) = short_of_charge(ctx.origin)? {
+    if let Some(refusal) = short_of_charge(ctx.origin, ctx.options.allow_low_battery)? {
         return Ok(Done::Decided(Outcome::Refused(refusal)));
     }
     let layout = &image.layout;
@@ -1038,7 +1120,7 @@ fn flash_raphael_image(ctx: &mut Context, image: &Image, dynamic: bool, named: O
     }
     ensure!(raphael_image_destination(&ctx.options, route, layout.size)?.as_ref() == Some(&destination),
         "the Raphael image destination changed after confirmation");
-    let mut file = BufReader::with_capacity(1 << 20, File::open(fuse::PACKAGE).context("open the partition image")?);
+    let mut file = File::open(fuse::PACKAGE).context("open the partition image")?;
     match destination {
         RaphaelImageDestination::Logical { metadata, devices } => {
             write_raphael_logical(ctx, &metadata, &devices, &partition, &mut file, layout)?;
@@ -1165,7 +1247,7 @@ fn write_raphael_logical<R: Read + io::Seek>(ctx: &Context, metadata: &skyward_l
 /// read it back, telling the screen how far it is.
 fn write_image<R: Read + io::Seek>(ctx: &Context, file: &mut R, layout: &Layout, devices: &[PathBuf], footer: bool) -> Result<()> {
     let mut told: Option<Instant> = None;
-    image::write(file, layout, devices, footer, &mut |done, total| {
+    image::write_with_verify(file, layout, devices, footer, ctx.options.verify_install, &mut |done, total| {
         if done == total || told.is_none_or(|t| t.elapsed() >= PROGRESS_EVERY) {
             ctx.send(Event::Progress(Stage::Flashing { done, total }));
             told = Some(Instant::now());
@@ -1239,7 +1321,7 @@ fn script_tool_exists(tool: &str) -> bool {
 }
 
 fn run_script<R: Read + io::Seek>(ctx: &mut Context, hints: Result<(bool, RetrofitScript)>, mut zip: zip::ZipArchive<R>) -> Result<Done> {
-    if let Some(refusal) = short_of_charge(ctx.origin)? {
+    if let Some(refusal) = short_of_charge(ctx.origin, ctx.options.allow_low_battery)? {
         return Ok(Done::Decided(Outcome::Refused(refusal)));
     }
     // The screen may have left the page before it heard the package came.
@@ -1402,31 +1484,65 @@ fn run_slotted_script(ctx: &mut Context, slot: Slot) -> Result<(i32, bool)> {
 }
 
 /// Put the zip's install script where it runs from, for anyone to run.
+/// If it is a `#!` shell script whose shebang line has a Windows CRLF ending,
+/// strip the trailing `\r` so Linux `execve` does not fail with `ENOENT`.
 fn extract_script<R: Read + io::Seek>(zip: &mut zip::ZipArchive<R>, inspect_block_ota: bool) -> Result<bool> {
     let block_ota = inspect_block_ota && package::uses_block_ota(zip);
     let mut script = zip.by_name(package::UPDATE_BINARY).context("open the install script")?;
+    let tmp = Path::new("/tmp");
+    fs::create_dir_all(tmp).context("ensure /tmp exists")?;
+    let _ = fs::set_permissions(tmp, fs::Permissions::from_mode(0o1777));
     match fs::remove_file(BINARY) {
         Ok(()) => {}
         Err(e) if e.kind() == ErrorKind::NotFound => {}
         Err(e) => return Err(e).with_context(|| format!("take away the {BINARY} an earlier install left")),
     }
     let mut out = OpenOptions::new().write(true).create_new(true).open(BINARY).with_context(|| format!("make {BINARY}"))?;
+    let mut head = [0u8; 4096];
+    let n = script.read(&mut head).with_context(|| format!("read {BINARY}"))?;
+    let first = &head[..n];
+    if first.starts_with(b"#!")
+        && let Some(nl) = first.iter().position(|&b| b == b'\n')
+        && nl >= 3
+        && first[nl - 1] == b'\r'
+    {
+        out.write_all(&first[..nl - 1]).with_context(|| format!("write {BINARY}"))?;
+        out.write_all(&first[nl..]).with_context(|| format!("write {BINARY}"))?;
+    } else {
+        out.write_all(first).with_context(|| format!("write {BINARY}"))?;
+    }
     io::copy(&mut script, &mut out).with_context(|| format!("write {BINARY}"))?;
     out.set_permissions(fs::Permissions::from_mode(0o755)).with_context(|| format!("make {BINARY} runnable"))?;
     Ok(block_ota)
 }
 
-/// Give scripts written for other recoveries the shell they start with.
-fn shell_at_sbin() -> Result<()> {
-    let link = Path::new(SBIN_SHELL);
+fn ensure_symlink(target: &str, link: &Path) -> Result<()> {
     match fs::symlink_metadata(link) {
         Ok(_) => return Ok(()),
         Err(e) if e.kind() == ErrorKind::NotFound => {}
-        Err(e) => return Err(e).with_context(|| format!("look at {SBIN_SHELL}")),
+        Err(e) => return Err(e).with_context(|| format!("look at {}", link.display())),
     }
     let dir = link.parent().expect("the link is in a folder");
     fs::create_dir_all(dir).with_context(|| format!("make {}", dir.display()))?;
-    symlink(SHELL, link).with_context(|| format!("link {SBIN_SHELL} to {SHELL}"))
+    symlink(target, link).with_context(|| format!("link {} to {target}", link.display()))
+}
+
+/// Give scripts written for TWRP / OrangeFox the shells and built-in tools
+/// they expect in `/sbin` and `/bin`.
+fn shell_at_sbin() -> Result<()> {
+    ensure_symlink(SHELL, Path::new(SBIN_SHELL))?;
+    if let Err(error) = ensure_symlink(SHELL, Path::new(BIN_SHELL)) {
+        let _ = kmsg(&format!("install: could not link {BIN_SHELL}: {error:#}"));
+    }
+    if Path::new(RECOVERY_BIN).exists() {
+        for tool in SBIN_BUILTINS {
+            let link = Path::new("/sbin").join(tool);
+            if let Err(error) = ensure_symlink(RECOVERY_BIN, &link) {
+                let _ = kmsg(&format!("install: could not link {}: {error:#}", link.display()));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A line one of the install script's outputs gave.
@@ -1501,7 +1617,8 @@ fn run_binary(ctx: &Context, private_mounts: bool, system: Option<RaphaelSystem>
     if wide_sh {
         command.env("SHELL", SHELL).env_remove("BASH_ENV").env_remove("ENV");
     }
-    command.args([API_VERSION, &fd.to_string(), fuse::PACKAGE]);
+    let fd_str = fd.to_string();
+    command.args([API_VERSION, &fd_str, fuse::PACKAGE]);
     // A script started again after a restart cut it off is told so, as
     // Android's own recovery tells it, to pick up where it was.
     if ctx.origin == (Origin::Asked { retry: true }) {
@@ -1510,6 +1627,15 @@ fn run_binary(ctx: &Context, private_mounts: bool, system: Option<RaphaelSystem>
     command
         .current_dir("/")
         .env("PATH", SCRIPT_PATH)
+        .env("TMPDIR", "/tmp")
+        .env("HOME", "/tmp")
+        .env("ANDROID_ROOT", "/system")
+        .env("ANDROID_DATA", "/data")
+        .env("RECOVERY_API_VERSION", API_VERSION)
+        .env("OUTFD", &fd_str)
+        .env("ZIPFILE", fuse::PACKAGE)
+        .env("BOOTMODE", "false")
+        .env("IS_RECOVERY", "true")
         .stdin(Stdio::null())
         .stdout(Stdio::from(output_write))
         .stderr(Stdio::from(error_write));

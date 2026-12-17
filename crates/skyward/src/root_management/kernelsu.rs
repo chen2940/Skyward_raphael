@@ -1,14 +1,36 @@
-//! Read the installed manager's APK manifest without running Android code.
-use std::{fs, io::{Read, Seek}, path::Path};
+//! Read installed Root manager APK manifests and extract Magisk / KernelSU
+//! version metadata without executing Android code.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{Read, Seek};
+use std::path::Path;
 
 const APK_LIMIT: u64 = 64 << 20;
 const MANIFEST_LIMIT: u64 = 256 << 10;
-const PACKAGES: [(&str, &str); 4] = [
-    ("me.weishu.kernelsu", "KernelSU"),
-    ("com.rifsxd.ksunext", "KernelSU Next"),
-    ("com.sukisu.ultra", "SukiSU Ultra"),
-    ("com.rsuntk.kernelsu", "KernelSU (rsuntk)"),
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Family {
+    KernelSu,
+    Magisk,
+}
+
+const MANAGER_PACKAGES: [(&str, &str, Family); 8] = [
+    ("me.weishu.kernelsu", "KernelSU", Family::KernelSu),
+    ("com.rifsxd.ksunext", "KernelSU Next", Family::KernelSu),
+    ("com.sukisu.nova", "SukiSU Nova", Family::KernelSu),
+    ("com.sukisu.ultra", "SukiSU Ultra", Family::KernelSu),
+    ("com.rsuntk.kernelsu", "KernelSU (rsuntk)", Family::KernelSu),
+    ("com.topjohnwu.magisk", "Magisk", Family::Magisk),
+    ("io.github.huskydg.magisk", "Kitsune Mask", Family::Magisk),
+    ("io.github.vvb2060.magisk", "Magisk Alpha", Family::Magisk),
 ];
+
+pub(super) struct ManagerSet {
+    pub kernelsu: Vec<String>,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub magisk: Vec<String>,
+}
 
 fn at(bytes: &[u8], offset: usize, len: usize) -> Option<&[u8]> {
     bytes.get(offset..offset.checked_add(len)?)
@@ -95,12 +117,58 @@ fn manifest_element(pool: &[u8], element: &[u8], expected: &str) -> Option<Strin
     (package.as_deref() == Some(expected)).then_some(version).flatten()
 }
 
-fn version_text(text: &str) -> bool {
+pub(super) fn version_text(text: &str) -> bool {
     !text.is_empty() && text.len() <= 48 && text.bytes().any(|b| b.is_ascii_digit())
         && text.bytes().all(|b| b.is_ascii_alphanumeric() || b"._+- ".contains(&b))
 }
 
-/// A loadable module may declare a version. Neither its ABI nor its build hash is a version.
+/// Extract `KERNEL_SU_VERSION` from KernelSU's official init banner:
+/// `welcome to KernelSU version <NUMBER>` (present in built-in kernels and `kernelsu.ko`).
+pub(super) fn extract_ksu_banner_version(bytes: &[u8]) -> Option<String> {
+    const PREFIX: &[u8] = b"welcome to KernelSU version ";
+    let pos = bytes.windows(PREFIX.len()).position(|w| w == PREFIX)?;
+    let rest = bytes.get(pos + PREFIX.len()..)?;
+    let end = rest.iter().take(24).position(|&b| !b.is_ascii_alphanumeric() && b != b'.' && b != b'-').unwrap_or(rest.len().min(24));
+    let raw = std::str::from_utf8(rest.get(..end)?).ok()?.trim();
+    if raw.is_empty() || !raw.bytes().any(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(raw.to_owned())
+}
+
+/// Extract Magisk's embedded version string (`<VER>:MAGISK`, e.g. `31.1:MAGISK`,
+/// `28.1:MAGISK`) from an unpacked `magisk` / `magisk64` / `magisk32` binary.
+pub(super) fn extract_magisk_version(bytes: &[u8]) -> Option<String> {
+    const MARKER: &[u8] = b":MAGISK";
+    let mut offset = 0;
+    while let Some(rel) = bytes.get(offset..)?.windows(MARKER.len()).position(|w| w == MARKER) {
+        let pos = offset + rel;
+        let after = bytes.get(pos + MARKER.len()).copied();
+        // Valid binary literal ends at NUL, whitespace, or ':'.
+        if matches!(after, None | Some(0) | Some(b':') | Some(b'\n') | Some(b' ')) {
+            let start = bytes[..pos]
+                .iter()
+                .rposition(|&b| !b.is_ascii_alphanumeric() && !b"._-".contains(&b))
+                .map_or(0, |idx| idx + 1);
+            if let Ok(ver) = std::str::from_utf8(&bytes[start..pos]) {
+                let ver = ver.trim_start_matches('v');
+                if !ver.is_empty()
+                    && ver.len() <= 24
+                    && ver.bytes().next().is_some_and(|b| b.is_ascii_digit())
+                    && ver.contains('.')
+                {
+                    return Some(ver.to_owned());
+                }
+            }
+        }
+        offset = pos + MARKER.len();
+    }
+    None
+}
+
+/// A loadable `kernelsu.ko` module may declare a version in `.modinfo`
+/// (`version=...`) or in its init banner (`welcome to KernelSU version ...`).
+/// Neither its kernel ABI (`vermagic`) nor its build hash is treated as a version.
 pub(super) fn module_version(elf: &[u8]) -> Option<String> {
     if !elf.starts_with(b"\x7fELF\x02\x01\x01") || u16_at(elf, 16)? != 1 || u16_at(elf, 18)? != 183 { return None; }
     let word = |bytes, offset| -> Option<usize> {
@@ -116,24 +184,32 @@ pub(super) fn module_version(elf: &[u8]) -> Option<String> {
     for header in (0..count).filter_map(section) {
         let name = names.get(u32_at(header, 0)?..)?.split(|&b| b == 0).next()?;
         if name != b".modinfo" { continue; }
-        let field = data(header)?.split(|&b| b == 0).find_map(|line| line.strip_prefix(b"version="))?;
-        return std::str::from_utf8(field).ok().filter(|v| version_text(v)).map(str::to_owned);
+        if let Some(field) = data(header)?.split(|&b| b == 0).find_map(|line| line.strip_prefix(b"version="))
+            && let Some(ver) = std::str::from_utf8(field).ok().filter(|v| version_text(v))
+        {
+            return Some(ver.to_owned());
+        }
     }
-    None
+    extract_ksu_banner_version(elf)
 }
 
-pub(super) fn managers(apps: &Path) -> Vec<String> {
-    use std::collections::BTreeMap;
+/// Scan `/data/app` once and collect both KernelSU-family and Magisk-family manager APKs.
+pub(super) fn scan_managers(apps: &Path) -> ManagerSet {
     let direct = |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
-    let mut found = BTreeMap::<_, Option<String>>::new();
+    let mut ksu = BTreeMap::<&'static str, Option<String>>::new();
+    let mut magisk = BTreeMap::<&'static str, Option<String>>::new();
     let mut read = |path: &Path| {
         let Some(folder) = path.file_name().and_then(|name| name.to_str()) else { return; };
-        for (package, label) in PACKAGES {
+        for (package, label, family) in MANAGER_PACKAGES {
             if !folder.strip_prefix(package).is_some_and(|tail| tail.starts_with('-')) { continue; }
-            let path = path.join("base.apk");
-            if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= APK_LIMIT) { continue; }
-            if let Some(version) = fs::File::open(path).ok().and_then(|file| apk_version(file, package)) {
-                found.entry(label).and_modify(|earlier| {
+            let apk = path.join("base.apk");
+            if !fs::symlink_metadata(&apk).is_ok_and(|m| m.is_file() && m.len() <= APK_LIMIT) { continue; }
+            if let Some(version) = fs::File::open(apk).ok().and_then(|file| apk_version(file, package)) {
+                let target = match family {
+                    Family::KernelSu => &mut ksu,
+                    Family::Magisk => &mut magisk,
+                };
+                target.entry(label).and_modify(|earlier| {
                     if earlier.as_ref() != Some(&version) { *earlier = None; }
                 }).or_insert(Some(version));
             }
@@ -153,7 +229,10 @@ pub(super) fn managers(apps: &Path) -> Vec<String> {
             }
         }
     }
-    found.into_iter().filter_map(|(label, version)| version.map(|v| format!("{label} {v}"))).collect()
+    let fmt = |map: BTreeMap<&'static str, Option<String>>| {
+        map.into_iter().filter_map(|(label, version)| version.map(|v| format!("{label} {v}"))).collect()
+    };
+    ManagerSet { kernelsu: fmt(ksu), magisk: fmt(magisk) }
 }
 
 #[cfg(test)]
@@ -187,6 +266,17 @@ mod tests {
     }
 
     #[test]
+    fn extracts_ksu_banner_and_magisk_binary_versions() {
+        let kernel = b"\x00\x016KernelSU: welcome to KernelSU version 32767, package name me.weishu.kernelsu\n\x00";
+        assert_eq!(extract_ksu_banner_version(kernel).as_deref(), Some("32767"));
+        let magisk_bin = b"\x00junk\x0031.1:MAGISK\x00other";
+        assert_eq!(extract_magisk_version(magisk_bin).as_deref(), Some("31.1"));
+        let magisk_old = b"\x0028.1-alpha:MAGISK:R\x00";
+        assert_eq!(extract_magisk_version(magisk_old).as_deref(), Some("28.1-alpha"));
+        assert_eq!(extract_magisk_version(b"foo:MAGISK\0"), None);
+    }
+
+    #[test]
     #[ignore = "requires a real manager APK in SKYWARD_KSU_APK"]
     fn reads_sukisu_manager_fixture() {
         let path = std::env::var_os("SKYWARD_KSU_APK").unwrap();
@@ -197,6 +287,6 @@ mod tests {
         let app = apps.path().join("~~test/com.sukisu.ultra-test");
         fs::create_dir_all(&app).unwrap();
         fs::copy(&path, app.join("base.apk")).unwrap();
-        assert_eq!(managers(apps.path()), [format!("SukiSU Ultra {version}")]);
+        assert_eq!(scan_managers(apps.path()).kernelsu, [format!("SukiSU Ultra {version}")]);
     }
 }

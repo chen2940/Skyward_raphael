@@ -44,7 +44,7 @@ const INSTALL: Text = page::INSTALL;
 const ADVANCED: Text = page::ADVANCED;
 const SETTINGS: Text = page::SETTINGS;
 const MOUNT: Text = page::MOUNT;
-const TOOLS: Text = ["工具软件", "工具軟件", "Tools", "Araçlar", "Инструменты", "Українські інструменти", "Herramientas", "Ferramentas", "Alat", "Công cụ", "Werkzeuge", "Outils", "Strumenti", "Narzędzia", "ツール"];
+const TOOLS: Text = ["工具软件", "工具軟件", "Tools", "Araçlar", "Инструменты", "Інструменти", "Herramientas", "Ferramentas", "Alat", "Công cụ", "Werkzeuge", "Outils", "Strumenti", "Narzędzia", "ツール"];
 const CLOCK: Text = ["时钟", "時鐘", "Clock", "Saat", "Часы", "Годинник", "Reloj", "Relógio", "Jam", "Đồng hồ", "Uhr", "Horloge", "Orologio", "Zegar", "時計"];
 const CALCULATOR: Text = ["计算器", "計算機", "Calculator", "Hesap makinesi", "Калькулятор", "Калькулятор", "Calculadora", "Calculadora", "Kalkulator", "Máy tính", "Rechner", "Calculatrice", "Calcolatrice", "Kalkulator", "電卓"];
 

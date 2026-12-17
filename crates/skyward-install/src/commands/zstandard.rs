@@ -47,6 +47,20 @@ A file decompresses into one named as it is without .zst, or .tzst for .tar.
       --long[=#]      allow a frame a window of up to 2^# bytes (27 without #)
 ";
 
+pub(super) fn run_decompress(args: &[OsString], io: &mut Io) -> i32 {
+    let mut full = Vec::with_capacity(args.len() + 1);
+    full.push(OsString::from("-d"));
+    full.extend_from_slice(args);
+    run(&full, io)
+}
+
+pub(super) fn run_cat(args: &[OsString], io: &mut Io) -> i32 {
+    let mut full = Vec::with_capacity(args.len() + 1);
+    full.push(OsString::from("-dc"));
+    full.extend_from_slice(args);
+    run(&full, io)
+}
+
 pub(super) fn run(args: &[OsString], io: &mut Io) -> i32 {
     let request = match parse(args) {
         Ok(Asked::Decompress(request)) => request,

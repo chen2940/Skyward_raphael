@@ -101,6 +101,7 @@ pub enum Screen {
     Aera,
     AeraCatalog,
     AeraSettings,
+    InstallSettings,
     Clock,
     Calculator,
     Settings,
@@ -288,6 +289,7 @@ impl LayoutCapacity {
 pub enum Action {
     Open(Screen),
     AutoPatchMagisk(bool),
+    ReadRoot,
     SyncRoot(RootProvider),
     ReadRootModules,
     SelectRootModule(usize),

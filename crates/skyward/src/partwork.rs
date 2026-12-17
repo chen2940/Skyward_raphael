@@ -127,12 +127,12 @@ impl Worker {
                 #[cfg(feature = "ab")]
                 Task::Unshare { slot } => unshare(slot, &mut tell),
                 Task::Filesystem { part, format, raphael, wifi } => {
-                    match wifi.as_ref().map(crate::wlan::Interlock::pause).transpose() {
+                    match crate::wlan::pause_for(wifi.as_ref(), "filesystem") {
                         Ok(_guard) => match format {
                             Some(filesystem) => remake(part, &filesystem, raphael, &mut tell),
                             None => repair(part, raphael, &mut tell),
                         },
-                        Err(error) => Err(Stop::Failed(said(&error.context("release WLAN resources before filesystem work")))),
+                        Err(error) => Err(Stop::Failed(said(&error))),
                     }
                 }
                 Task::BootSwitch { current, root, target } => {
@@ -143,11 +143,11 @@ impl Worker {
                         })
                 }
                 Task::SwitchLayout { current, dynamic, resize, wifi } => {
-                    let guard = match wifi.as_ref().map(crate::wlan::Interlock::pause).transpose() {
+                    let guard = match crate::wlan::pause_for(wifi.as_ref(), "layout-switch") {
                         Ok(guard) => guard,
                         Err(error) => {
                             tell(Event::LayoutBlocked);
-                            tell(Event::Done(Err(Stop::Failed(said(&error.context("release WLAN resources before switching layouts"))))));
+                            tell(Event::Done(Err(Stop::Failed(said(&error)))));
                             return;
                         }
                     };

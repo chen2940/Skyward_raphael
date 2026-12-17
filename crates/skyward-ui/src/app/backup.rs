@@ -759,4 +759,27 @@ mod tests {
         app.backup_ended(BackupEnd::Restored { unmade: vec!["/data/user/10".into()] }, 0);
         assert_eq!(tap_at(&mut app, &f, &i, Action::RebootTo(Target::System), 1000), vec![Effect::Reboot(Target::System)]);
     }
+
+    #[test]
+    fn restore_separates_backup_groups_from_single_partition_images() {
+        let (f, mut i) = (fonts(), info());
+        i.codename = "raphael".into();
+        let mut app = opened(Screen::Restore, &f, &i);
+        app.enable_raphael_backup(false);
+        app.state.data = Data::Open;
+        app.state.backup_images = vec![("boot".into(), 1024, false), ("dtbo".into(), 1024, false)];
+        let mut entry = found(Place::UsbDrive, 1_792_348_260, [true, false, false, false, false]);
+        if let Ok(held) = &mut entry.held {
+            held.device = "raphael".into();
+            held.slot = None;
+            held.raphael_layout = Some(false);
+            held.images = vec!["boot".into(), "dtbo".into()];
+        }
+        app.set_backups(vec![entry]);
+        tap(&mut app, &f, &i, Action::OpenBackup(0));
+        let frame = app.frame(&f, &i);
+        let group = frame.hits.iter().find(|h| h.action == Action::RestorePart(0)).unwrap().rect;
+        let image = frame.hits.iter().find(|h| h.action == Action::RestoreImage(0)).unwrap().rect;
+        assert!(image.y - (group.y + group.h) >= 40.0, "expected section gap between groups and single-partition images");
+    }
 }

@@ -34,12 +34,12 @@ pub const DONE: &[u8; 8] = b"DONEDONE";
 pub const FAILED: &[u8; 8] = b"FAILFAIL";
 
 /// The most taken from the USB endpoint in one read.
-const READ_CHUNK: usize = 64 * 1024;
+const READ_CHUNK: usize = 256 * 1024;
 /// Read lengths must be aligned for FunctionFS OUT, including SuperSpeed.
 const USB_ALIGNMENT: usize = 1024;
-/// Small requests can queue at the host's sideload socket. Still wait for
-/// each ADB OKAY before sending another WRTE on the legacy stream.
-const REQUEST_WINDOW: usize = 4;
+/// Pipeline up to 16 contiguous block requests (1 MiB at 64 KiB/block) while
+/// still waiting for each ADB OKAY before sending the next WRTE.
+const REQUEST_WINDOW: usize = 16;
 
 /// The block sizes the package can be served in, and the most blocks:
 /// every block's hash is kept.
@@ -316,7 +316,7 @@ struct Stream {
 }
 
 enum Incoming {
-    Data(Vec<u8>),
+    Data,
     Ready,
 }
 
@@ -331,6 +331,7 @@ pub(crate) struct Transfer {
 pub struct Connection<L> {
     link: L,
     inbox: Vec<u8>,
+    inbox_pos: usize,
     chunk: Vec<u8>,
     version: u32,
     banner: Vec<u8>,
@@ -340,7 +341,16 @@ pub struct Connection<L> {
 
 impl<L: Link> Connection<L> {
     pub fn new(link: L, banner: Vec<u8>) -> Connection<L> {
-        Connection { link, inbox: Vec::new(), chunk: vec![0; READ_CHUNK], version: VERSION, banner, stream: None, transfer: Transfer::default() }
+        Connection {
+            link,
+            inbox: Vec::with_capacity(READ_CHUNK),
+            inbox_pos: 0,
+            chunk: vec![0; READ_CHUNK],
+            version: VERSION,
+            banner,
+            stream: None,
+            transfer: Transfer::default(),
+        }
     }
 
     /// The endpoints back, once the connection is done with.
@@ -348,12 +358,27 @@ impl<L: Link> Connection<L> {
         self.link
     }
 
-    /// Fill the inbox to `n` bytes. USB transfers end where the computer
+    fn buffered(&self) -> usize {
+        self.inbox.len() - self.inbox_pos
+    }
+
+    fn consume(&mut self, n: usize) {
+        self.inbox_pos += n;
+        if self.inbox_pos == self.inbox.len() {
+            self.inbox.clear();
+            self.inbox_pos = 0;
+        } else if self.inbox_pos >= READ_CHUNK {
+            self.inbox.drain(..self.inbox_pos);
+            self.inbox_pos = 0;
+        }
+    }
+
+    /// Fill the inbox to `n` unread bytes. USB transfers end where the computer
     /// ended its write, so a read can bring part of a packet, several, or
     /// nothing at all.
     fn fill(&mut self, n: usize) -> Result<(), Error> {
-        while self.inbox.len() < n {
-            let want = (n - self.inbox.len()).next_multiple_of(USB_ALIGNMENT).min(READ_CHUNK);
+        while self.buffered() < n {
+            let want = (n - self.buffered()).next_multiple_of(USB_ALIGNMENT).min(READ_CHUNK);
             let got = match self.link.read(&mut self.chunk[..want]) {
                 Ok(got) => got,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => return Err(Error::Interrupted),
@@ -364,14 +389,22 @@ impl<L: Link> Connection<L> {
         Ok(())
     }
 
-    pub fn receive(&mut self) -> Result<Packet, Error> {
+    fn receive_header(&mut self) -> Result<Header, Error> {
         self.fill(HEADER_LEN)?;
-        let head: [u8; HEADER_LEN] = self.inbox[..HEADER_LEN].try_into().expect("filled above");
+        let head: [u8; HEADER_LEN] = self.inbox[self.inbox_pos..self.inbox_pos + HEADER_LEN]
+            .try_into()
+            .expect("filled above");
         let header = Header::parse(&head)?;
+        self.fill(HEADER_LEN + header.len as usize)?;
+        Ok(header)
+    }
+
+    pub fn receive(&mut self) -> Result<Packet, Error> {
+        let header = self.receive_header()?;
         let len = header.len as usize;
-        self.fill(HEADER_LEN + len)?;
-        let payload = self.inbox[HEADER_LEN..HEADER_LEN + len].to_vec();
-        self.inbox.drain(..HEADER_LEN + len);
+        let start = self.inbox_pos + HEADER_LEN;
+        let payload = self.inbox[start..start + len].to_vec();
+        self.consume(HEADER_LEN + len);
         if self.version < VERSION && checksum(&payload) != header.check {
             return Err(Error::Protocol("payload checksum mismatch".into()));
         }
@@ -427,6 +460,7 @@ impl<L: Link> Connection<L> {
                 Ok(p) => p,
                 Err(Error::Io(e)) if e.kind() == io::ErrorKind::ConnectionAborted => {
                     self.inbox.clear();
+                    self.inbox_pos = 0;
                     self.stream = None;
                     continue;
                 }
@@ -471,7 +505,7 @@ impl<L: Link> Connection<L> {
             match p.command {
                 WRTE if p.arg1 == LOCAL_ID && p.arg0 == stream.remote => {
                     self.send(&Packet::new(OKAY, LOCAL_ID, stream.remote, []))?;
-                    return Ok(Incoming::Data(p.payload));
+                    return Ok(Incoming::Data);
                 }
                 OKAY if p.arg1 == LOCAL_ID && p.arg0 == stream.remote => return Ok(Incoming::Ready),
                 CLSE if p.arg1 == LOCAL_ID && (p.arg0 == 0 || p.arg0 == stream.remote) => {
@@ -501,7 +535,7 @@ impl<L: Link> Connection<L> {
                 Some(s) if s.writable => break,
                 Some(_) => match self.incoming()? {
                     Incoming::Ready => self.mark_writable(),
-                    Incoming::Data(_) => return Err(Error::Protocol("data nobody asked for".into())),
+                    Incoming::Data => return Err(Error::Protocol("data nobody asked for".into())),
                 },
             }
         }
@@ -528,6 +562,52 @@ impl<L: Link> Connection<L> {
         result
     }
 
+    /// Like [`incoming`], but copies a `WRTE` payload directly from `inbox`
+    /// into `dest` without allocating a per-packet `Vec<u8>`.
+    fn incoming_into(&mut self, dest: &mut [u8], limit: usize, index: u64) -> Result<Option<usize>, Error> {
+        loop {
+            let header = self.receive_header()?;
+            let Some(stream) = self.stream else {
+                self.consume(HEADER_LEN + header.len as usize);
+                return Err(Error::Closed);
+            };
+            let len = header.len as usize;
+            let start = self.inbox_pos + HEADER_LEN;
+            if self.version < VERSION && checksum(&self.inbox[start..start + len]) != header.check {
+                self.consume(HEADER_LEN + len);
+                return Err(Error::Protocol("payload checksum mismatch".into()));
+            }
+            match header.command {
+                WRTE if header.arg1 == LOCAL_ID && header.arg0 == stream.remote => {
+                    if len > limit || len > dest.len() {
+                        self.consume(HEADER_LEN + len);
+                        return Err(Error::Protocol(format!("unexpected data for package block {index}")));
+                    }
+                    dest[..len].copy_from_slice(&self.inbox[start..start + len]);
+                    self.consume(HEADER_LEN + len);
+                    self.send(&Packet::new(OKAY, LOCAL_ID, stream.remote, []))?;
+                    return Ok(Some(len));
+                }
+                OKAY if header.arg1 == LOCAL_ID && header.arg0 == stream.remote => {
+                    self.consume(HEADER_LEN + len);
+                    return Ok(None);
+                }
+                CLSE if header.arg1 == LOCAL_ID && (header.arg0 == 0 || header.arg0 == stream.remote) => {
+                    self.consume(HEADER_LEN + len);
+                    self.stream = None;
+                    return Err(Error::Closed);
+                }
+                CNXN => {
+                    let payload = self.inbox[start..start + len].to_vec();
+                    self.consume(HEADER_LEN + len);
+                    self.connect(&Packet::new(header.command, header.arg0, header.arg1, payload))?;
+                    return Err(Error::Closed);
+                }
+                _ => self.consume(HEADER_LEN + len),
+            }
+        }
+    }
+
     /// Queue contiguous requests within a small window. The host's service
     /// consumes eight-byte indices and writes the corresponding bytes in
     /// order. Packet boundaries need not match block boundaries.
@@ -551,16 +631,12 @@ impl<L: Link> Connection<L> {
                 self.send(&Packet::new(WRTE, LOCAL_ID, remote, number.as_bytes()))?;
                 asked += 1;
             }
-            match self.incoming()? {
-                Incoming::Ready => self.mark_writable(),
-                Incoming::Data(data) => {
-                    let end = got + data.len();
-                    if end > out.len().min(asked * block_size) {
-                        return Err(Error::Protocol(format!("unexpected data for package block {index}")));
-                    }
-                    out[got..end].copy_from_slice(&data);
-                    self.transfer.bytes += data.len() as u64;
-                    got = end;
+            let limit = out.len().min(asked * block_size) - got;
+            match self.incoming_into(&mut out[got..], limit, index)? {
+                None => self.mark_writable(),
+                Some(n) => {
+                    self.transfer.bytes += n as u64;
+                    got += n;
                 }
             }
         }
@@ -580,7 +656,7 @@ impl<L: Link> Connection<L> {
         loop {
             match self.incoming()? {
                 Incoming::Ready => break,
-                Incoming::Data(_) => {}
+                Incoming::Data => {}
             }
         }
         let stream = self.stream.take().expect("open until closed here");

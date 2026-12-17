@@ -8,14 +8,16 @@ use std::fs;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{atomic::{AtomicBool, Ordering}, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 static HELPER: Mutex<Option<Child>> = Mutex::new(None);
 // Teardown must drain even a queued prewarm before releasing its mounts.
 static PREWARM: Mutex<Option<thread::JoinHandle<()>>> = Mutex::new(None);
+static PREWARM_CANCEL: AtomicBool = AtomicBool::new(false);
 const STOP_TIMEOUT: Duration = Duration::from_secs(3);
+const TEARDOWN_POLL: Duration = Duration::from_millis(5);
 const LOG: &str = "/skyward/run/raphael-keys.log";
 const BY_NAME: &str = "/dev/block/bootdevice/by-name";
 const VENDOR: &str = skyward_block::loopdev::RAPHAEL_OLD_VENDOR;
@@ -170,9 +172,16 @@ impl Services {
         if pending.as_ref().is_some_and(|thread| !thread.is_finished()) {
             return Ok(());
         }
+        PREWARM_CANCEL.store(false, Ordering::Release);
         *pending = Some(thread::Builder::new().name("raphael-keywarm".into()).spawn(move || {
             let start = || -> Result<()> {
+                if PREWARM_CANCEL.load(Ordering::Acquire) {
+                    return Ok(());
+                }
                 if !modern_only || modern_profile()?.is_some() {
+                    if PREWARM_CANCEL.load(Ordering::Acquire) {
+                        return Ok(());
+                    }
                     let _ = skyward_sys::kmsg("Raphael Keymaster prewarm starting");
                     Self::ensure_started()?;
                 }
@@ -196,7 +205,7 @@ impl Services {
         }
         let log = fs::File::create(LOG).context("open the Raphael Keymaster log")?;
         let mut command = Command::new("/system/bin/sh");
-        command.args(["-c", include_str!("raphael_keys.sh"), "raphael-keys"])
+        command.args(["-c", include_str!("keys.sh"), "raphael-keys"])
             .process_group(0).stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log.try_clone()?);
         let parent = std::process::id() as libc::pid_t;
         command.arg("--parent").arg(parent.to_string());
@@ -220,7 +229,14 @@ impl Services {
         Ok(())
     }
 
+    pub fn is_active() -> bool {
+        let prewarm = PREWARM.lock().ok().is_some_and(|pending| pending.is_some());
+        let helper = HELPER.lock().ok().is_some_and(|child| child.is_some());
+        prewarm || helper
+    }
+
     pub fn stop() -> Result<()> {
+        PREWARM_CANCEL.store(true, Ordering::Release);
         let mut pending = PREWARM.lock().map_err(|_| anyhow::anyhow!("Raphael Keymaster prewarm lock was poisoned"))?;
         if let Some(thread) = pending.take() && thread.join().is_err() {
             let _ = skyward_sys::kmsg("Raphael Keymaster prewarm thread panicked");
@@ -266,40 +282,83 @@ fn stop_child(child: &mut Child) -> Result<()> {
     signal(-pid, libc::SIGTERM)?;
     let deadline = Instant::now() + STOP_TIMEOUT;
     while !leader_exited(pid)? && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(50));
+        thread::sleep(TEARDOWN_POLL);
     }
     signal(-pid, libc::SIGKILL)?;
     child.wait()?;
     let deadline = Instant::now() + STOP_TIMEOUT;
     while signal(-pid, 0)? {
         ensure!(Instant::now() < deadline, "Raphael Keymaster process group {pid} has not exited");
-        thread::sleep(Duration::from_millis(50));
+        thread::sleep(TEARDOWN_POLL);
     }
     Ok(())
 }
+
+const RECOVERY_HALS: [&str; 3] = ["gatekeeper-1-0-qti", "keymaster-4-1-qti", "qseecomd"];
+const VENDOR_HALS: [&str; 5] = [
+    "gatekeeper-1-0-qti",
+    "keymaster-4-1-qti",
+    "qseecomd",
+    "health-hal-2-1",
+    "vendor.qti.vibrator",
+];
 
 pub fn stop_recovery_hal() -> Result<()> {
-    for service in ["gatekeeper-1-0-qti", "keymaster-4-1-qti", "qseecomd"] {
-        stop_init_service(service)?;
-    }
-    Ok(())
+    stop_init_services(&RECOVERY_HALS)
 }
 
-pub fn release_vendor_holders() -> Result<()> {
-    stop_recovery_hal().context("release Raphael vendor libraries held by decryption services")?;
-    for service in ["health-hal-2-1", "vendor.qti.vibrator"] {
-        stop_init_service(service)?;
-    }
-    Ok(())
+/// Request `init` to stop all vendor-holding HALs without waiting yet, so
+/// their shutdown overlaps with tearing down private namespaces.
+pub fn begin_release_vendor_holders() -> Result<Vec<&'static str>> {
+    begin_stop_init_services(&VENDOR_HALS)
 }
 
-fn stop_init_service(service: &str) -> Result<()> {
-    let state = format!("init.svc.{service}");
-    if !matches!(skyward_sys::prop(&state).as_deref(), None | Some("" | "stopped")) {
-        skyward_sys::set_prop("ctl.stop", service).with_context(|| format!("stop Raphael recovery service {service}"))?;
-        skyward_sys::wait_prop(&state, "stopped", STOP_TIMEOUT)?;
+pub fn wait_release_vendor_holders(pending: &[&'static str]) -> Result<()> {
+    wait_init_services_stopped(pending)
+}
+
+fn begin_stop_init_services(services: &[&'static str]) -> Result<Vec<&'static str>> {
+    let mut stopping = Vec::new();
+    for &service in services {
+        let state = format!("init.svc.{service}");
+        if !matches!(skyward_sys::prop(&state).as_deref(), None | Some("" | "stopped")) {
+            skyward_sys::set_prop("ctl.stop", service)
+                .with_context(|| format!("stop Raphael recovery service {service}"))?;
+            stopping.push(service);
+        }
     }
-    Ok(())
+    Ok(stopping)
+}
+
+fn wait_init_services_stopped(services: &[&'static str]) -> Result<()> {
+    if services.is_empty() {
+        return Ok(());
+    }
+    let deadline = Instant::now() + STOP_TIMEOUT;
+    loop {
+        let mut remaining: Option<(&str, Option<String>)> = None;
+        for &service in services {
+            let state = skyward_sys::prop(&format!("init.svc.{service}"));
+            if !matches!(state.as_deref(), None | Some("" | "stopped")) {
+                remaining = Some((service, state));
+                break;
+            }
+        }
+        let Some((service, state)) = remaining else { return Ok(()) };
+        if Instant::now() >= deadline {
+            anyhow::bail!("init.svc.{service} is {state:?} after {} ms, not \"stopped\"", STOP_TIMEOUT.as_millis());
+        }
+        thread::sleep(TEARDOWN_POLL);
+    }
+}
+
+fn stop_init_services(services: &[&'static str]) -> Result<()> {
+    let stopping = begin_stop_init_services(services)?;
+    wait_init_services_stopped(&stopping)
+}
+
+fn stop_init_service(service: &'static str) -> Result<()> {
+    stop_init_services(&[service])
 }
 
 pub fn with_binder<T>(work: impl FnOnce(&Binder) -> Result<T>) -> Result<T, String> {

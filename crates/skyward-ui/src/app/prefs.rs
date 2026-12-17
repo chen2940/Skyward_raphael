@@ -25,6 +25,10 @@ pub enum Switch {
     Verify,
     /// Check the install ZIP's whole-file signature.
     Signature,
+    /// Verify transferred package blocks and read back flashed images.
+    VerifyInstall,
+    /// Skip minimum battery level checks when installing packages or images.
+    AllowLowBattery,
     /// Write Skyward back into the recovery partitions an install writes
     /// over.
     KeepRecovery,

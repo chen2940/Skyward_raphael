@@ -479,6 +479,7 @@ impl BrowserSession {
         }
     }
 
+    #[cfg(target_os = "android")]
     pub fn fail(&mut self, error: anyhow::Error) {
         let disconnected = error.downcast_ref::<io::Error>().is_some_and(|error| {
             matches!(error.kind(), io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset | io::ErrorKind::NotConnected)
@@ -505,6 +506,7 @@ impl BrowserSession {
 
     pub fn is_closing(&self) -> bool { self.closing.is_some() }
 
+    #[cfg(target_os = "android")]
     pub fn fd(&self) -> RawFd { self.channel.as_raw_fd() }
 
     pub fn close(&mut self) {

@@ -225,7 +225,7 @@ fn function(max_packet_size: u16) -> Function {
 }
 
 fn companion() -> SsCompanionDesc {
-    SsCompanionDesc { length: 6, descriptor_type: DT_SS_ENDPOINT_COMP, max_burst: 4, attributes: 0, bytes_per_interval: U16::new(0) }
+    SsCompanionDesc { length: 6, descriptor_type: DT_SS_ENDPOINT_COMP, max_burst: 15, attributes: 0, bytes_per_interval: U16::new(0) }
 }
 
 fn descriptors() -> Descriptors {

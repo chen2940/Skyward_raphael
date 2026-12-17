@@ -854,9 +854,7 @@ fn restore(t: RestoreTask, tell: &dyn Fn(Event), cancel: &AtomicBool, guard: &Mu
         || physical.keys().any(|name| matches!(*name, "image-persist" | "image-odm" | "image-cust" | "image-product" | "image-system_ext"))
     {
         ensure!(!cancel.load(Ordering::Relaxed), Cancelled);
-        if let Some(wifi) = &t.wifi {
-            *guard.lock().expect("restore write guard") = Some(wifi.pause().context("release WLAN resources before restoring")?);
-        }
+        *guard.lock().expect("restore write guard") = crate::wlan::pause_for(t.wifi.as_ref(), "restore")?;
     }
     if detach_system {
         if retrofit && system {

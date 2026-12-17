@@ -190,8 +190,7 @@ impl App {
                 let center = out.w as f32 * 0.5;
                 let height = out.h as f32;
                 if let Some((_, wallpaper)) = &self.state.wallpaper {
-                    out.clear(theme.pal.bg.with_alpha(0));
-                    crate::wallpaper::Backdrop::get(&mut self.wallpaper_backdrop, wallpaper, out, theme.pal.bg, theme.dark).paint(out);
+                    crate::wallpaper::Backdrop::get(&mut self.wallpaper_backdrop, wallpaper, out, theme.pal.bg, theme.dark).copy_to(out);
                 } else {
                     out.clear(theme.pal.bg);
                 }
@@ -272,10 +271,13 @@ impl App {
         self.paint_tracks(&self.theme(), f);
         let frame = self.frame.as_ref().expect("the track's page");
         let (first, end) = track_rows(track);
-        out.put_rows(&frame.canvas, first as i32, end as i32, damage.y as i32);
-        let top = damage.y as u32;
         if self.state.wallpaper.is_some() {
-            self.wallpaper_backdrop.as_ref().expect("a composed wallpaper page").paint_rows(out, top..top + (end - first));
+            self.wallpaper_backdrop
+                .as_ref()
+                .expect("a composed wallpaper page")
+                .compose_rows(out, &frame.canvas, first as i32, end as i32, damage.y as i32);
+        } else {
+            out.put_rows(&frame.canvas, first as i32, end as i32, damage.y as i32);
         }
     }
 
@@ -538,14 +540,26 @@ impl App {
             let (list_top, list_end) = span.unwrap_or((h, h));
             let first = (-offset).clamp(clip_top, h) as usize;
             let last = (frame.canvas.h as f32 - offset).clamp(first as f32, list_top) as usize;
-            if first < last {
-                let from = offset as i32 + first as i32;
-                out.put_rows(&frame.canvas, from, from + (last - first) as i32, first as i32);
+            let fused = backdrop.filter(|_| self.row_press.is_none());
+            if let Some(backdrop) = fused {
+                if first < last {
+                    let from = offset as i32 + first as i32;
+                    backdrop.compose_rows(out, &frame.canvas, from, from + (last - first) as i32, first as i32);
+                }
+                backdrop.fill_rect_rows(out, 0.0, first as f32, frame.bg);
+                backdrop.fill_rect_rows(out, last as f32, list_top - last as f32, frame.bg);
+                let below = list_end.max(last as f32);
+                backdrop.fill_rect_rows(out, below, h - below, frame.bg);
+            } else {
+                if first < last {
+                    let from = offset as i32 + first as i32;
+                    out.put_rows(&frame.canvas, from, from + (last - first) as i32, first as i32);
+                }
+                out.fill_rect(0.0, 0.0, out.w as f32, first as f32, frame.bg);
+                out.fill_rect(0.0, last as f32, out.w as f32, list_top - last as f32, frame.bg);
+                let below = list_end.max(last as f32);
+                out.fill_rect(0.0, below, out.w as f32, h - below, frame.bg);
             }
-            out.fill_rect(0.0, 0.0, out.w as f32, first as f32, frame.bg);
-            out.fill_rect(0.0, last as f32, out.w as f32, list_top - last as f32, frame.bg);
-            let below = list_end.max(last as f32);
-            out.fill_rect(0.0, below, out.w as f32, h - below, frame.bg);
             if let Some(rows) = &frame.rows {
                 // A long list's rows on screen, each drawn when it first
                 // shows. Those more than half a screen away are let go, and
@@ -569,15 +583,21 @@ impl App {
                     let row = &self.drawn[k].1;
                     let top = (rows.edges[i] - offset) as i32;
                     let from = (clip_top as i32 - top).max(0);
-                    out.put_rows(row, from, row.h as i32, top + from);
+                    if let Some(backdrop) = fused {
+                        backdrop.compose_rows(out, row, from, row.h as i32, top + from);
+                    } else {
+                        out.put_rows(row, from, row.h as i32, top + from);
+                    }
                 }
             } else {
                 // Off a long list, its rows' canvases are not kept.
                 self.spare.clear();
             }
-            press_row(out);
-            if let Some(backdrop) = backdrop {
-                backdrop.paint(out);
+            if fused.is_none() {
+                press_row(out);
+                if let Some(backdrop) = backdrop {
+                    backdrop.paint(out);
+                }
             }
             if screen == Screen::Aera
                 && let Some(browser) = &self.state.aera_browser
@@ -628,18 +648,18 @@ impl App {
             }
         }
         if let Some((p, top)) = strip {
-            out.put(&p.canvas, top as i32);
             if let Some(backdrop) = backdrop {
-                let start = top.max(0.0) as u32;
-                let end = (top + p.canvas.h as f32).clamp(0.0, out.h as f32) as u32;
-                backdrop.paint_rows(out, start..end);
+                backdrop.compose_at(out, &p.canvas, top as i32);
+            } else {
+                out.put(&p.canvas, top as i32);
             }
             shine(out, Group::Strip);
         }
         if let Some(d) = &frame.dock {
-            out.put(&d.canvas, (out.h - d.canvas.h) as i32);
             if let Some(backdrop) = backdrop {
-                backdrop.paint_rows(out, out.h - d.canvas.h..out.h);
+                backdrop.compose_at(out, &d.canvas, (out.h - d.canvas.h) as i32);
+            } else {
+                out.put(&d.canvas, (out.h - d.canvas.h) as i32);
             }
             shine(out, Group::Dock);
         }
@@ -843,7 +863,7 @@ impl App {
                 self.wallpaper_backdrop = None;
                 self.refresh();
             }
-            Err(why) => self.say(&format!("{}: {why}", self.state.lang.among("壁纸应用失败", "桌布套用失敗", "Wallpaper could not be applied")), now),
+            Err(why) => self.say(&format!("{}: {why}", self.state.lang.pick(crate::texts::ext::WALLPAPER_FAILED)), now),
         }
     }
 
@@ -928,7 +948,7 @@ mod tests {
                 id: "sample".into(), title: "Sample module".into(),
                 version: String::new(), author: String::new(),
                 description: "Status: running.  ".repeat(220),
-                disabled: false, pending_removal: false, invalid_markers: false, staged: false,
+                disabled: false, pending_removal: false, invalid_markers: false, staged: false, skip_mount: false,
             }]);
             app.state.root.selected_module = Some("sample".into());
             app.wallpaper_applied(Ok(Some(("photo.jpg".into(), wallpaper.clone()))), 0);

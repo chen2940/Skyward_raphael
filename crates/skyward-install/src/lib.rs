@@ -124,6 +124,11 @@ pub struct Options {
     pub keep: bool,
     /// Verify the whole-file signature of Android OTA and script ZIPs.
     pub check_signature: bool,
+    /// Verify transferred package blocks (SHA-256) and read back flashed images.
+    /// Off by default for faster local/OTG/sideload flashing; toggle before starting.
+    pub verify_install: bool,
+    /// Skip the minimum battery level check when installing packages or images.
+    pub allow_low_battery: bool,
     /// Use the original Raphael Recovery trust store rather than the base ramdisk's.
     pub raphael_ota_keys: bool,
     /// Prepare the read-only system alias for Magisk on Raphael retrofit.

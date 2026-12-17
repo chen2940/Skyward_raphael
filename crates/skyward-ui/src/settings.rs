@@ -77,6 +77,8 @@ pub struct Settings {
 #[serde(default)]
 pub struct Install {
     pub check_signature: bool,
+    pub verify_install: bool,
+    pub allow_low_battery: bool,
     /// Skyward goes back into the recovery partitions an install writes
     /// over.
     pub keep_recovery: bool,
@@ -148,7 +150,12 @@ impl Settings {
             allow_aera_plugins: state.allow_aera_plugins,
             allow_unofficial_aera_plugins: state.allow_aera_plugins && state.allow_unofficial_aera_plugins,
             aera_font_selection: state.aera_font_selection.clone(),
-            install: Install { keep_recovery: state.keep_recovery, check_signature: state.check_signature },
+            install: Install {
+                keep_recovery: state.keep_recovery,
+                check_signature: state.check_signature,
+                verify_install: state.verify_install,
+                allow_low_battery: state.allow_low_battery,
+            },
             backup: Backup {
                 parts: names(&state.backup, &PARTS),
                 to: match state.backup_to {
@@ -218,6 +225,8 @@ impl Settings {
         state.aera_font_selection = self.aera_font_selection.clone();
         state.keep_recovery = self.install.keep_recovery;
         state.check_signature = self.install.check_signature;
+        state.verify_install = self.install.verify_install;
+        state.allow_low_battery = self.install.allow_low_battery;
         state.backup = picked(&self.backup.parts, &PARTS);
         match self.backup.to.as_str() {
             STORAGE => state.backup_to = Place::Storage,

@@ -68,6 +68,7 @@ pub fn render(screen: Screen, cx: &Ctx) -> Frame {
         Screen::Aera => aera(cx),
         Screen::AeraCatalog => aera_catalog(cx),
         Screen::AeraSettings => aera_settings(cx),
+        Screen::InstallSettings => install_settings(cx),
         Screen::Clock => clock(cx),
         Screen::Calculator => calculator(cx),
         Screen::FilePlaces => file_places(cx),
@@ -137,9 +138,9 @@ pub fn confirm_label(which: Confirm, s: &State) -> (&'static str, bool) {
     use texts::confirm;
     if which == Confirm::SwitchLayout {
         if s.layout_resize_mask() != 0 {
-            return (s.lang.among("滑动改写分区表并清空 Data", "滑動改寫分割表並清空 Data", "Swipe to repartition and erase Data"), true);
+            return (s.lang.pick(crate::texts::ext::SWIPE_REPARTITION), true);
         }
-        return (s.lang.among("滑动切换并格式化", "滑動切換並格式化", "Swipe to switch and format"), true);
+        return (s.lang.pick(crate::texts::ext::SWIPE_SWITCH_FORMAT), true);
     }
     let (label, danger) = match which {
         Confirm::Filesystem => match s.fs_action {
@@ -147,9 +148,9 @@ pub fn confirm_label(which: Confirm, s: &State) -> (&'static str, bool) {
             FsAction::Remake(_) => (confirm::CHANGE, true),
         },
         Confirm::Reboot => (confirm::REBOOT, false),
-        Confirm::PatchBoot => return (s.lang.among("滑动修补当前 Boot", "滑動修補目前 Boot", "Swipe to patch Boot"), true),
-        Confirm::RestoreBoot => return (s.lang.among("滑动回滚当前 Boot", "滑動回復目前 Boot", "Swipe to restore Boot"), true),
-        Confirm::RemoveRootModule => return (s.lang.among("滑动确认卸载", "滑動確認解除安裝", "Swipe to confirm removal"), true),
+        Confirm::PatchBoot => return (s.lang.pick(crate::texts::ext::SWIPE_PATCH_BOOT), true),
+        Confirm::RestoreBoot => return (s.lang.pick(crate::texts::ext::SWIPE_RESTORE_BOOT), true),
+        Confirm::RemoveRootModule => return (s.lang.pick(crate::texts::ext::SWIPE_CONFIRM_REMOVE), true),
         Confirm::BootSwitch => (confirm::SWITCH_AND_REBOOT, true),
         Confirm::SwitchLayout => unreachable!(),
         Confirm::Wipe | Confirm::PostInstallWipe => (confirm::WIPE, true),
@@ -173,7 +174,7 @@ pub fn confirm_label(which: Confirm, s: &State) -> (&'static str, bool) {
 
 /// The home page's large title.
 pub const HOME_TITLE: &str = "Skyward";
-const TOOLS_TITLE: Text = ["工具软件", "工具軟件", "Tools", "Araçlar", "Инструменты", "Українські інструменти", "Herramientas", "Ferramentas", "Alat", "Công cụ", "Werkzeuge", "Outils", "Strumenti", "Narzędzia", "ツール"];
+const TOOLS_TITLE: Text = ["工具软件", "工具軟件", "Tools", "Araçlar", "Инструменты", "Інструменти", "Herramientas", "Ferramentas", "Alat", "Công cụ", "Werkzeuge", "Outils", "Strumenti", "Narzędzia", "ツール"];
 const CLOCK_TITLE: Text = ["时钟", "時鐘", "Clock", "Saat", "Часы", "Годинник", "Reloj", "Relógio", "Jam", "Đồng hồ", "Uhr", "Horloge", "Orologio", "Zegar", "時計"];
 const CALCULATOR_TITLE: Text = ["计算器", "計算機", "Calculator", "Hesap makinesi", "Калькулятор", "Калькулятор", "Calculadora", "Calculadora", "Kalkulator", "Máy tính", "Rechner", "Calculatrice", "Calcolatrice", "Kalkulator", "電卓"];
 
@@ -243,9 +244,13 @@ pub fn home(cx: &Ctx) -> Frame {
     // Under the phone's name the card holds only what asks for something to
     // be done: a battery too low to install on, an update waiting to merge,
     // and a restart into the slot the system does not run from now.
-    let low = match i.battery.as_ref().and_then(skyward_install::battery_refusal) {
-        Some(Refusal::Battery { level, charging }) => Some(fmt::battery_low(l, level, charging)),
-        _ => None,
+    let low = if cx.state.allow_low_battery {
+        None
+    } else {
+        match i.battery.as_ref().and_then(skyward_install::battery_refusal) {
+            Some(Refusal::Battery { level, charging }) => Some(fmt::battery_low(l, level, charging)),
+            _ => None,
+        }
     };
     let next = match (i.slot, &cx.state.boot_slots) {
         (Some(now), Some(Ok(slots))) if slots.active != now => Some(fmt::next_boot(l, slots.active, now)),
@@ -351,15 +356,11 @@ pub fn tools(cx: &Ctx) -> Frame {
 }
 
 fn aera_title(lang: Lang) -> &'static str {
-    lang.among("AERA 插件", "AERA 外掛", "AERA plugins")
+    lang.pick(crate::texts::ext::AERA_PLUGINS)
 }
 
 fn aera_risk(lang: Lang) -> &'static str {
-    lang.among(
-        "以 root 启动的插件可读写 Recovery 数据和分区。签名只验证来源，请仅运行你信任的插件。",
-        "以 root 啟動的外掛可讀寫 Recovery 資料及分割區。簽章僅驗證來源，請只執行你信任的外掛。",
-        "Plugins launched as root can modify Recovery data and partitions. A signature verifies the source only. Run only plugins you trust.",
-    )
+    lang.pick(crate::texts::ext::AERA_ROOT_WARNING)
 }
 
 fn aera_catalog(cx: &Ctx) -> Frame {
@@ -377,32 +378,24 @@ fn aera_catalog(cx: &Ctx) -> Frame {
 fn draw_aera_catalog(cx: &Ctx, canvas: &mut Canvas) -> (f32, Vec<Hit>) {
     let (theme, fonts, lang) = (cx.t, cx.f, cx.state.lang);
     if !cx.state.allow_aera_plugins {
-        let bottom = widgets::paragraph(canvas, theme, fonts, theme.m.content_top, lang.among(
-            "AERA 插件运行权限已关闭。", "AERA 外掛執行權限已關閉。", "AERA plugins are disabled.",
-        ));
+        let bottom = widgets::paragraph(canvas, theme, fonts, theme.m.content_top, lang.pick(crate::texts::ext::AERA_DISABLED));
         let list = widgets::list(canvas, theme, fonts, bottom + theme.m.card_gap, &[
-            Row::new(lang.among("AERA 插件设置", "AERA 外掛設定", "AERA plugin settings")),
+            Row::new(lang.pick(crate::texts::ext::AERA_SETTINGS)),
         ]);
         return (list.bottom, hits(&list.rows, &[Action::Open(Screen::AeraSettings)]));
     }
-    let mut bottom = widgets::paragraph(canvas, theme, fonts, theme.m.content_top, lang.among(
-        "将 .aerap 文件放入 /sdcard/Skyward/plugin 后重新扫描。",
-        "將 .aerap 檔案放入 /sdcard/Skyward/plugin 後重新掃描。",
-        "Place .aerap files in /sdcard/Skyward/plugin, then rescan.",
-    ));
+    let mut bottom = widgets::paragraph(canvas, theme, fonts, theme.m.content_top, lang.pick(crate::texts::ext::AERA_PLACE_HINT));
     let mut out = Vec::new();
     if let Some(saved) = &cx.state.aera_font_selection {
         let name = cx.state.aera_font.as_deref().unwrap_or(&saved.filename);
         let list = widgets::list(canvas, theme, fonts, bottom + theme.m.card_gap, &[
-            Row::new(lang.among("恢复默认字体", "恢復預設字型", "Restore default font")).subtitle(name),
+            Row::new(lang.pick(crate::texts::ext::RESTORE_DEFAULT_FONT)).subtitle(name),
         ]);
         out.extend(hits(&list.rows, &[Action::ResetAeraFont]));
         bottom = list.bottom;
     }
     if !cx.state.data.storage_open() {
-        bottom = widgets::paragraph(canvas, theme, fonts, bottom, lang.among(
-            "请先解锁并挂载内部存储。", "請先解鎖並掛載內部儲存空間。", "Unlock and mount internal storage first.",
-        ));
+        bottom = widgets::paragraph(canvas, theme, fonts, bottom, lang.pick(crate::texts::ext::UNLOCK_MOUNT_STORAGE));
         return (bottom, out);
     }
 
@@ -410,18 +403,14 @@ fn draw_aera_catalog(cx: &Ctx, canvas: &mut Canvas) -> (f32, Vec<Hit>) {
     match &cx.state.aera_catalog {
         Some(Ok(catalog)) => {
             if catalog.plugins.is_empty() {
-                bottom = widgets::paragraph(canvas, theme, fonts, bottom, lang.among(
-                    "未找到当前权限允许的兼容插件。", "找不到目前權限允許的相容外掛。", "No compatible plugins are allowed by the current settings.",
-                ));
+                bottom = widgets::paragraph(canvas, theme, fonts, bottom, lang.pick(crate::texts::ext::AERA_NO_PLUGINS));
             }
             if catalog.rejected > 0 {
-                let label = lang.among("已跳过无效或未经授权的包：", "已略過無效或未授權的套件：", "Invalid or unauthorized packages skipped: ");
+                let label = lang.pick(crate::texts::ext::AERA_SKIPPED_PREFIX);
                 bottom = widgets::paragraph(canvas, theme, fonts, bottom, &format!("{label}{}", catalog.rejected));
             }
             if catalog.truncated {
-                bottom = widgets::paragraph(canvas, theme, fonts, bottom, lang.among(
-                    "目录超出扫描上限，部分包未检查。", "目錄超出掃描上限，部分套件未檢查。", "Scan limit reached. Some packages were not checked.",
-                ));
+                bottom = widgets::paragraph(canvas, theme, fonts, bottom, lang.pick(crate::texts::ext::AERA_SCAN_LIMIT));
             }
             if !catalog.plugins.is_empty() {
                 let rows: Vec<_> = catalog.plugins.iter().map(|entry| Row::new(&entry.name).subtitle(&entry.details)
@@ -473,7 +462,7 @@ fn aera_browser(cx: &Ctx, browser: &crate::app::AeraBrowser) -> Frame {
         ("×", BrowserAction::Close, true), ("‹", BrowserAction::Back, running),
         ("›", BrowserAction::Forward, running), ("R", BrowserAction::Reload, running),
         ("−", BrowserAction::ZoomOut, zoom_down), ("+", BrowserAction::ZoomIn, zoom_up),
-        (lang.among("任务", "任務", "Tasks"), BrowserAction::Manager, true),
+        (lang.pick(crate::texts::ext::TASKS), BrowserAction::Manager, true),
     ];
     for (index, (label, action, enabled)) in controls.into_iter().enumerate() {
         if browser.retro && action != BrowserAction::Close { continue; }
@@ -507,7 +496,7 @@ fn aera_browser(cx: &Ctx, browser: &crate::app::AeraBrowser) -> Frame {
         let key = Rect::new(row.w - inset - key_size, row.y, key_size, row.h);
         let field = widgets::address_field(&mut canvas, theme, fonts, Rect::new(inset, row.y, key.x - gap - inset, row.h),
             &browser.address, browser.draft.as_ref(),
-            lang.among("输入网址", "輸入網址", "Enter address"));
+            lang.pick(crate::texts::ext::ENTER_URL));
         actions.push(Hit { rect: field.field, action: Action::Browser(BrowserAction::Address) });
         if let Some(rect) = field.clear { actions.push(Hit { rect, action: Action::Browser(BrowserAction::ClearAddress) }); }
         if browser.draft.is_some() { caret = Some(field.caret); }
@@ -515,14 +504,14 @@ fn aera_browser(cx: &Ctx, browser: &crate::app::AeraBrowser) -> Frame {
         let (key_x, key_y) = key.centre();
         canvas.fill_round_rect(key.x, key.y, key.w, key.h, metrics.dp(9.0), theme.pal.card);
         let ink = if browser.keyboard { theme.pal.accent } else { theme.pal.text };
-        canvas.text_center_in(&fonts.heading, lang.among("键盘", "鍵盤", "Keys"), key_x, key_y, metrics.dp(12.0), ink, key.w);
+        canvas.text_center_in(&fonts.heading, lang.pick(crate::texts::ext::KEYBOARD), key_x, key_y, metrics.dp(12.0), ink, key.w);
         actions.push(Hit { rect: key, action: Action::Browser(BrowserAction::Keyboard) });
         for (index, text) in browser.footer_statuses().enumerate() {
             canvas.text_vc(&fonts.heading, text, inset, row.y - metrics.dp(12.0 + index as f32 * 20.0),
                 metrics.dp(12.0), theme.pal.accent, Some(row.w - 2.0 * inset));
         }
         if browser.keyboard {
-            let enter = if browser.draft.is_some() { lang.among("前往", "前往", "Go") } else { lang.among("回车", "換行", "Enter") };
+            let enter = if browser.draft.is_some() { lang.pick(crate::texts::ext::GO) } else { lang.pick(crate::texts::ext::ENTER_KEY) };
             keyboard_hits(&mut canvas, theme, fonts, cx.state, enter, &mut actions);
         }
     } else {
@@ -532,7 +521,7 @@ fn aera_browser(cx: &Ctx, browser: &crate::app::AeraBrowser) -> Frame {
         }
         if browser.stopped {
             let rect = widgets::button(&mut canvas, theme, fonts, bottom + metrics.dp(12.0),
-                lang.among("重试浏览器", "重試瀏覽器", "Retry browser"));
+                lang.pick(crate::texts::ext::RETRY_BROWSER));
             actions.push(Hit { rect, action: Action::Browser(BrowserAction::Reload) });
             if !browser.address.is_empty() {
                 canvas.text_vc(&fonts.heading, &browser.address, metrics.margin, rect.y + rect.h + metrics.dp(24.0),
@@ -559,36 +548,36 @@ fn aera_load_manager(cx: &Ctx, browser: &crate::app::AeraBrowser, canvas: &mut C
         canvas.text_center_in(&fonts.heading, text, x, y, metrics.dp(13.0), theme.pal.accent, rect.w);
         actions.push(Hit { rect, action: Action::Browser(action) });
     };
-    line(canvas, lang.among("加载管理器", "載入管理員", "Load manager"), top + metrics.dp(17.0), 21.0, theme.pal.text, width);
+    line(canvas, lang.pick(crate::texts::ext::LOAD_MANAGER), top + metrics.dp(17.0), 21.0, theme.pal.text, width);
     let loading = browser.page_progress.is_some_and(|(loading, _)| loading) && !browser.stopped;
     let page = match browser.page_progress {
-        Some((true, percent)) => format!("{} {percent}%", lang.among("网页加载中", "網頁載入中", "Loading page")),
-        Some((false, 100)) if browser.notice.is_empty() => lang.among("网页已加载", "網頁已載入", "Page loaded").into(),
-        _ => lang.among("网页未在加载", "網頁未在載入", "No page loading").into(),
+        Some((true, percent)) => format!("{} {percent}%", lang.pick(crate::texts::ext::PAGE_LOADING)),
+        Some((false, 100)) if browser.notice.is_empty() => lang.pick(crate::texts::ext::PAGE_LOADED).into(),
+        _ => lang.pick(crate::texts::ext::PAGE_IDLE).into(),
     };
     let page_y = top + metrics.dp(54.0);
     line(canvas, &page, page_y, 17.0, theme.pal.text, width - if loading { button_width } else { 0.0 });
     if loading {
         let height = metrics.dp(35.0);
         button(canvas, actions, Rect::new(inset + width - button_width, page_y - height / 2.0, button_width, height),
-            lang.among("停止", "停止", "Stop"), BrowserAction::Stop);
+            lang.pick(crate::texts::ext::STOP), BrowserAction::Stop);
     }
     line(canvas, &browser.address, top + metrics.dp(76.0), 13.0, theme.pal.placeholder, width);
     line(canvas, &browser.notice, top + metrics.dp(97.0), 13.0, theme.pal.accent, width);
     let extra = if browser.bilibili_player().is_some() {
         let height = metrics.dp(35.0);
         button(canvas, actions, Rect::new(inset, top + metrics.dp(112.0), width, height),
-            lang.among("打开 B 站嵌入播放器", "開啟 B 站嵌入播放器", "Open Bilibili embedded player"), BrowserAction::BilibiliPlayer);
+            lang.pick(crate::texts::ext::OPEN_BILIBILI_EMBED), BrowserAction::BilibiliPlayer);
         metrics.dp(46.0)
     } else { 0.0 };
-    line(canvas, lang.among("文件下载", "檔案下載", "File downloads"), top + metrics.dp(127.0) + extra, 17.0, theme.pal.text, width);
+    line(canvas, lang.pick(crate::texts::ext::FILE_DOWNLOADS), top + metrics.dp(127.0) + extra, 17.0, theme.pal.text, width);
     let entries_y = top + metrics.dp(145.0) + extra;
     let row = metrics.dp(47.0);
     let per_page = (((metrics.h as f32 - entries_y - metrics.dp(56.0)) / row) as usize).max(1);
     let pages = browser.downloads.len().div_ceil(per_page).max(1);
     let page = browser.download_page.min(pages - 1);
     if browser.downloads.is_empty() {
-        line(canvas, lang.among("本次会话还没有下载任务", "這次工作階段尚無下載任務", "No downloads in this session"),
+        line(canvas, lang.pick(crate::texts::ext::NO_DOWNLOADS),
             entries_y + row * 0.5, 14.0, theme.pal.placeholder, width);
     }
     for (index, (id, status)) in browser.downloads.iter().skip(page * per_page).take(per_page).enumerate() {
@@ -598,7 +587,7 @@ fn aera_load_manager(cx: &Ctx, browser: &crate::app::AeraBrowser, canvas: &mut C
         line(canvas, &label, y + row * 0.5, 14.0, theme.pal.text, width - if active { button_width + inset } else { 0.0 });
         if active {
             button(canvas, actions, Rect::new(inset + width - button_width, y + metrics.dp(4.0), button_width, row - metrics.dp(8.0)),
-                lang.among("取消", "取消", "Cancel"), BrowserAction::CancelDownload(*id));
+                lang.pick(crate::texts::ext::CANCEL), BrowserAction::CancelDownload(*id));
         }
     }
     if pages > 1 {
@@ -606,11 +595,11 @@ fn aera_load_manager(cx: &Ctx, browser: &crate::app::AeraBrowser, canvas: &mut C
         let height = metrics.dp(36.0);
         if page > 0 {
             button(canvas, actions, Rect::new(inset, y, button_width, height),
-                lang.among("上一页", "上一頁", "Prev"), BrowserAction::DownloadPage(page - 1));
+                lang.pick(crate::texts::ext::PREV_PAGE), BrowserAction::DownloadPage(page - 1));
         }
         if page + 1 < pages {
             button(canvas, actions, Rect::new(inset + width - button_width, y, button_width, height),
-                lang.among("下一页", "下一頁", "Next"), BrowserAction::DownloadPage(page + 1));
+                lang.pick(crate::texts::ext::NEXT_PAGE), BrowserAction::DownloadPage(page + 1));
         }
         canvas.text_center_in(&fonts.heading, &format!("{}/{pages}", page + 1), inset + width * 0.5, y + height * 0.5,
             metrics.dp(14.0), theme.pal.placeholder, width - button_width * 2.0);
@@ -649,7 +638,7 @@ pub fn clock(cx: &Ctx) -> Frame {
     let (theme, fonts, state) = (cx.t, cx.f, cx.state);
     let (metrics, lang, timers) = (&theme.m, state.lang, &state.clock_tools);
     let tabs = [ClockTab::Clock, ClockTab::Stopwatch, ClockTab::Countdown];
-    let labels = [lang.pick(CLOCK_TITLE), lang.among("秒表", "碼錶", "Stopwatch"), lang.among("倒计时", "倒數計時", "Countdown")];
+    let labels = [lang.pick(CLOCK_TITLE), lang.pick(crate::texts::ext::STOPWATCH), lang.pick(crate::texts::ext::COUNTDOWN)];
     let mut canvas = page(cx);
     let mut out = Vec::new();
     let mut bar = Canvas::new(metrics.w, metrics.dp(82.0).ceil() as u32);
@@ -674,7 +663,7 @@ pub fn clock(cx: &Ctx) -> Frame {
         mode => {
             let seconds = timers.seconds(mode);
             if mode == ClockTab::Countdown && timers.editable() {
-                let names = [lang.among("小时", "小時", "Hours"), lang.among("分钟", "分鐘", "Minutes"), lang.among("秒", "秒", "Seconds")];
+                let names = [lang.pick(crate::texts::ext::HOURS), lang.pick(crate::texts::ext::MINUTES), lang.pick(crate::texts::ext::SECONDS)];
                 let width = (metrics.w as f32 - 2.0 * metrics.margin - 2.0 * gap) / 3.0;
                 for (unit, label) in names.into_iter().enumerate() {
                     let left = metrics.margin + unit as f32 * (width + gap);
@@ -695,8 +684,8 @@ pub fn clock(cx: &Ctx) -> Frame {
             let width = (metrics.w as f32 - metrics.margin * 2.0 - gap) / 2.0;
             let running = timers.running(mode);
             let can_toggle = mode == ClockTab::Stopwatch || running || seconds > 0;
-            let reset = lang.among("重置", "重設", "Reset");
-            let toggle = if running { lang.among("暂停", "暫停", "Pause") } else { lang.among("开始", "開始", "Start") };
+            let reset = lang.pick(crate::texts::ext::RESET);
+            let toggle = if running { lang.pick(crate::texts::ext::PAUSE) } else { lang.pick(crate::texts::ext::START) };
             for (index, (action, label, enabled)) in [(ClockAction::Reset(mode), reset, true), (ClockAction::Toggle(mode), toggle, can_toggle)].into_iter().enumerate() {
                 let rect = Rect::new(metrics.margin + index as f32 * (width + gap), action_top, width, metrics.dp(48.0));
                 tool_button(&mut canvas, theme, fonts, rect, label, index != 0 && enabled);
@@ -735,7 +724,7 @@ pub fn calculator(cx: &Ctx) -> Frame {
     let expression = if shown.len() == expression.len() { expression.clone() } else { format!("…{shown}") };
     let width = c.text_width(&f.body, &expression, m.dp(17.0));
     c.text_vc(&f.body, &expression, right - width, display.y + display.h - m.dp(78.0), m.dp(17.0), t.pal.subtitle, Some(room));
-    let result = if s.calculator.display() == "错误" { l.among("错误", "錯誤", "Error") } else { s.calculator.display() };
+    let result = if s.calculator.display() == "错误" { l.pick(crate::texts::ext::ERROR) } else { s.calculator.display() };
     let size = m.dp(42.0) * (room / c.text_width(&f.display, result, m.dp(42.0)).max(1.0)).min(1.0);
     let width = c.text_width(&f.display, result, size);
     c.text_vc(&f.display, result, right - width, display.y + display.h - m.dp(36.0), size, t.pal.text, Some(room));
@@ -822,15 +811,15 @@ pub fn settings(cx: &Ctx) -> Frame {
     }
     let after_sound = if s.raphael_layout.is_some() {
         let volume = widgets::slider_card(&mut c, t, f, vibration.bottom + t.m.card_gap, Caption::Volume,
-            l.among("媒体音量", "媒體音量", "Media volume"), s.media_volume, None);
+            l.pick(crate::texts::ext::MEDIA_VOLUME), s.media_volume, None);
         out.push(Hit { rect: volume.track, action: Action::Slider(Slider::MediaVolume) });
         volume.bottom
     } else { vibration.bottom };
     y = widgets::section(&mut c, t, f, after_sound, l.pick(texts::settings::GENERAL));
     let general = widgets::list(&mut c, t, f, y, &[
         Row::new(wallpaper_title(l)).icon(PURPLE, Icon::Wallpaper).trail(Trail::Value(if s.wallpaper.is_some() {
-            l.among("已应用", "已套用", "Applied")
-        } else { l.among("默认", "預設", "Default") })),
+            l.pick(crate::texts::ext::APPLIED)
+        } else { l.pick(crate::texts::ext::DEFAULT_VAL) })),
         Row::new(l.pick(texts::page::LANGUAGE)).icon(BLUE, Icon::Globe).trail(Trail::Value(l.name())),
         Row::new(l.pick(texts::page::TIME_ZONE)).icon(ORANGE, Icon::Clock).trail(Trail::Value(s.zone_name())),
     ]);
@@ -848,12 +837,17 @@ pub fn settings(cx: &Ctx) -> Frame {
         out.extend(hits(&usb.rows, &[Action::Toggle(Switch::FileTransfer)]));
     }
     y = widgets::footnote(&mut c, t, f, usb.bottom, l.pick(texts::settings::FILE_TRANSFER_NOTE));
-    y = widgets::section(&mut c, t, f, y, l.pick(texts::settings::DEBUGGING));
+    y = widgets::section(&mut c, t, f, y, l.pick(crate::texts::ext::SETTINGS_SECURITY));
+    let security = widgets::list(&mut c, t, f, y, &[
+        Row::new(l.pick(crate::texts::ext::SETTINGS_INSTALL)).icon(GREEN, Icon::Install),
+        Row::new(aera_title(l)).icon(BLUE, Icon::Shield),
+    ]);
+    out.extend(hits(&security.rows, &[Action::Open(Screen::InstallSettings), Action::Open(Screen::AeraSettings)]));
+    y = widgets::section(&mut c, t, f, security.bottom, l.pick(texts::settings::DEBUGGING));
     let debug = widgets::list(&mut c, t, f, y, &[
         Row::new(l.pick(texts::page::TERMINAL)).icon(SLATE, Icon::Terminal),
-        Row::new(aera_title(l)).icon(BLUE, Icon::More),
     ]);
-    out.extend(hits(&debug.rows, &[Action::Open(Screen::Terminal), Action::Open(Screen::AeraSettings)]));
+    out.extend(hits(&debug.rows, &[Action::Open(Screen::Terminal)]));
     y = widgets::section(&mut c, t, f, debug.bottom, l.pick(texts::settings::ABOUT));
     let mut rows = vec![Row::new(l.pick(texts::page::ABOUT)).trail(Trail::Value(VERSION))];
     let mut opens = vec![Action::Open(Screen::About)];
@@ -874,11 +868,11 @@ fn aera_settings(cx: &Ctx) -> Frame {
     let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
     let top = t.m.content_top;
     let mut c = long_page(cx);
-    let mut unofficial = Row::new(l.among("允许非官方 AERA 插件", "允許非官方 AERA 外掛", "Allow unofficial plugins"))
+    let mut unofficial = Row::new(l.pick(crate::texts::ext::ALLOW_UNOFFICIAL_AERA))
         .trail(Trail::Switch(s.allow_aera_plugins && s.allow_unofficial_aera_plugins));
     if !s.allow_aera_plugins { unofficial = unofficial.tint(t.pal.subtitle); }
     let list = widgets::list(&mut c, t, f, top, &[
-        Row::new(l.among("允许运行 AERA 插件", "允許執行 AERA 外掛", "Allow AERA plugins"))
+        Row::new(l.pick(crate::texts::ext::ALLOW_AERA))
             .trail(Trail::Switch(s.allow_aera_plugins)),
         unofficial,
     ]);
@@ -887,32 +881,48 @@ fn aera_settings(cx: &Ctx) -> Frame {
         out.extend(hits(&list.rows[1..], &[Action::Toggle(Switch::UnofficialAeraPlugins)]));
     }
     let bottom = widgets::footnote(&mut c, t, f, list.bottom, aera_risk(l));
-    let bottom = widgets::paragraph(&mut c, t, f, bottom, l.among(
-        "非官方插件的来源未经 Skyward 验证。",
-        "非官方外掛的來源未經 Skyward 驗證。",
-        "Skyward does not verify the source of unofficial plugins.",
-    ));
+    let bottom = widgets::paragraph(&mut c, t, f, bottom, l.pick(crate::texts::ext::AERA_UNOFFICIAL_NOTE));
     Frame::new(t, fit(c, t, bottom), out, aera_title(l), top)
 }
 
+fn install_settings(cx: &Ctx) -> Frame {
+    let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
+    let top = t.m.content_top;
+    let mut c = long_page(cx);
+    let list = widgets::list(&mut c, t, f, top, &[
+        Row::new(l.pick(texts::install::VERIFY_SIGNATURES)).trail(Trail::Switch(s.check_signature)),
+        Row::new(l.pick(crate::texts::ext::VERIFY_TRANSFER_FLASH)).trail(Trail::Switch(s.verify_install)),
+        Row::new(l.pick(crate::texts::ext::ALLOW_LOW_BATTERY_INSTALL))
+            .subtitle(l.pick(crate::texts::ext::LOW_BATTERY_INSTALL_NOTE))
+            .trail(Trail::Switch(s.allow_low_battery)),
+    ]);
+    let out = hits(&list.rows, &[
+        Action::Toggle(Switch::Signature),
+        Action::Toggle(Switch::VerifyInstall),
+        Action::Toggle(Switch::AllowLowBattery),
+    ]);
+    let bottom = widgets::footnote(&mut c, t, f, list.bottom, l.pick(crate::texts::ext::VERIFY_TRANSFER_NOTE));
+    Frame::new(t, fit(c, t, bottom), out, l.pick(crate::texts::ext::SETTINGS_INSTALL), top)
+}
+
 fn wallpaper_title(lang: Lang) -> &'static str {
-    lang.among("主题壁纸", "主題桌布", "Theme wallpaper")
+    lang.pick(crate::texts::ext::THEME_WALLPAPER)
 }
 
 pub fn wallpaper(cx: &Ctx) -> Frame {
     let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
     let mut c = long_page(cx);
     let top = t.m.content_top;
-    let current = s.wallpaper.as_ref().map_or(l.among("默认背景", "預設背景", "Default background"), |(name, _)| name.as_str());
+    let current = s.wallpaper.as_ref().map_or(l.pick(crate::texts::ext::DEFAULT_BG), |(name, _)| name.as_str());
     let controls = widgets::list(&mut c, t, f, top, &[
-        Row::new(l.among("当前壁纸", "目前桌布", "Current wallpaper")).subtitle(current).trail(Trail::None),
-        Row::new(l.among("恢复默认背景", "恢復預設背景", "Restore default background")),
+        Row::new(l.pick(crate::texts::ext::CURRENT_WALLPAPER)).subtitle(current).trail(Trail::None),
+        Row::new(l.pick(crate::texts::ext::RESTORE_DEFAULT_BG)),
     ]);
     let mut out = vec![Hit { rect: controls.rows[1], action: Action::ClearWallpaper }];
     let bottom = widgets::footnote(&mut c, t, f, controls.bottom, crate::wallpaper::SOURCE);
     let mut y = bottom + t.m.card_gap;
     if !s.data.storage_open() {
-        y = widgets::footnote(&mut c, t, f, y, l.among("解锁并挂载 Data 后可选择图片。", "解鎖並掛載 Data 後可選擇圖片。", "Unlock and mount Data to choose an image."));
+        y = widgets::footnote(&mut c, t, f, y, l.pick(crate::texts::ext::WALLPAPER_UNLOCK_HINT));
         let unlock = widgets::list(&mut c, t, f, y, &[Row::new(l.pick(texts::page::DECRYPT))]);
         out.extend(hits(&unlock.rows, &[Action::Open(Screen::Decrypt)]));
         return Frame::new(t, fit(c, t, unlock.bottom), out, wallpaper_title(l), top);
@@ -927,7 +937,7 @@ pub fn wallpaper(cx: &Ctx) -> Frame {
         }
         other => {
             let note = match other {
-                Ok(_) => l.among("请在上述目录放入 JPG 或 PNG 图片。", "請將 JPG 或 PNG 圖片放入上述資料夾。", "Place JPG or PNG images in the folder above."),
+                Ok(_) => l.pick(crate::texts::ext::WALLPAPER_FOLDER_HINT),
                 Err(why) => why.as_str(),
             };
             y = widgets::footnote(&mut c, t, f, y, note);
@@ -1047,18 +1057,10 @@ fn mount_card(cx: &Ctx, canvas: &mut Canvas, top: f32, mounts: &[(usize, &crate:
 fn mount_description(state: &State, slot: Option<&str>) -> String {
     let lang = state.lang;
     if state.raphael_retrofit {
-        return lang.among(
-            "逻辑分区以只读方式挂载。可在此打开 Data 解密页面。",
-            "邏輯分割區以唯讀方式掛載。可在此開啟 Data 解密頁面。",
-            "Logical partitions mount read-only. Open Data here to decrypt it.",
-        ).into();
+        return lang.pick(crate::texts::ext::MOUNT_LOGICAL_NOTE).into();
     }
     if state.raphael_layout == Some(false) {
-        return lang.among(
-            "静态分区模式：这里显示物理分区。可在此打开 Data 解密页面。",
-            "靜態分割區模式：這裡顯示實體分割區。可在此開啟 Data 解密頁面。",
-            "Static layout: these are physical partitions. Open Data here to decrypt it.",
-        ).into();
+        return lang.pick(crate::texts::ext::MOUNT_STATIC_NOTE).into();
     }
     slot.map_or_else(|| lang.pick(texts::mount::SHOWS).into(), |slot| texts::mount::shows_slot(lang, slot))
 }
@@ -1125,8 +1127,8 @@ fn about_cards(cx: &Ctx, c: &mut Canvas) -> (Vec<Hit>, f32, f32) {
     }
     if let Some(retrofit) = cx.state.raphael_layout {
         facts.push(Fact {
-            title: l.among("分区类型", "分割區類型", "Partition layout"),
-            value: if retrofit { l.among("动态", "動態", "Dynamic") } else { l.among("静态", "靜態", "Static") }.into(),
+            title: l.pick(crate::texts::ext::PARTITION_LAYOUT),
+            value: if retrofit { l.pick(crate::texts::ext::DYNAMIC_LAYOUT) } else { l.pick(crate::texts::ext::STATIC_LAYOUT) }.into(),
             link: true,
         });
     }
@@ -1224,7 +1226,7 @@ pub fn specs(cx: &Ctx) -> Frame {
         }
         y = widgets::info_card(&mut c, t, f, y + gap, &rows);
     } else {
-        let unavailable = l.among("暂不可读取", "暫時無法讀取", "Unavailable");
+        let unavailable = l.pick(crate::texts::ext::UNREADABLE);
         y = widgets::info_card(&mut c, t, f, y + gap, &[(l.pick(texts::specs::LEVEL), unavailable.to_string())]);
     }
 
@@ -1251,7 +1253,7 @@ pub fn decrypt(cx: &Ctx) -> Frame {
     match &cx.state.data {
         Data::Locked { user, keys, checking } => code(cx, c, *user, *keys, *checking),
         Data::Closed => data_status(cx, c, Icon::Lock,
-            l.among("Data 未挂载", "Data 未掛載", "Data not mounted"), None, None),
+            l.pick(crate::texts::ext::DATA_NOT_MOUNTED), None, None),
         Data::Opening => data_status(
             cx,
             c,
@@ -1263,12 +1265,8 @@ pub fn decrypt(cx: &Ctx) -> Frame {
         Data::Open => data_status(cx, c, Icon::Folder, l.pick(texts::decrypt::DECRYPTED), Some(l.pick(texts::decrypt::SEE_FILES)), None),
         Data::Mounted => data_status(
             cx, c, Icon::Folder,
-            l.among("\u{5df2}\u{6302}\u{8f7d} Data", "\u{5df2}\u{639b}\u{8f09} Data", "Data mounted"),
-            Some(l.among(
-                "\u{542f}\u{52a8} Android \u{4ee5}\u{521d}\u{59cb}\u{5316}\u{5185}\u{90e8}\u{5b58}\u{50a8}",
-                "\u{555f}\u{52d5} Android \u{4ee5}\u{521d}\u{59cb}\u{5316}\u{5167}\u{90e8}\u{5132}\u{5b58}\u{7a7a}\u{9593}",
-                "Start Android to initialize internal storage",
-            )),
+            l.pick(crate::texts::ext::DATA_MOUNTED),
+            Some(l.pick(crate::texts::ext::BOOT_ANDROID_INIT_STORAGE)),
             None,
         ),
         Data::Failed(why) => data_status(cx, c, Icon::Lock, l.pick(texts::decrypt::FAILED), None, Some(why)),
@@ -1322,11 +1320,11 @@ fn decrypt_track(canvas: &mut Canvas, theme: &Theme, y: f32) -> Rect {
 fn decrypt_options(cx: &Ctx, canvas: &mut Canvas, hits: &mut Vec<Hit>, top: f32) -> f32 {
     let (theme, fonts, state) = (cx.t, cx.f, cx.state);
     let lang = state.lang;
-    let mount = Row::new(lang.among("挂载 Data", "掛載 Data", "Mount Data"))
+    let mount = Row::new(lang.pick(crate::texts::ext::MOUNT_DATA))
         .trail(Trail::Switch(state.data.mounted()));
     let mut rows = vec![mount];
     if state.data_has_credential || state.remember_credential || matches!(state.data, Data::Locked { .. }) {
-        rows.push(Row::new(lang.among("长期记住密码", "長期記住密碼", "Remember password"))
+        rows.push(Row::new(lang.pick(crate::texts::ext::REMEMBER_PASSWORD))
             .trail(Trail::Switch(state.remember_credential)));
     }
     let card = widgets::list(canvas, theme, fonts, top, &rows);
@@ -1459,113 +1457,169 @@ fn root_management(screen: Screen, cx: &Ctx) -> Frame {
     let mut c = long_page(cx);
     let top = t.m.content_top;
     let mut out = Vec::new();
-    let modules = l.among("模块管理", "模組管理", "Modules");
+    let modules = l.pick(crate::texts::ext::MODULES);
+    let unknown = l.pick(crate::texts::ext::UNKNOWN);
+    let yes = l.pick(crate::texts::ext::PRESENT);
+    let no = l.pick(crate::texts::ext::ABSENT);
+
     let (title, bottom) = match screen {
         Screen::RootProvider(provider) => {
-            let sync = l.among("同步官方正式版 APK", "同步官方正式版 APK", "Sync official stable APK");
+            let mut y = top;
+            let ramdisk_val = |flag: Option<bool>| flag.map_or(unknown, |has| if has { yes } else { no });
+            let managers_text = |list: &[String]| -> String {
+                if !s.data.storage_open() {
+                    l.pick(crate::texts::ext::DATA_LOCKED).into()
+                } else if list.is_empty() {
+                    l.pick(crate::texts::ext::NOT_INSTALLED).into()
+                } else {
+                    list.join(" · ")
+                }
+            };
+            let setting_val = |setting: ZygiskSetting| match (s.data.storage_open(), setting) {
+                (true, ZygiskSetting::Enabled) => l.pick(crate::texts::ext::ENABLED),
+                (true, ZygiskSetting::Disabled) => l.pick(crate::texts::ext::DISABLED),
+                (true, ZygiskSetting::NotConfigured) => l.pick(crate::texts::ext::NOT_CONFIGURED),
+                (false, _) => l.pick(crate::texts::ext::DATA_LOCKED),
+                _ => unknown,
+            };
+
+            // 1. Unified status card (same field order & visual rhythm for Magisk and KernelSU)
+            let (mode_text, core_ver, ramdisk_flag, managers) = match provider {
+                RootProvider::Magisk => {
+                    let detected = s.root.provider_detected(RootProvider::Magisk);
+                    let mode = if detected {
+                        l.pick(crate::texts::ext::RAMDISK_PATCHED)
+                    } else {
+                        l.pick(crate::texts::ext::NOT_DETECTED)
+                    };
+                    let ver = if !detected {
+                        "—".into()
+                    } else {
+                        s.root.magisk.patch_version.clone().unwrap_or_else(|| unknown.into())
+                    };
+                    (mode, ver, s.root.magisk.boot_ramdisk, managers_text(&s.root.magisk.managers))
+                }
+                RootProvider::KernelSu => {
+                    let (built_in, lkm) = match s.root.target {
+                        RootTarget::Android { ksu_ramdisk, ksu_kernel, .. } => (ksu_kernel, ksu_ramdisk),
+                        _ => (false, false),
+                    };
+                    let mode = match (built_in, lkm) {
+                        (true, true) => l.pick(crate::texts::ext::BUILTIN_AND_LKM),
+                        (true, false) => l.pick(crate::texts::ext::BUILTIN_KERNEL),
+                        (false, true) => l.pick(crate::texts::ext::LKM_MODE),
+                        _ => l.pick(crate::texts::ext::NOT_DETECTED),
+                    };
+                    let ver = if !built_in && !lkm {
+                        "—".into()
+                    } else {
+                        s.root.kernelsu_core_version().unwrap_or_else(|| unknown.into())
+                    };
+                    (mode, ver, s.root.kernelsu.boot_ramdisk, managers_text(&s.root.kernelsu.managers))
+                }
+            };
+
+            let mut rows = vec![
+                Row::new(l.pick(crate::texts::ext::INSTALL_MODE)).trail(Trail::Value(mode_text)),
+                Row::new(l.pick(crate::texts::ext::CORE_VERSION)).trail(Trail::Value(&core_ver)),
+                Row::new(l.pick(crate::texts::ext::BOOT_RAMDISK)).trail(Trail::Value(ramdisk_val(ramdisk_flag))),
+            ];
+            match provider {
+                RootProvider::Magisk => {
+                    rows.push(Row::new(l.pick(crate::texts::ext::SAVED_ZYGISK)).trail(Trail::Value(setting_val(s.root.magisk.zygisk))));
+                    if s.data.storage_open() && matches!(s.root.magisk.denylist, ZygiskSetting::Enabled | ZygiskSetting::Disabled) {
+                        rows.push(Row::new(l.pick(crate::texts::ext::DENYLIST_SETTING)).trail(Trail::Value(setting_val(s.root.magisk.denylist))));
+                    }
+                }
+                RootProvider::KernelSu => {
+                    let ksud_val = if !s.data.storage_open() {
+                        l.pick(crate::texts::ext::DATA_LOCKED)
+                    } else {
+                        ramdisk_val(s.root.kernelsu.ksud_present)
+                    };
+                    rows.push(Row::new(l.pick(crate::texts::ext::KSUD_BINARY)).trail(Trail::Value(ksud_val)));
+                }
+            }
+            rows.push(Row::new(l.pick(crate::texts::ext::MANAGER_VER)).subtitle(&managers).trail(Trail::None));
+            y = widgets::list(&mut c, t, f, y, &rows).bottom;
+
+            // 2. Unified official APK sync card
+            let sync = l.pick(crate::texts::ext::SYNC_OFFICIAL_APK);
             let ready = s.can_sync_root();
             let note = if s.root.busy {
-                l.among("正在处理…", "正在處理…", "Working…")
+                l.pick(crate::texts::ext::WORKING)
             } else if !s.data.storage_open() {
-                l.among("内部存储未解锁", "內部儲存空間未解鎖", "Internal storage locked")
-            } else { l.among("需要连接 WLAN", "需要連線至 WLAN", "WLAN connection required") };
-            let row = if ready { Row::new(sync) } else { Row::new(sync).subtitle(note).trail(Trail::None) };
-            let mut y = top;
+                l.pick(crate::texts::ext::STORAGE_LOCKED)
+            } else {
+                l.pick(crate::texts::ext::WLAN_REQUIRED)
+            };
+            let sync_row = if ready { Row::new(sync) } else { Row::new(sync).subtitle(note).trail(Trail::None) };
+            let list = widgets::list(&mut c, t, f, y + t.m.card_gap, &[sync_row]);
+            if ready { out.extend(hits(&list.rows, &[Action::SyncRoot(provider)])); }
+            y = list.bottom;
+            if let Some((kind, version, name)) = &s.root.synced && *kind == provider {
+                y = widgets::footnote(&mut c, t, f, y, &format!("{version} · {name}"));
+            }
+
+            // 3. Unified Boot patch / rollback section
             if provider == RootProvider::Magisk {
                 let confirm = if s.can_restore_boot() { Some(Confirm::RestoreBoot) }
                     else if s.can_patch_boot() { Some(Confirm::PatchBoot) } else { None };
                 if let Some(which) = confirm {
                     let note = if which == Confirm::RestoreBoot {
-                        l.among("仅恢复与当前 Boot 匹配的原始镜像。", "僅還原與目前 Boot 相符的原始映像。", "Restores the original image matching this Boot.")
+                        l.pick(crate::texts::ext::RESTORE_MATCHING_BOOT)
                     } else {
-                        l.among("写入前保存原始 Boot；不会修改 DTBO、Recovery 或 VBMeta。", "寫入前保存原始 Boot；不會修改 DTBO、Recovery 或 VBMeta。", "Saves original Boot first. DTBO, Recovery and VBMeta are unchanged.")
+                        l.pick(crate::texts::ext::PATCH_BOOT_NOTE)
                     };
                     y = widgets::footnote(&mut c, t, f, y, note);
                     let (label, danger) = confirm_label(which, s);
                     let track = widgets::confirm(&mut c, t, f, y + t.m.card_gap, label, danger, s.confirm);
                     out.push(Hit { rect: track, action: Action::Confirm(which) });
                     y = track.y + track.h;
-                } else if matches!(s.root.target, RootTarget::Android { magisk: true, .. }) {
+                } else {
                     let note = if s.root.busy {
-                        l.among("正在处理…", "正在處理…", "Working…")
+                        l.pick(crate::texts::ext::WORKING)
+                    } else if s.root.provider_detected(RootProvider::Magisk) {
+                        if !s.data.storage_open() {
+                            l.pick(crate::texts::ext::UNLOCK_CHECK_ROLLBACK)
+                        } else {
+                            l.pick(crate::texts::ext::NO_MATCHING_ROLLBACK)
+                        }
+                    } else if s.root.provider_detected(RootProvider::KernelSu) {
+                        l.pick(crate::texts::ext::OTHER_ROOT_DETECTED)
                     } else if !s.data.storage_open() {
-                        l.among("解锁 Data 后检查复原备份。", "解鎖 Data 後檢查復原備份。", "Unlock Data to check the rollback backup.")
+                        l.pick(crate::texts::ext::UNLOCK_TO_PATCH_BOOT)
                     } else {
-                        l.among("没有匹配当前 Boot 和 DTBO 的有效复原备份。", "沒有符合目前 Boot 和 DTBO 的有效復原備份。", "No verified rollback backup for this Boot and DTBO.")
+                        l.pick(crate::texts::ext::DIRECT_PATCH_UNAVAIL)
                     };
                     y = widgets::footnote(&mut c, t, f, y, note);
                 }
-                let unknown = l.among("未知", "未知", "Unknown");
-                let yes = l.among("有", "有", "Present");
-                let no = l.among("无", "無", "Absent");
-                let status = &s.root.magisk;
-                let rows = [
-                    Row::new(l.among("Boot 补丁版本", "Boot 補丁版本", "Boot patch version"))
-                        .trail(Trail::Value(status.patch_version.unwrap_or(unknown))),
-                    Row::new(l.among("Boot 可见 Ramdisk", "Boot 可見 Ramdisk", "Boot ramdisk"))
-                        .trail(Trail::Value(status.boot_ramdisk.map_or(unknown, |has| if has { yes } else { no }))),
-                    Row::new(l.among("Zygisk 保存设置", "Zygisk 儲存設定", "Saved Zygisk setting"))
-                        .trail(Trail::Value(match (s.data.storage_open(), status.zygisk) {
-                            (true, ZygiskSetting::Enabled) => l.among("已开启", "已開啟", "Enabled"),
-                            (true, ZygiskSetting::Disabled) => l.among("已关闭", "已關閉", "Disabled"),
-                            (true, ZygiskSetting::NotConfigured) => l.among("未配置", "未設定", "Not configured"),
-                            _ => unknown,
-                        })),
-                ];
-                y = widgets::list(&mut c, t, f, y + t.m.card_gap, &rows).bottom;
             } else {
-                let unknown = l.among("未知", "未知", "Unknown");
-                let (built_in, lkm) = match s.root.target {
-                    RootTarget::Android { ksu_ramdisk, ksu_kernel, .. } => (ksu_kernel, ksu_ramdisk),
-                    _ => (false, false),
-                };
-                let mode = match (built_in, lkm) {
-                    (true, true) => l.among("内置内核和 LKM 均检出", "內建核心與 LKM 均檢出", "Built-in and LKM detected"),
-                    (true, false) => l.among("内置内核", "內建核心", "Built-in kernel"),
-                    (false, true) => l.among("LKM（可加载内核模块）", "LKM（可載入核心模組）", "LKM (loadable kernel module)"),
-                    _ => l.among("未识别", "未辨識", "Not detected"),
-                };
-                let module_version = s.root.kernelsu.module_version.as_deref().filter(|_| lkm).unwrap_or(unknown);
-                let manager = if !s.data.storage_open() {
-                    l.among("Data 未解锁", "Data 未解鎖", "Data is locked").into()
-                } else if s.root.kernelsu.managers.is_empty() {
-                    unknown.into()
-                } else {
-                    s.root.kernelsu.managers.join(" · ")
-                };
-                let mut rows = vec![Row::new(l.among("安装模式", "安裝模式", "Installation mode")).subtitle(mode).trail(Trail::None)];
-                if built_in {
-                    rows.push(Row::new(l.among("内置内核组件版本", "內建核心元件版本", "Built-in component version"))
-                        .trail(Trail::Value(unknown)));
-                }
-                if lkm {
-                    rows.push(Row::new(l.among("LKM 版本", "LKM 版本", "LKM version")).trail(Trail::Value(module_version)));
-                }
-                rows.push(Row::new(l.among("管理器版本", "管理員版本", "Manager version")).subtitle(&manager).trail(Trail::None));
-                y = widgets::list(&mut c, t, f, y, &rows).bottom;
-                y = widgets::footnote(&mut c, t, f, y, l.among("当前不支持直接修补 Boot。", "目前不支援直接修補 Boot。", "Direct Boot patching is unavailable."));
-            }
-            let list = widgets::list(&mut c, t, f, y + t.m.card_gap, &[row]);
-            if ready { out.extend(hits(&list.rows, &[Action::SyncRoot(provider)])); }
-            y = list.bottom;
-            if let Some((kind, version, name)) = &s.root.synced && *kind == provider {
-                y = widgets::footnote(&mut c, t, f, y, &format!("{version} · {name}"));
+                y = widgets::footnote(&mut c, t, f, y, l.pick(crate::texts::ext::DIRECT_PATCH_UNAVAIL));
             }
             (provider.name(), y)
         }
         _ => {
-            let (ksu, magisk) = match s.root.target {
-                RootTarget::Android { ksu_ramdisk, ksu_kernel, magisk } => (ksu_ramdisk || ksu_kernel, magisk),
-                _ => (false, false),
+            let ksu_summary = if !s.root.android() {
+                "—".into()
+            } else if s.root.provider_detected(RootProvider::KernelSu) {
+                s.root.kernelsu_core_version().unwrap_or_else(|| l.pick(crate::texts::ext::DETECTED).into())
+            } else {
+                l.pick(crate::texts::ext::NOT_DETECTED).into()
             };
-            let status = |found| if !s.root.android() { "—" } else if found {
-                l.among("已识别", "已辨識", "Detected")
-            } else { l.among("未识别", "未辨識", "Not detected") };
+            let magisk_summary = if !s.root.android() {
+                "—".into()
+            } else if s.root.provider_detected(RootProvider::Magisk) {
+                s.root.magisk.patch_version.clone().unwrap_or_else(|| l.pick(crate::texts::ext::DETECTED).into())
+            } else {
+                l.pick(crate::texts::ext::NOT_DETECTED).into()
+            };
             let count = s.root.modules.as_ref().map_or_else(|| "—".into(), |m| m.len().to_string());
-            let value = |text| if s.root.android() { Trail::Value(text) } else { Trail::Text(text) };
+            let android = s.root.android();
+            let trail_for = |text| if android { Trail::Value(text) } else { Trail::Text(text) };
             let list = widgets::list(&mut c, t, f, top, &[
-                Row::new("KernelSU").icon(SLATE, Icon::Shield).trail(value(status(ksu))),
-                Row::new("Magisk").icon(GREEN, Icon::Shield).trail(value(status(magisk))),
+                Row::new("KernelSU").icon(SLATE, Icon::Shield).trail(trail_for(&ksu_summary)),
+                Row::new("Magisk").icon(GREEN, Icon::Shield).trail(trail_for(&magisk_summary)),
                 Row::new(modules).icon(PURPLE, Icon::Systems).trail(Trail::Value(&count)),
             ]);
             if s.root.android() {
@@ -1578,33 +1632,34 @@ fn root_management(screen: Screen, cx: &Ctx) -> Frame {
             let mut y = list.bottom;
             if !s.root.android() {
                 y = widgets::footnote(&mut c, t, f, y, if s.root.busy {
-                    l.among("正在检测目标引导…", "正在偵測目標引導…", "Checking target boot…")
-                } else { l.among("未确认可用的 Android 引导", "未確認可用的 Android 引導", "No confirmed Android boot") });
+                    l.pick(crate::texts::ext::CHECKING_BOOT)
+                } else { l.pick(crate::texts::ext::NO_ANDROID_BOOT) });
             }
             y = auto_patch_rows(&mut c, cx, y, &mut out);
             ("Root", y)
         }
     };
-    Frame::new(t, fit(c, t, bottom), out, title, top)
+    let button = (s.raphael_boot_switch && !s.root.busy).then_some((widgets::Glyph::Refresh, Action::ReadRoot));
+    Frame { button, ..Frame::new(t, fit(c, t, bottom), out, title, top) }
 }
 
 fn root_modules(screen: Screen, cx: &Ctx) -> Frame {
     use crate::app::ModuleAction;
     let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
     let top = t.m.content_top;
-    let locked = l.among("Data 未解锁", "Data 未解鎖", "Data is locked");
-    let busy = l.among("正在处理模块…", "正在處理模組…", "Working on modules…");
+    let locked = l.pick(crate::texts::ext::DATA_LOCKED);
+    let busy = l.pick(crate::texts::ext::WORKING_MODULES);
     let status = |module: &crate::app::RootModule| {
-        if module.invalid_markers { l.among("标记异常", "標記異常", "Invalid flags") }
-        else if module.pending_removal { l.among("待卸载", "待解除安裝", "Pending removal") }
-        else if module.disabled { l.among("已停用", "已停用", "Disabled") }
-        else { l.among("已启用", "已啟用", "Enabled") }
+        if module.invalid_markers { l.pick(crate::texts::ext::INVALID_FLAGS) }
+        else if module.pending_removal { l.pick(crate::texts::ext::PENDING_REMOVAL) }
+        else if module.disabled { l.pick(crate::texts::ext::MOD_DISABLED) }
+        else { l.pick(crate::texts::ext::MOD_ENABLED) }
     };
     let selected = (screen == Screen::RootModule && s.data.storage_open()).then(|| s.selected_root_module()).flatten();
     let title = if screen == Screen::RootModules {
-        std::borrow::Cow::Borrowed(l.among("模块管理", "模組管理", "Modules"))
+        std::borrow::Cow::Borrowed(l.pick(crate::texts::ext::MODULES))
     } else {
-        selected.map_or_else(|| l.among("模块详情", "模組詳細資料", "Module details").into(), |module| module.title.clone().into())
+        selected.map_or_else(|| l.pick(crate::texts::ext::MODULE_DETAILS).into(), |module| module.title.clone().into())
     };
 
     let draw = |c: &mut Canvas, out: &mut Vec<Hit>| -> f32 {
@@ -1615,7 +1670,7 @@ fn root_modules(screen: Screen, cx: &Ctx) -> Frame {
         };
         if !s.data.storage_open() {
             let y = widgets::footnote(c, t, f, top, locked);
-            return command(c, out, y + t.m.card_gap, l.among("解锁 Data", "解鎖 Data", "Unlock Data"), Action::Open(Screen::Decrypt));
+            return command(c, out, y + t.m.card_gap, l.pick(crate::texts::ext::UNLOCK_DATA), Action::Open(Screen::Decrypt));
         }
         if screen == Screen::RootModules {
             let mut y = if s.root.busy { widgets::footnote(c, t, f, top, busy) + t.m.card_gap } else { top };
@@ -1638,21 +1693,21 @@ fn root_modules(screen: Screen, cx: &Ctx) -> Frame {
                 y = list.bottom;
             } else if !s.root.busy {
                 y = widgets::footnote(c, t, f, y, if s.root.modules.is_some() {
-                    l.among("没有模块", "沒有模組", "No modules")
-                } else { l.among("无法读取模块目录", "無法讀取模組目錄", "Module directory unavailable") });
+                    l.pick(crate::texts::ext::NO_MODULES)
+                } else { l.pick(crate::texts::ext::MODULE_DIR_UNAVAIL) });
             }
             return y;
         }
         let Some(module) = selected else {
-            return widgets::footnote(c, t, f, top, l.among("模块不可用", "模組無法使用", "Module unavailable"));
+            return widgets::footnote(c, t, f, top, l.pick(crate::texts::ext::MODULE_UNAVAIL));
         };
         let m = &t.m;
         let id_px = c.fitting(&f.body, &module.id, m.sub_px, m.w as f32 - m.title_x - m.margin);
         c.text_top(&f.body, &module.id, m.title_x, top, id_px, t.pal.subtitle, None);
         let mut y = top + m.sub_pitch;
         for (label, value) in [
-            (l.among("版本", "版本", "Version"), &module.version),
-            (l.among("作者", "作者", "Author"), &module.author),
+            (l.pick(crate::texts::ext::VERSION), &module.version),
+            (l.pick(crate::texts::ext::AUTHOR), &module.author),
         ] {
             if !value.is_empty() {
                 y = widgets::footnote(c, t, f, y, &format!("{label}: {value}"));
@@ -1662,8 +1717,8 @@ fn root_modules(screen: Screen, cx: &Ctx) -> Frame {
         let enabled = !module.disabled;
         let change = ModuleAction::SetEnabled(!enabled);
         let row = Row::new(if enabled {
-            l.among("已启用", "已啟用", "Enabled")
-        } else { l.among("已停用", "已停用", "Disabled") });
+            l.pick(crate::texts::ext::MOD_ENABLED)
+        } else { l.pick(crate::texts::ext::MOD_DISABLED) });
         let row = if module.invalid_markers { Row::new(status(module)).trail(Trail::None) }
             else { row.trail(Trail::Switch(enabled)) };
         let toggle = widgets::list(c, t, f, y + m.card_gap, &[row]);
@@ -1672,10 +1727,13 @@ fn root_modules(screen: Screen, cx: &Ctx) -> Frame {
         }
         let mut y = toggle.bottom;
         if module.staged {
-            y = widgets::footnote(c, t, f, y, l.among("有待应用的模块更新或安装", "有待套用的模組更新或安裝", "Module install or update pending"));
+            y = widgets::footnote(c, t, f, y, l.pick(crate::texts::ext::MODULE_PENDING_UPDATE));
+        }
+        if module.skip_mount {
+            y = widgets::footnote(c, t, f, y, l.pick(crate::texts::ext::SKIP_MOUNT_ACTIVE));
         }
         y = widgets::paragraph_card(c, t, f, y + t.m.card_gap, if module.description.is_empty() {
-            l.among("没有描述", "沒有描述", "No description")
+            l.pick(crate::texts::ext::NO_DESCRIPTION)
         } else { &module.description });
         if s.root.busy {
             return widgets::footnote(c, t, f, y, busy);
@@ -1683,10 +1741,10 @@ fn root_modules(screen: Screen, cx: &Ctx) -> Frame {
         if module.pending_removal {
             y = widgets::footnote(c, t, f, y, status(module));
             if s.can_change_root_module(module, ModuleAction::CancelRemoval) {
-                return command(c, out, y + m.card_gap, l.among("取消卸载", "取消解除安裝", "Cancel removal"), Action::CancelRootModuleRemoval);
+                return command(c, out, y + m.card_gap, l.pick(crate::texts::ext::CANCEL_REMOVAL), Action::CancelRootModuleRemoval);
             }
         } else if s.can_change_root_module(module, ModuleAction::Remove) {
-            y = widgets::footnote(c, t, f, y, l.among("将在下次启动 Android 时卸载。", "將在下次啟動 Android 時解除安裝。", "Removal takes effect on the next Android boot."));
+            y = widgets::footnote(c, t, f, y, l.pick(crate::texts::ext::REMOVAL_NEXT_BOOT));
             let which = Confirm::RemoveRootModule;
             let (label, danger) = confirm_label(which, s);
             let track = widgets::confirm(c, t, f, y + m.card_gap, label, danger, s.confirm);
@@ -1706,7 +1764,7 @@ fn root_modules(screen: Screen, cx: &Ctx) -> Frame {
 }
 
 fn boot_switch_title(l: Lang) -> &'static str {
-    l.among("切换目标系统", "切換目標系統", "Switch target OS")
+    l.pick(crate::texts::ext::SWITCH_TARGET_OS)
 }
 
 fn boot_switch(cx: &Ctx) -> Frame {
@@ -1714,12 +1772,12 @@ fn boot_switch(cx: &Ctx) -> Frame {
     let catalog = &s.boot_catalog;
     let mut c = sheet(cx, (t.m.h * 3).max(t.m.h + (catalog.profiles.len() as f32 * t.m.dp(112.0)).ceil() as u32), t.pal.bg);
     let top = t.m.content_top;
-    let y = widgets::section_first(&mut c, t, f, top, l.among("目标系统", "目標系統", "Target OS"));
+    let y = widgets::section_first(&mut c, t, f, top, l.pick(crate::texts::ext::TARGET_OS));
     let rows: Vec<_> = catalog.profiles.iter().enumerate().map(|(i, profile)| {
         let detail = if catalog.current.as_ref() == Some(&profile.name) {
-            l.among("当前引导", "目前引導", "Current boot")
+            l.pick(crate::texts::ext::CURRENT_BOOT)
         } else if catalog.last.as_ref() == Some(&profile.name) {
-            l.among("上次选用", "上次選用", "Last selected")
+            l.pick(crate::texts::ext::LAST_SELECTED)
         } else if profile.with_dtbo { "boot + dtbo" } else { "boot" };
         Row::new(&profile.name).subtitle(detail).trail(Trail::Check(s.boot_target == Some(i)))
     }).collect();
@@ -1727,19 +1785,19 @@ fn boot_switch(cx: &Ctx) -> Frame {
     let mut out = hits(&choices.rows, &(0..rows.len()).map(Action::BootTarget).collect::<Vec<_>>());
     let mut y = choices.bottom;
     if !s.data.storage_open() {
-        y = widgets::footnote(&mut c, t, f, y, l.among("内部存储未解锁", "內部儲存空間未解鎖", "Internal storage locked"));
+        y = widgets::footnote(&mut c, t, f, y, l.pick(crate::texts::ext::STORAGE_LOCKED));
     } else if s.boot_discovering {
-        y = widgets::footnote(&mut c, t, f, y, l.among("正在查找启动配置…", "正在尋找啟動設定…", "Looking for boot profiles…"));
+        y = widgets::footnote(&mut c, t, f, y, l.pick(crate::texts::ext::FINDING_BOOT_PROFILES));
     } else if rows.is_empty() {
         let config = crate::app::SETBOOT_CONFIG;
         y = widgets::footnote(&mut c, t, f, y, &format!("{}: {config} / {BOOT_TARGET_FOLDER}",
-            l.among("未找到启动配置", "找不到啟動設定", "No boot profiles")));
+            l.pick(crate::texts::ext::NO_BOOT_PROFILES)));
     }
     if let Some(profile) = s.boot_target.and_then(|i| catalog.profiles.get(i)) {
         let warning = if profile.with_dtbo {
-            l.among("将覆盖 boot 和 dtbo。", "將覆寫 boot 和 dtbo。", "Overwrites boot and dtbo.")
+            l.pick(crate::texts::ext::OVERWRITE_BOOT_DTBO)
         } else {
-            l.among("仅覆盖 boot，保留当前 dtbo。", "僅覆寫 boot，保留目前 dtbo。", "Overwrites boot only; keeps the current dtbo.")
+            l.pick(crate::texts::ext::OVERWRITE_BOOT_ONLY)
         };
         y = widgets::footnote(&mut c, t, f, y, warning);
         let (label, danger) = confirm_label(Confirm::BootSwitch, s);
@@ -1754,12 +1812,12 @@ fn partition_layout(cx: &Ctx) -> Frame {
     let (theme, fonts, state, lang) = (cx.t, cx.f, cx.state, cx.state.lang);
     let mut canvas = long_page(cx);
     let top = theme.m.content_top;
-    let title = lang.among("分区类型", "分割區類型", "Partition layout");
-    let mut bottom = widgets::section_first(&mut canvas, theme, fonts, top, lang.among("操作后的分区类型", "操作後的分割區類型", "Layout after the operation"));
+    let title = lang.pick(crate::texts::ext::PARTITION_LAYOUT);
+    let mut bottom = widgets::section_first(&mut canvas, theme, fonts, top, lang.pick(crate::texts::ext::LAYOUT_AFTER));
     let rows = [false, true].map(|target| {
-        let name = if target { lang.among("动态分区", "動態分割區", "Dynamic partitions") } else { lang.among("静态分区", "靜態分割區", "Static partitions") };
+        let name = if target { lang.pick(crate::texts::ext::DYNAMIC_PARTS) } else { lang.pick(crate::texts::ext::STATIC_PARTS) };
         let row = Row::new(name).trail(Trail::Check(state.layout_target.or(state.raphael_layout) == Some(target)));
-        if state.raphael_layout == Some(target) { row.subtitle(lang.among("当前类型", "目前類型", "Current layout")) } else { row }
+        if state.raphael_layout == Some(target) { row.subtitle(lang.pick(crate::texts::ext::CURRENT_LAYOUT)) } else { row }
     });
     let choices = widgets::list(&mut canvas, theme, fonts, bottom, &rows);
     let mut actions = hits(&choices.rows, &[Action::LayoutTarget(false), Action::LayoutTarget(true)]);
@@ -1769,46 +1827,35 @@ fn partition_layout(cx: &Ctx) -> Frame {
     for partition in LayoutCapacity::ALL {
         let Some(expanded) = state.layout_resize_choices[partition.index()] else { continue };
         let label = match (partition, expanded) {
-            (LayoutCapacity::System, false) => lang.among("扩容 SYSTEM 至 6 GiB", "擴容 SYSTEM 至 6 GiB", "Expand SYSTEM to 6 GiB"),
-            (LayoutCapacity::System, true) => lang.among("恢复 SYSTEM / VENDOR 原容量", "恢復 SYSTEM / VENDOR 原容量", "Restore original SYSTEM / VENDOR sizes"),
-            (LayoutCapacity::Cust, false) => lang.among("扩容 CUST 至 8 GiB", "擴容 CUST 至 8 GiB", "Expand CUST to 8 GiB"),
-            (LayoutCapacity::Cust, true) => lang.among("恢复 CUST 至 1 GiB", "恢復 CUST 至 1 GiB", "Restore CUST to 1 GiB"),
+            (LayoutCapacity::System, false) => lang.pick(crate::texts::ext::EXPAND_SYSTEM_6G),
+            (LayoutCapacity::System, true) => lang.pick(crate::texts::ext::RESTORE_SYSTEM_VENDOR),
+            (LayoutCapacity::Cust, false) => lang.pick(crate::texts::ext::EXPAND_CUST_8G),
+            (LayoutCapacity::Cust, true) => lang.pick(crate::texts::ext::RESTORE_CUST_1G),
         };
         let detail = if partition == LayoutCapacity::Cust {
-            lang.among("CUST 仍是独立实体分区", "CUST 仍是獨立實體分割區", "CUST stays a separate physical partition")
+            lang.pick(crate::texts::ext::CUST_STAYS_PHYSICAL)
         } else {
-            lang.among("同时调整 VENDOR 容量", "同時調整 VENDOR 容量", "Also changes VENDOR capacity")
+            lang.pick(crate::texts::ext::ALSO_CHANGES_VENDOR)
         };
         capacity_rows.push(Row::new(label).subtitle(detail).trail(Trail::Check(state.layout_resize[partition.index()])));
         capacity_actions.push(Action::LayoutResize(partition));
     }
     if state.raphael_layout.is_some() && !capacity_rows.is_empty() {
-        bottom = widgets::section(&mut canvas, theme, fonts, bottom, lang.among("物理分区容量（可多选）", "實體分割區容量（可多選）", "Physical capacity (optional)"));
+        bottom = widgets::section(&mut canvas, theme, fonts, bottom, lang.pick(crate::texts::ext::PHYSICAL_CAPACITY_OPT));
         let options = widgets::list(&mut canvas, theme, fonts, bottom, &capacity_rows);
         actions.extend(hits(&options.rows, &capacity_actions));
         bottom = options.bottom;
     }
     let resize_mask = state.layout_resize_mask();
     if resize_mask != 0 && !state.layout_resize_valid[resize_mask] {
-        bottom = widgets::paragraph(&mut canvas, theme, fonts, bottom + theme.m.card_gap, lang.among(
-            "当前容量组合无法安全写入；请修改勾选项。", "目前容量組合無法安全寫入；請變更勾選項目。",
-            "The selected capacities cannot be applied safely. Change your selections.",
-        ));
+        bottom = widgets::paragraph(&mut canvas, theme, fonts, bottom + theme.m.card_gap, lang.pick(crate::texts::ext::CAPACITY_COMBO_UNSAFE));
     } else if state.layout_target.is_some() || resize_mask != 0 {
         if resize_mask != 0 && state.layout_target.is_none() {
-            bottom = widgets::paragraph(&mut canvas, theme, fonts, bottom + theme.m.card_gap, lang.among(
-                "仅调整容量，保持当前分区类型。", "僅調整容量，維持目前分割區類型。", "Change capacity only; keep the current partition layout.",
-            ));
+            bottom = widgets::paragraph(&mut canvas, theme, fonts, bottom + theme.m.card_gap, lang.pick(crate::texts::ext::RESIZE_KEEP_LAYOUT));
         }
         let warning = if resize_mask != 0 {
-            lang.among("此操作会改写 GPT、格式化 Data（含内部存储）并移除当前系统，改变 CUST 容量也会清除其文件系统。请先备份至电脑或 OTG，等待 Recovery 重启，再刷入对应 ROM。",
-                "此操作會改寫 GPT、格式化 Data（含內部儲存空間）並移除目前系統，改變 CUST 容量也會清除其檔案系統。請先備份至電腦或 OTG，等待 Recovery 重新啟動，再刷入對應 ROM。",
-                "This rewrites GPT, erases Data and internal storage, and removes the system. Resizing CUST also clears its filesystem. Back up to a computer or OTG before restarting Recovery and installing a matching ROM.")
-        } else { lang.among(
-            "切换会格式化 Data（含内部存储）并移除当前系统。请先把文件备份到电脑或 OTG。切换后会重启到 Recovery，请刷入对应类型的 ROM。",
-            "切換會格式化 Data（含內部儲存空間）並移除目前系統。請先將檔案備份到電腦或 OTG。切換後會重新啟動到 Recovery，請刷入對應類型的 ROM。",
-            "Switching formats Data, including internal storage, and removes the installed system. Back up to a computer or OTG first. Recovery will restart so you can install a matching ROM.",
-        ) };
+            lang.pick(crate::texts::ext::REPARTITION_WARNING)
+        } else { lang.pick(crate::texts::ext::SWITCH_LAYOUT_WARNING) };
         bottom = widgets::paragraph(&mut canvas, theme, fonts, bottom + theme.m.card_gap, warning);
         let (label, danger) = confirm_label(Confirm::SwitchLayout, state);
         let track = widgets::confirm(&mut canvas, theme, fonts, bottom + theme.m.dp(28.0), label, danger, state.confirm);
@@ -1822,11 +1869,11 @@ fn partition_layout(cx: &Ctx) -> Frame {
 /// where a package can come from.
 fn auto_patch_rows(c: &mut Canvas, cx: &Ctx, y: f32, out: &mut Vec<Hit>) -> f32 {
     let (s, l) = (cx.state, cx.state.lang);
-    let y = widgets::section(c, cx.t, cx.f, y, l.among("刷机后自动修补", "刷機後自動修補", "Patch after install"));
+    let y = widgets::section(c, cx.t, cx.f, y, l.pick(crate::texts::ext::PATCH_AFTER_INSTALL));
     let list = widgets::list(c, cx.t, cx.f, y, &[
-        Row::new(l.among("关闭", "關閉", "Off")).trail(Trail::Check(!s.root.patch_after_install)),
+        Row::new(l.pick(crate::texts::ext::OFF)).trail(Trail::Check(!s.root.patch_after_install)),
         Row::new("Magisk").trail(Trail::Check(s.root.patch_after_install)),
-        Row::new("KernelSU").trail(Trail::Text(l.among("不可用", "無法使用", "Unavailable"))),
+        Row::new("KernelSU").trail(Trail::Text(l.pick(crate::texts::ext::UNAVAILABLE))),
     ]);
     if s.can_select_auto_patch() {
         out.extend(hits(&list.rows[..2], &[Action::AutoPatchMagisk(false), Action::AutoPatchMagisk(true)]));
@@ -1889,14 +1936,10 @@ pub fn install(cx: &Ctx) -> Frame {
     if cx.state.raphael_boot_switch {
         y = auto_patch_rows(&mut c, cx, y, &mut out);
     }
-    y = widgets::section(&mut c, t, f, y, l.pick(texts::common::OPTIONS));
-    let check = Row::new(l.pick(texts::install::VERIFY_SIGNATURES)).trail(Trail::Switch(cx.state.check_signature));
-    let signature = widgets::list(&mut c, t, f, y, &[check]);
-    out.extend(hits(&signature.rows, &[Action::Toggle(Switch::Signature)]));
-    y = signature.bottom;
     if cfg!(feature = "ab") && cx.state.recovery_partitions {
+        y = widgets::section(&mut c, t, f, y, l.pick(texts::common::OPTIONS));
         let row = Row::new(l.pick(texts::install::FLASH_SKYWARD_AGAIN)).trail(Trail::Switch(cx.state.keep_recovery));
-        let options = widgets::list(&mut c, t, f, y + t.m.card_gap, &[row]);
+        let options = widgets::list(&mut c, t, f, y, &[row]);
         out.extend(hits(&options.rows, &[Action::Toggle(Switch::KeepRecovery)]));
         y = widgets::footnote(&mut c, t, f, options.bottom, l.pick(texts::install::FLASH_SKYWARD_AGAIN_NOTE));
     }
@@ -1920,11 +1963,7 @@ fn install_title(l: Lang, source: Source) -> &'static str {
 
 fn install_description(state: &State) -> &'static str {
     if state.raphael_layout == Some(false) {
-        return state.lang.among(
-            "当前为静态分区。请选择适合本机分区容量的静态全量 ROM 或镜像。安装动态 ROM 前须手动切换分区类型。",
-            "目前為靜態分割區。請選擇符合本機分割區容量的靜態完整 ROM 或映像檔。安裝動態 ROM 前須手動切換分割區類型。",
-            "Static partitions are active. Choose a full ROM or image for the static layout that fits your partitions. Switch layouts manually before installing a dynamic ROM.",
-        );
+        return state.lang.pick(crate::texts::ext::STATIC_LAYOUT_INSTALL_NOTE);
     }
     state.lang.pick(match (state.raphael_retrofit, state.dual_boot) {
         (true, _) => texts::install::WHAT_RAPHAEL_RETROFIT,
@@ -2148,7 +2187,7 @@ pub fn installing(cx: &Ctx) -> Frame {
             // picked, and a logical one to the slot the phone runs from,
             // which is shown with nothing to pick; super is in no slot.
             let Some(partition) = choice.partition else {
-                let note = l.among("请选择镜像对应的分区。Skyward 不判断镜像是否适配。", "請選擇映像對應的分割區。Skyward 不判斷映像是否相容。", "Choose the partition for this image. Skyward does not check image compatibility.");
+                let note = l.pick(crate::texts::ext::CHOOSE_IMAGE_PART_NOTE);
                 let bottom = widgets::footnote(&mut c, t, f, parts.bottom, note);
                 return Frame::new(t, fit(c, t, bottom), out, install_title(l, s.source), top);
             };
@@ -2277,21 +2316,21 @@ pub fn installing(cx: &Ctx) -> Frame {
             let name = s.package_name.as_deref().unwrap_or(l.pick(texts::installing::FLASHABLE_ZIP));
             let detail = l.pick(texts::installing::SCRIPT_WARNING);
             let mut y = widgets::list(&mut c, t, f, top, &[standing(name, ORANGE, Icon::Install, detail)]).bottom;
-            let responsibility = l.among("请自行确认包的来源、机型与分区布局。Skyward 不验证兼容性。", "請自行確認套件的來源、機型與分割區配置。Skyward 不驗證相容性。", "Confirm the package source, device and partition layout. Skyward does not check compatibility.");
+            let responsibility = l.pick(crate::texts::ext::CONFIRM_ZIP_COMPAT_NOTE);
             y = widgets::footnote(&mut c, t, f, y, responsibility);
             if *dynamic {
-                let note = l.among("检测到 dynamic_partitions_op_list：这是动态分区包。", "偵測到 dynamic_partitions_op_list：這是動態分割區套件。", "Dynamic partition package: contains dynamic_partitions_op_list.");
+                let note = l.pick(crate::texts::ext::DYNAMIC_ZIP_DETECTED);
                 y = widgets::footnote(&mut c, t, f, y, note);
                 if !s.raphael_retrofit {
-                    let note = l.among("当前未处于动态分区模式，Skyward 不会代为切换布局。", "目前未處於動態分割區模式，Skyward 不會代為切換配置。", "The current layout is not dynamic. Skyward will not switch it for you.");
+                    let note = l.pick(crate::texts::ext::NOT_DYNAMIC_LAYOUT_NOTE);
                     y = widgets::footnote(&mut c, t, f, y, note);
                 }
             }
             if *cust_pool {
-                let note = l.among("此包将使用 cust 作为动态池的一部分，原 cust 内容可能被覆盖。", "此套件將使用 cust 作為動態池的一部分，原 cust 內容可能被覆寫。", "This ZIP uses cust as pool storage. Its existing contents may be overwritten.");
+                let note = l.pick(crate::texts::ext::ZIP_USES_CUST_POOL);
                 y = widgets::footnote(&mut c, t, f, y, note);
             } else if *dynamic && s.raphael_retrofit {
-                let note = l.among("若从三承载池切回独立 cust，正在使用的旧 ROM 布局可能被清除。请完成全量 ROM 安装。", "若從三承載池切回獨立 cust，正在使用的舊 ROM 配置可能被清除。請完成完整 ROM 安裝。", "Leaving a three-device pool can invalidate the existing ROM. Finish installing the full ROM before rebooting.");
+                let note = l.pick(crate::texts::ext::LEAVE_THREE_POOL_NOTE);
                 y = widgets::footnote(&mut c, t, f, y, note);
             }
             if let Some(note) = fmt::snapshot_script_note(l, &i.snapshot) {
@@ -2331,7 +2370,7 @@ pub fn installing(cx: &Ctx) -> Frame {
             widgets::footnote(&mut c, t, f, y, l.pick(texts::installing::MORE_COMMANDS))
         }
         Install::PatchingBoot => widgets::progress_card(&mut c, t, f, top,
-            l.among("正在用 Magisk 修补 Boot", "正在用 Magisk 修補 Boot", "Patching Boot with Magisk"), "", None),
+            l.pick(crate::texts::ext::PATCHING_BOOT_MAGISK), "", None),
         Install::Finished { outcome, damage } => {
             let y = finished(&mut c, cx, top, outcome, damage.as_ref(), &mut out, &mut rows);
             match &s.root.post_install_message {
@@ -2356,14 +2395,14 @@ fn asked_package(c: &mut Canvas, cx: &Ctx, y: f32) -> f32 {
 
 fn post_install_wipe(c: &mut Canvas, cx: &Ctx, top: f32, out: &mut Vec<Hit>) -> f32 {
     let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
-    let y = widgets::section(c, t, f, top, l.among("安装后清理", "安裝後清理", "Post-install wipe"));
+    let y = widgets::section(c, t, f, top, l.pick(crate::texts::ext::POST_INSTALL_WIPE));
     let [data, cache] = s.post_install_wipe;
-    let mut rows = vec![Row::new(l.among("清除 Data", "清除 Data", "Wipe Data"))
-        .subtitle(l.among("删除应用和内部存储文件，不可撤销", "刪除應用程式與內部儲存檔案，無法復原", "Permanently deletes apps and internal storage files"))
+    let mut rows = vec![Row::new(l.pick(crate::texts::ext::WIPE_DATA))
+        .subtitle(l.pick(crate::texts::ext::WIPE_DATA_SUB))
         .trail(Trail::Check(data))];
     let mut actions = vec![Action::PostInstallData];
     if s.cache_partition {
-        rows.push(Row::new(l.among("清除 Cache", "清除 Cache", "Wipe Cache")).trail(Trail::Check(cache)));
+        rows.push(Row::new(l.pick(crate::texts::ext::WIPE_CACHE)).trail(Trail::Check(cache)));
         actions.push(Action::PostInstallCache);
     }
     let list = widgets::list(c, t, f, y, &rows);
@@ -2645,8 +2684,8 @@ pub fn backup(cx: &Ctx) -> Frame {
     let top = t.m.content_top;
     let y = widgets::section_first(&mut c, t, f, top, l.pick(texts::backup::CONTENTS));
     let system = if !s.system_backup_available {
-        l.among("安装 ROM 后可备份系统分区", "安裝 ROM 後可備份系統分割區", "Available after installing a ROM")
-    } else if s.raphael_retrofit { l.among("super 后端：system、vendor、参与的 cust", "super 後端：system、vendor、參與的 cust", "Super backing devices: system, vendor, and cust if used") }
+        l.pick(crate::texts::ext::BACKUP_SYS_AFTER_ROM)
+    } else if s.raphael_retrofit { l.pick(crate::texts::ext::SUPER_BACKING_DEVS) }
     else if s.stock_backup { "system, vendor" } else { fmt::snapshot_backup_note(l, &i.snapshot).unwrap_or(l.pick(texts::backup::SYSTEM_HOLDS)) };
     let (data, media) = match s.data == Data::Open {
         true => (texts::backup::DATA_HOLDS, texts::backup::MEDIA_HOLDS),
@@ -2655,7 +2694,7 @@ pub fn backup(cx: &Ctx) -> Frame {
     let boot = if s.stock_backup { "boot, recovery, dtbo, vbmeta" } else { l.pick(texts::backup::BOOT_HOLDS) };
     let modem = l.pick(texts::backup::MODEM_HOLDS);
     let media = if s.raphael_staging {
-        l.among("Android 尚未初始化共享存储", "Android 尚未初始化共用儲存空間", "Android shared storage is not initialized")
+        l.pick(crate::texts::ext::SHARED_STORAGE_UNINIT)
     } else { l.pick(media) };
     let subs = [boot, system, l.pick(data), media, modem];
     let shown: &[usize] = if s.stock_backup && s.data != Data::Open { &[0, 1, 4] } else { &[0, 1, 2, 3, 4] };
@@ -2667,7 +2706,7 @@ pub fn backup(cx: &Ctx) -> Frame {
     let mut bottom = parts.bottom;
     if !s.backup_images.is_empty() {
         let count = s.backup_images.iter().filter(|(name, _, _)| s.backup_images_selected.contains(name)).count();
-        let summary = format!("{} {}", l.among("已选", "已選", "Selected:"), count);
+        let summary = format!("{} {}", l.pick(crate::texts::ext::SELECTED_PREFIX), count);
         let images = widgets::list(&mut c, t, f, bottom + t.m.dp(12.0), &[Row::new(backup_images_title(l)).subtitle(&summary).trail(Trail::Arrow)]);
         out.push(Hit { rect: images.rows[0], action: Action::Open(Screen::BackupImages) });
         bottom = images.bottom;
@@ -2697,8 +2736,8 @@ pub fn backup(cx: &Ctx) -> Frame {
     let options = widgets::list(&mut c, t, f, y, &[
         Row::new(l.pick(texts::backup::COMPRESS)).subtitle(l.pick(texts::backup::COMPRESS_NOTE)).trail(Trail::Switch(s.compress)),
         Row::new(l.pick(texts::backup::VERIFY)).subtitle(l.pick(texts::backup::VERIFY_NOTE)).trail(Trail::Switch(s.verify)),
-        Row::new(l.among("密码加密", "密碼加密", "Password encryption"))
-            .subtitle(l.among("忘记密码将无法恢复", "忘記密碼將無法還原", "Cannot restore without the password"))
+        Row::new(l.pick(crate::texts::ext::PWD_ENCRYPTION))
+            .subtitle(l.pick(crate::texts::ext::PWD_FORGOT_WARNING))
             .trail(Trail::Switch(s.encrypt_backup)),
     ]);
     out.push(Hit { rect: options.rows[0], action: Action::Toggle(Switch::Compress) });
@@ -2706,17 +2745,9 @@ pub fn backup(cx: &Ctx) -> Frame {
     out.push(Hit { rect: options.rows[2], action: Action::ToggleBackupEncryption });
     let mut y = widgets::footnote(&mut c, t, f, options.bottom, l.pick(texts::backup::NOTE));
     if s.only_a_internal_backup {
-        y = widgets::footnote(&mut c, t, f, y, l.among(
-            "格式化 Data 或清除内部存储会删除保存在内部存储的备份。",
-            "格式化 Data 或清除內部儲存空間會刪除保存在內部儲存空間的備份。",
-            "Formatting Data or wiping internal storage deletes backups saved in internal storage.",
-        ));
+        y = widgets::footnote(&mut c, t, f, y, l.pick(crate::texts::ext::BACKUP_INTERNAL_WIPE_NOTE));
     } else if s.stock_backup {
-        y = widgets::footnote(&mut c, t, f, y, l.among(
-            "\u{89e3}\u{5bc6}\u{540e}\u{53ef}\u{5c06} Data \u{548c}\u{5185}\u{90e8}\u{5b58}\u{50a8}\u{5907}\u{4efd}\u{5230} USB OTG\u{3002}",
-            "\u{89e3}\u{5bc6}\u{5f8c}\u{53ef}\u{5c07} Data \u{548c}\u{5167}\u{90e8}\u{5132}\u{5b58}\u{5099}\u{4efd}\u{5230} USB OTG\u{3002}",
-            "Unlock userdata to back up its files and internal storage to USB OTG.",
-        ));
+        y = widgets::footnote(&mut c, t, f, y, l.pick(crate::texts::ext::BACKUP_OTG_UNLOCK_NOTE));
     }
     let (label, danger) = confirm_label(Confirm::Backup, cx.state);
     let track = widgets::confirm(&mut c, t, f, y + t.m.dp(24.0), label, danger, s.confirm);
@@ -2725,7 +2756,7 @@ pub fn backup(cx: &Ctx) -> Frame {
 }
 
 fn backup_images_title(l: crate::lang::Lang) -> &'static str {
-    l.among("自定义分区镜像", "自訂分割區映像", "Custom partition images")
+    l.pick(crate::texts::ext::CUSTOM_PART_IMAGES)
 }
 
 fn backup_images(cx: &Ctx) -> Frame {
@@ -2733,7 +2764,7 @@ fn backup_images(cx: &Ctx) -> Frame {
     let top = t.m.content_top;
     let mut c = long_page(cx);
     let labels: Vec<_> = s.backup_images.iter().map(|(_, size, logical)| format!("{} · {}",
-        if *logical { l.among("逻辑分区", "邏輯分割區", "Logical") } else { l.among("物理分区", "實體分割區", "Physical") }, fmt::bytes(*size))).collect();
+        if *logical { l.pick(crate::texts::ext::LOGICAL_PART) } else { l.pick(crate::texts::ext::PHYSICAL_PART) }, fmt::bytes(*size))).collect();
     let rows: Vec<_> = s.backup_images.iter().zip(&labels).map(|((name, _, _), label)|
         Row::new(name).subtitle(label).trail(Trail::Check(s.backup_images_selected.contains(name)))).collect();
     let list = widgets::list(&mut c, t, f, top, &rows);
@@ -2744,21 +2775,21 @@ fn backup_images(cx: &Ctx) -> Frame {
 fn backup_password(cx: &Ctx, saving: bool) -> Frame {
     let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
     let title = if saving && s.backup_password_first.is_some() {
-        l.among("再次输入备份密码", "再次輸入備份密碼", "Confirm backup password")
+        l.pick(crate::texts::ext::CONFIRM_BACKUP_PWD)
     } else if saving {
-        l.among("设置备份密码", "設定備份密碼", "Set backup password")
+        l.pick(crate::texts::ext::SET_BACKUP_PWD)
     } else {
-        l.among("输入备份密码", "輸入備份密碼", "Enter backup password")
+        l.pick(crate::texts::ext::ENTER_BACKUP_PWD)
     };
     let mut c = page(cx);
     let mut out = Vec::new();
     let top = t.m.content_top;
-    let label = if saving { l.among("至少 8 个字符", "至少 8 個字元", "At least 8 characters") }
-        else { l.among("备份密码（不是锁屏密码）", "備份密碼（不是鎖定畫面密碼）", "Backup password (not the screen lock)") };
+    let label = if saving { l.pick(crate::texts::ext::MIN_8_CHARS) }
+        else { l.pick(crate::texts::ext::BACKUP_PWD_NOT_LOCK) };
     let y = widgets::section_first(&mut c, t, f, top, label);
     let masked = "•".repeat(s.backup_password.as_str().chars().count());
     let (_, caret) = widgets::text_field(&mut c, t, f, y, &masked);
-    keyboard_hits(&mut c, t, f, s, l.among("继续", "繼續", "Continue"), &mut out);
+    keyboard_hits(&mut c, t, f, s, l.pick(crate::texts::ext::CONTINUE_BTN), &mut out);
     Frame { caret: Some(caret), ..Frame::new(t, c, out, title, top) }
 }
 
@@ -2796,7 +2827,8 @@ pub fn restore(cx: &Ctx) -> Frame {
 pub fn restore_backup(cx: &Ctx) -> Frame {
     let (t, f, s, i, l) = (cx.t, cx.f, cx.state, cx.info, cx.state.lang);
     let (entry, chosen) = s.restore.as_ref().expect("the restore page shows a backup");
-    let mut c = long_page(cx);
+    let extra_rows = entry.held.as_ref().map_or(0, |h| h.images.len());
+    let mut c = sheet(cx, (t.m.h * 3).max(t.m.h + (extra_rows as f32 * t.m.dp(104.0)).ceil() as u32), t.pal.bg);
     let mut out = Vec::new();
     let top = t.m.content_top;
     let location = l.pick(texts::common::LOCATION);
@@ -2819,12 +2851,12 @@ pub fn restore_backup(cx: &Ctx) -> Frame {
                 facts.push((l.pick(texts::slot::TITLE), slot.letter().to_string()));
             }
             if let Some(dynamic) = held.raphael_layout {
-                facts.push((l.among("分区类型", "分割區類型", "Partition layout"), if dynamic {
-                    l.among("动态", "動態", "Dynamic")
-                } else { l.among("静态", "靜態", "Static") }.into()));
+                facts.push((l.pick(crate::texts::ext::PARTITION_LAYOUT), if dynamic {
+                    l.pick(crate::texts::ext::DYNAMIC_LAYOUT)
+                } else { l.pick(crate::texts::ext::STATIC_LAYOUT) }.into()));
             }
             if held.encrypted {
-                facts.push((l.among("加密", "加密", "Encryption"), l.among("需要备份密码", "需要備份密碼", "Backup password required").into()));
+                facts.push((l.pick(crate::texts::ext::ENCRYPTION), l.pick(crate::texts::ext::BACKUP_PWD_REQUIRED).into()));
             }
             let y = widgets::info_card(&mut c, t, f, top, &facts);
             let images = entry.restorable_images(s);
@@ -2834,10 +2866,9 @@ pub fn restore_backup(cx: &Ctx) -> Frame {
                 let y = if same_device { y } else {
                     widgets::footnote(&mut c, t, f, y, &texts::backup::refused::other_phone(l, &held.device))
                 };
-                let y = widgets::section(&mut c, t, f, y, l.pick(texts::restore::CONTENTS));
                 let kept: Vec<usize> = (0..BACKUP_PARTS.len()).filter(|&k| held.parts[k]).collect();
                 let members = held.contents.each_ref().map(|names| names.join(", "));
-                let unavailable = l.among("不可恢复", "無法還原", "Unavailable");
+                let unavailable = l.pick(crate::texts::ext::NOT_RESTORABLE);
                 let rows: Vec<Row> = kept.iter().map(|&k| {
                     let row = Row::new(l.pick(BACKUP_PARTS[k]));
                     let row = if members[k].is_empty() { row } else { row.subtitle(&members[k]) };
@@ -2845,18 +2876,20 @@ pub fn restore_backup(cx: &Ctx) -> Frame {
                 }).collect();
                 let mut bottom = y;
                 if !rows.is_empty() {
-                    let list = widgets::list(&mut c, t, f, bottom, &rows);
+                    let sec = widgets::section(&mut c, t, f, bottom, l.pick(texts::restore::CONTENTS));
+                    let list = widgets::list(&mut c, t, f, sec, &rows);
                     out.extend(list.rows.iter().zip(&kept).filter(|&(_, &k)| allowed[k])
                         .map(|(&rect, &k)| Hit { rect, action: Action::RestorePart(k) }));
                     bottom = list.bottom;
                 }
                 if !held.images.is_empty() {
+                    let sec = widgets::section(&mut c, t, f, bottom, l.pick(crate::texts::ext::SINGLE_PART_IMAGES));
                     let rows: Vec<Row> = held.images.iter().map(|name| {
                         let row = Row::new(name);
                         if same_device && images.contains(&name.as_str()) { row.trail(Trail::Check(s.restore_images.contains(name))) }
                         else { row.tag(unavailable).trail(Trail::None) }
                     }).collect();
-                    let list = widgets::list(&mut c, t, f, bottom, &rows);
+                    let list = widgets::list(&mut c, t, f, sec, &rows);
                     if same_device {
                         out.extend(list.rows.iter().zip(&held.images).filter_map(|(&rect, name)| {
                             images.iter().position(|&available| available == name).map(|index| Hit { rect, action: Action::RestoreImage(index) })
@@ -2865,16 +2898,10 @@ pub fn restore_backup(cx: &Ctx) -> Frame {
                     bottom = list.bottom;
                 }
                 if same_device && (kept.iter().any(|&k| !allowed[k]) || images.len() < held.images.len()) {
-                    bottom = widgets::footnote(&mut c, t, f, bottom, l.among(
-                        "不可恢复的内容仍显示在此。分区镜像要求匹配的布局和目标分区；系统镜像还需通过 ROM 状态检查。",
-                        "無法還原的內容仍顯示在此。分割區映像需要相符的配置和目標分割區；系統映像還需通過 ROM 狀態檢查。",
-                        "Unavailable items are shown for reference. Images require a matching layout and target partition; ROM images also require a compatible ROM state."));
+                    bottom = widgets::footnote(&mut c, t, f, bottom, l.pick(crate::texts::ext::UNRESTORABLE_NOTE));
                 }
                 if same_device && allowed[EFS_PART] {
-                    bottom = widgets::footnote(&mut c, t, f, bottom, l.among(
-                        "基带 / EFS 包含本机无线身份及校准数据，仅恢复这台手机自己的备份。",
-                        "基頻 / EFS 包含本機無線身分及校準資料，僅還原這部手機自己的備份。",
-                        "Baseband / EFS contains device-specific radio identity and calibration. Restore only a backup from this exact phone."));
+                    bottom = widgets::footnote(&mut c, t, f, bottom, l.pick(crate::texts::ext::EFS_RESTORE_WARNING));
                 }
                 if same_device && (allowed.contains(&true) || !images.is_empty()) {
                     let mut y = widgets::footnote(&mut c, t, f, bottom, l.pick(texts::restore::OVERWRITES));
@@ -3262,7 +3289,7 @@ fn fs_held(l: Lang, row: &FsRow, data: &Data) -> String {
     match (&row.filesystem, row.name == DATA_PARTITION) {
         (Some(filesystem), _) => filesystem.clone(),
         (None, true) => fmt::data(l, data).into(),
-        (None, false) if row.inspect_only && row.mount_point == "—" => l.among("不适用", "不適用", "Not applicable").into(),
+        (None, false) if row.inspect_only && row.mount_point == "—" => l.pick(crate::texts::ext::NOT_APPLICABLE).into(),
         (None, false) => l.pick(texts::filesystems::UNRECOGNIZED).into(),
     }
 }
@@ -3284,16 +3311,14 @@ pub fn filesystem(cx: &Ctx) -> Frame {
     ];
     let y = widgets::info_card(&mut c, t, f, top, &facts);
     if row.inspect_only {
-        let note = l.among("此分区仅供查看，不在此页修复或格式化。",
-            "此分割區僅供檢視，不在此頁修復或格式化。",
-            "This partition can be inspected, but not repaired or formatted here.");
+        let note = l.pick(crate::texts::ext::FS_INSPECT_ONLY);
         let y = widgets::footnote(&mut c, t, f, y, note);
         return Frame::new(t, fit(c, t, y), out, l.pick(texts::page::FILESYSTEMS), top);
     }
     let y = widgets::section(&mut c, t, f, y, l.pick(texts::common::ACTIONS));
     let chosen = |action: &FsAction| s.fs_action == *action;
     let remakes: Vec<String> = row.others.iter().map(|fs| if row.format_only() || row.filesystem.as_ref() == Some(fs) {
-        format!("{} ({fs})", l.among("擦除并格式化", "清除並格式化", "Erase and format"))
+        format!("{} ({fs})", l.pick(crate::texts::ext::ERASE_AND_FORMAT))
     } else { texts::filesystems::change_to(l, fs) }).collect();
     let made: Vec<String> = row.others.iter().map(|_| remade(row, s)).collect();
     let repair = Row::new(l.pick(texts::filesystems::REPAIR))
@@ -3318,10 +3343,7 @@ pub fn filesystem(cx: &Ctx) -> Frame {
         y = widgets::footnote(&mut c, t, f, y, l.pick(texts::filesystems::CANT_UNDO));
     }
     if row.format_only() {
-        y = widgets::footnote(&mut c, t, f, y, l.among(
-            "请先卸载此分区。擦除 ROM 分区后，可能需要重新刷入 ROM 才能开机。",
-            "請先卸載此分割區。清除 ROM 分割區後，可能需要重新刷入 ROM 才能開機。",
-            "Unmount this partition first. Erasing a ROM partition may require reinstalling the ROM to boot."));
+        y = widgets::footnote(&mut c, t, f, y, l.pick(crate::texts::ext::FS_UNMOUNT_ROM_NOTE));
     }
     let (label, danger) = confirm_label(Confirm::Filesystem, s);
     let track = widgets::confirm(&mut c, t, f, y + t.m.dp(24.0), label, danger, s.confirm);
@@ -3478,15 +3500,15 @@ fn boot_switch_progress(cx: &Ctx, work: &crate::app::PartWork, target: &str) -> 
     let mut c = long_page(cx);
     let top = t.m.content_top;
     let stages = [
-        l.among("校验目标镜像", "驗證目標映像", "Checking target images"),
-        l.among("准备临时回滚", "準備暫存復原", "Preparing rollback"),
-        l.among("写入并校验引导", "寫入並驗證引導", "Writing and verifying boot"),
+        l.pick(crate::texts::ext::CHECKING_TARGET_IMGS),
+        l.pick(crate::texts::ext::PREPARING_ROLLBACK),
+        l.pick(crate::texts::ext::WRITING_VERIFYING_BOOT),
     ];
     let phase = work.layout_stage.min(stages.len() - 1);
     let (detail, progress) = match &work.outcome {
         None => (stages[phase], Some(phase as f32 / stages.len() as f32)),
-        Some(Ok(())) => (l.among("校验通过，正在重启", "驗證通過，正在重新啟動", "Verified; restarting"), Some(1.0)),
-        Some(Err(_)) => (l.among("切换失败，未重启", "切換失敗，未重新啟動", "Switch failed; not restarted"), None),
+        Some(Ok(())) => (l.pick(crate::texts::ext::VERIFIED_RESTARTING), Some(1.0)),
+        Some(Err(_)) => (l.pick(crate::texts::ext::SWITCH_FAILED_NO_REBOOT), None),
     };
     let mut y = widgets::progress_card(&mut c, t, f, top, target, detail, progress);
     let mut actions = Vec::new();
@@ -3510,20 +3532,20 @@ fn layout_progress(cx: &Ctx, work: &crate::app::PartWork) -> Frame {
     let (theme, fonts, lang) = (cx.t, cx.f, cx.state.lang);
     let mut canvas = long_page(cx);
     let top = theme.m.content_top;
-    let title = lang.among("调整分区", "調整分割區", "Change partitions");
+    let title = lang.pick(crate::texts::ext::CHANGE_PARTITIONS);
     let stages = [
-        lang.among("检查并卸载分区", "檢查並卸載分割區", "Checking and unmounting partitions"),
-        lang.among("格式化 Data", "格式化 Data", "Formatting Data"),
-        lang.among("准备元数据分区", "準備中繼資料分割區", "Preparing metadata"),
-        lang.among("写入分区头", "寫入分割區標頭", "Writing partition headers"),
-        lang.among("验证目标布局", "驗證目標配置", "Verifying the target layout"),
+        lang.pick(crate::texts::ext::CHECKING_UNMOUNTING),
+        lang.pick(crate::texts::ext::FORMATTING_DATA),
+        lang.pick(crate::texts::ext::PREPARING_METADATA),
+        lang.pick(crate::texts::ext::WRITING_PART_HEADERS),
+        lang.pick(crate::texts::ext::VERIFYING_LAYOUT),
     ];
     let phase = work.layout_stage.min(stages.len() - 1);
     let (heading, detail, progress) = match &work.outcome {
         None => (title, stages[phase], phase as f32 / stages.len() as f32),
-        Some(Ok(())) => (lang.among("已写入，等待重启", "已寫入，等待重新啟動", "Changes written; restart required"),
-            lang.among("即将重启到恢复模式", "即將重新啟動到復原模式", "Restarting into recovery"), 1.0),
-        Some(Err(_)) => (lang.among("分区调整失败", "分割區調整失敗", "Partition change failed"), stages[phase],
+        Some(Ok(())) => (lang.pick(crate::texts::ext::WRITTEN_RESTART_REQ),
+            lang.pick(crate::texts::ext::RESTARTING_RECOVERY), 1.0),
+        Some(Err(_)) => (lang.pick(crate::texts::ext::PART_CHANGE_FAILED), stages[phase],
             phase as f32 / stages.len() as f32),
     };
     let mut bottom = widgets::progress_card(&mut canvas, theme, fonts, top, heading, detail, Some(progress));
@@ -3836,13 +3858,11 @@ fn skyward_online(c: &mut Canvas, cx: &Ctx, y: f32, out: &mut Vec<Hit>) -> f32 {
 }
 
 fn wlan_needs_rom(lang: Lang) -> &'static str {
-    lang.among("请先安装 ROM。Recovery WLAN 需要 ROM 的无线组件。",
-        "請先安裝 ROM。Recovery WLAN 需要 ROM 的無線元件。",
-        "Install a ROM first. Recovery WLAN needs its wireless components.")
+    lang.pick(crate::texts::ext::WLAN_NEEDS_ROM_NOTE)
 }
 
 fn manage_wlan(lang: Lang) -> &'static str {
-    lang.among("管理已保存的网络", "管理已儲存的網路", "Manage saved networks")
+    lang.pick(crate::texts::ext::MANAGE_SAVED_WLAN)
 }
 
 fn wlan_scan_group(cx: &Ctx, canvas: &mut Canvas, out: &mut Vec<Hit>, y: f32, networks: &[(usize, &Network)]) -> f32 {
@@ -3923,7 +3943,7 @@ pub fn wlan(cx: &Ctx) -> Frame {
                 .filter(|(_, network)| w.joined.as_ref().is_none_or(|joined| joined.ssid != network.ssid))
                 .partition(|(_, network)| s.saved_network(network).is_some());
             if !saved.is_empty() {
-                y = widgets::section(&mut c, t, f, y, l.among("已保存的 WLAN", "已儲存的 WLAN", "Saved WLAN"));
+                y = widgets::section(&mut c, t, f, y, l.pick(crate::texts::ext::SAVED_WLAN_TITLE));
                 y = wlan_scan_group(cx, &mut c, &mut out, y, &saved);
             }
             y = widgets::section(&mut c, t, f, y, l.pick(texts::wlan::NEARBY));
@@ -3950,13 +3970,13 @@ fn wlan_saved(cx: &Ctx) -> Frame {
     let mut out = Vec::new();
     let bottom = if state.saved_wlan.is_empty() {
         widgets::footnote(&mut canvas, theme, fonts, top,
-            lang.among("没有已保存的网络", "沒有已儲存的網路", "No saved networks"))
+            lang.pick(crate::texts::ext::NO_SAVED_WLAN))
     } else {
         let mut networks: Vec<_> = state.saved_wlan.iter().enumerate().collect();
         networks.sort_by(|(_, left), (_, right)| left.ssid.cmp(&right.ssid));
         let names: Vec<_> = networks.iter().map(|(_, network)| String::from_utf8_lossy(&network.ssid)).collect();
         let subtitles: Vec<_> = networks.iter().map(|(_, network)| format!("{} · {}", fmt::security(lang, network.security),
-            lang.among("点击删除保存", "點選刪除儲存", "Tap to forget"))).collect();
+            lang.pick(crate::texts::ext::TAP_TO_FORGET))).collect();
         let rows: Vec<_> = names.iter().zip(&subtitles).map(|(name, subtitle)| {
             Row::new(name.as_ref()).subtitle(subtitle)
                 .trail(Trail::None)
@@ -3970,7 +3990,7 @@ fn wlan_saved(cx: &Ctx) -> Frame {
 }
 
 fn save_network(lang: Lang, on: bool) -> Row<'static> {
-    Row::new(lang.among("保存网络", "儲存網路", "Save network")).trail(Trail::Switch(on))
+    Row::new(lang.pick(crate::texts::ext::SAVE_NETWORK)).trail(Trail::Switch(on))
 }
 
 fn password_options(cx: &Ctx, canvas: &mut Canvas, out: &mut Vec<Hit>, y: f32) {
@@ -4113,9 +4133,9 @@ pub fn wlan_network(cx: &Ctx) -> Frame {
 
 fn file_location_name(lang: Lang, location: FileLocation) -> &'static str {
     match location {
-        FileLocation::Storage => lang.among("内部存储", "內部儲存空間", "Internal storage"),
-        FileLocation::Usb => lang.among("U盘", "USB 隨身碟", "USB drive"),
-        FileLocation::Root => lang.among("根目录", "根目錄", "Root directory"),
+        FileLocation::Storage => lang.pick(crate::texts::ext::INTERNAL_STORAGE),
+        FileLocation::Usb => lang.pick(crate::texts::ext::USB_DRIVE),
+        FileLocation::Root => lang.pick(crate::texts::ext::ROOT_DIR),
     }
 }
 
@@ -4133,7 +4153,7 @@ pub fn media(cx: &Ctx) -> Frame {
         } else if let Some(status) = &view.status {
             widgets::footnote(&mut canvas, theme, fonts, theme.m.h as f32 - theme.m.dp(108.0), status);
         } else if view.frame.is_none() {
-            let loading = lang.among("正在打开…", "正在開啟…", "Opening…");
+            let loading = lang.pick(crate::texts::ext::OPENING);
             canvas.text_center(&fonts.heading, loading, center, theme.m.h as f32 / 2.0, theme.m.row_title_px, theme.pal.text);
         }
         if view.kind == crate::media::Kind::Image && view.frame.is_some() {
@@ -4152,7 +4172,7 @@ pub fn media(cx: &Ctx) -> Frame {
             }
         }
     }
-    Frame { header: false, ..Frame::new(theme, canvas, controls, lang.among("媒体查看器", "媒體檢視器", "Media viewer"), theme.m.content_top) }
+    Frame { header: false, ..Frame::new(theme, canvas, controls, lang.pick(crate::texts::ext::MEDIA_VIEWER), theme.m.content_top) }
 }
 
 pub fn file_places(cx: &Ctx) -> Frame {
@@ -4263,7 +4283,7 @@ pub fn row(screen: Screen, cx: &Ctx, i: usize, c: &mut Canvas) {
             let name = &s.wallpapers.as_ref().expect("listed wallpapers")[i];
             c.clear(t.pal.bg);
             let selected = s.wallpaper.as_ref().is_some_and(|(current, _)| current == name);
-            let detail = if selected { s.lang.among("已应用", "已套用", "Applied") } else { "" };
+            let detail = if selected { s.lang.pick(crate::texts::ext::APPLIED) } else { "" };
             let width = c.w as f32 - 2.0 * t.m.margin;
             c.fill_round_rect(t.m.margin, t.m.dp(3.0), width, c.h as f32 - t.m.dp(6.0), t.m.dp(12.0), t.pal.card);
             c.text_vc(&f.body, name, t.m.margin + t.m.dp(12.0), c.h as f32 * 0.4, t.m.dp(16.0), t.pal.text, Some(width - t.m.dp(24.0)));
