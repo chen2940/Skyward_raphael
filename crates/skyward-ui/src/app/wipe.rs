@@ -118,6 +118,7 @@ impl App {
         self.state.data_has_credential = false;
         self.state.remember_credential = false;
         self.state.file_transfer = false;
+        self.state.wifi_transfer = false;
         self.refresh();
     }
 

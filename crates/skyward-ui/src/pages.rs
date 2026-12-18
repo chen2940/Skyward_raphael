@@ -5,7 +5,7 @@ use crate::app::{
     ADDABLE, BACKUP_PARTS, DATA_PART, DATA_PARTITION, DOWNLOADS, EFS_PART, FASTBOOT_CHOICES, MEDIA_PART, SCREEN_OFF, SYSTEM_PART, TARGETS, TIME_ZONES, UTC, WIPES, installs, listed, starting,
 };
 use crate::canvas::Canvas;
-use crate::app::LineTarget;
+use crate::app::{ArchiveAction, GPT_CAPACITIES, LineTarget};
 use crate::color::Rgba;
 use crate::editor;
 use crate::files;
@@ -66,7 +66,6 @@ pub fn render(screen: Screen, cx: &Ctx) -> Frame {
         Screen::Home => home(cx),
         Screen::Tools => tools(cx),
         Screen::Aera => aera(cx),
-        Screen::AeraCatalog => aera_catalog(cx),
         Screen::AeraSettings => aera_settings(cx),
         Screen::InstallSettings => install_settings(cx),
         Screen::Clock => clock(cx),
@@ -74,6 +73,7 @@ pub fn render(screen: Screen, cx: &Ctx) -> Frame {
         Screen::FilePlaces => file_places(cx),
         Screen::Settings => settings(cx),
         Screen::Wallpaper => wallpaper(cx),
+        Screen::WifiTransfer => wifi_transfer(cx),
         Screen::Reboot => reboot(cx),
         Screen::BootSwitch => boot_switch(cx),
         Screen::Wipe => wipe(cx),
@@ -94,6 +94,7 @@ pub fn render(screen: Screen, cx: &Ctx) -> Frame {
         Screen::BackupPassword => backup_password(cx, true),
         Screen::RestorePassword => backup_password(cx, false),
         Screen::Advanced => advanced(cx),
+        Screen::GptRestore => gpt_restore(cx),
         Screen::Files => files(cx),
         Screen::Media => media(cx),
         Screen::FileInfo => file_info(cx),
@@ -153,6 +154,7 @@ pub fn confirm_label(which: Confirm, s: &State) -> (&'static str, bool) {
         Confirm::RemoveRootModule => return (s.lang.pick(crate::texts::ext::SWIPE_CONFIRM_REMOVE), true),
         Confirm::BootSwitch => (confirm::SWITCH_AND_REBOOT, true),
         Confirm::SwitchLayout => unreachable!(),
+        Confirm::RestoreGpt => return (s.lang.among("滑动还原分区表", "滑動還原分割區表", "Swipe to restore partition table"), true),
         Confirm::Wipe | Confirm::PostInstallWipe => (confirm::WIPE, true),
         Confirm::Flash => (confirm::FLASH, true),
         Confirm::Backup => (confirm::BACK_UP, false),
@@ -341,18 +343,41 @@ pub fn home(cx: &Ctx) -> Frame {
 }
 
 pub fn tools(cx: &Ctx) -> Frame {
-    let (t, f, l) = (cx.t, cx.f, cx.state.lang);
-    let mut c = long_page(cx);
-    let top = t.m.content_top;
-    let rows = [
-        Row::new(l.pick(CLOCK_TITLE)).icon(ORANGE, Icon::Clock),
-        Row::new(l.pick(CALCULATOR_TITLE)).icon(BLUE, Icon::More),
-        Row::new(l.pick(texts::page::FILES)).icon(BLUE, Icon::Folder),
-        Row::new(aera_title(l)).icon(BLUE, Icon::More),
-    ];
-    let list = widgets::list(&mut c, t, f, top, &rows);
-    let out = hits(&list.rows, &[Action::Open(Screen::Clock), Action::Open(Screen::Calculator), Action::Open(Screen::FilePlaces), Action::OpenAeraCatalog]);
-    Frame::new(t, fit(c, t, list.bottom), out, l.pick(TOOLS_TITLE), top)
+    let theme = cx.t;
+    let mut measure = Canvas::band(theme.m.w, theme.m.h, 0..0, 0..0, theme.pal.bg);
+    let (bottom, _) = draw_tools(cx, &mut measure);
+    let mut canvas = sheet(cx, fitted(theme, bottom), theme.pal.bg);
+    let (_, hits) = draw_tools(cx, &mut canvas);
+    let title = cx.state.lang.pick(TOOLS_TITLE);
+    let button = (cx.state.allow_aera_plugins && cx.state.data.storage_open())
+        .then_some((widgets::Glyph::Refresh, Action::ScanAera));
+    Frame { button, ..Frame::new(theme, canvas, hits, title, theme.m.content_top) }
+}
+
+fn draw_tools(cx: &Ctx, canvas: &mut Canvas) -> (f32, Vec<Hit>) {
+    let (theme, fonts, lang) = (cx.t, cx.f, cx.state.lang);
+    let mut rows = Vec::new();
+    let mut actions = Vec::new();
+    if cx.state.raphael_layout.is_some() {
+        rows.push(
+            Row::new(lang.among("手电筒", "手電筒", "Flashlight"))
+                .icon(ORANGE, Icon::Flashlight)
+                .trail(Trail::Switch(cx.state.torch_on)),
+        );
+        actions.push(Action::ToggleTorch);
+    }
+    rows.extend([
+        Row::new(lang.pick(CLOCK_TITLE)).icon(ORANGE, Icon::Clock),
+        Row::new(lang.pick(CALCULATOR_TITLE)).icon(BLUE, Icon::More),
+        Row::new(lang.pick(texts::page::FILES)).icon(BLUE, Icon::Folder),
+    ]);
+    actions.extend([Action::Open(Screen::Clock), Action::Open(Screen::Calculator), Action::Open(Screen::FilePlaces)]);
+    let list = widgets::list(canvas, theme, fonts, theme.m.content_top, &rows);
+    let mut out = hits(&list.rows, &actions);
+    let group_top = widgets::section(canvas, theme, fonts, list.bottom, aera_title(lang));
+    let (bottom, plugin_hits) = draw_aera_catalog(cx, canvas, group_top);
+    out.extend(plugin_hits);
+    (bottom, out)
 }
 
 fn aera_title(lang: Lang) -> &'static str {
@@ -363,28 +388,16 @@ fn aera_risk(lang: Lang) -> &'static str {
     lang.pick(crate::texts::ext::AERA_ROOT_WARNING)
 }
 
-fn aera_catalog(cx: &Ctx) -> Frame {
-    let theme = cx.t;
-    let mut measure = Canvas::band(theme.m.w, theme.m.h, 0..0, 0..0, theme.pal.bg);
-    let (bottom, _) = draw_aera_catalog(cx, &mut measure);
-    let mut canvas = sheet(cx, fitted(theme, bottom), theme.pal.bg);
-    let (_, hits) = draw_aera_catalog(cx, &mut canvas);
-    let title = aera_title(cx.state.lang);
-    let button = (cx.state.allow_aera_plugins && cx.state.data.storage_open())
-        .then_some((widgets::Glyph::Refresh, Action::ScanAera));
-    Frame { button, ..Frame::new(theme, canvas, hits, title, theme.m.content_top) }
-}
-
-fn draw_aera_catalog(cx: &Ctx, canvas: &mut Canvas) -> (f32, Vec<Hit>) {
+fn draw_aera_catalog(cx: &Ctx, canvas: &mut Canvas, top: f32) -> (f32, Vec<Hit>) {
     let (theme, fonts, lang) = (cx.t, cx.f, cx.state.lang);
     if !cx.state.allow_aera_plugins {
-        let bottom = widgets::paragraph(canvas, theme, fonts, theme.m.content_top, lang.pick(crate::texts::ext::AERA_DISABLED));
+        let bottom = widgets::paragraph(canvas, theme, fonts, top, lang.pick(crate::texts::ext::AERA_DISABLED));
         let list = widgets::list(canvas, theme, fonts, bottom + theme.m.card_gap, &[
             Row::new(lang.pick(crate::texts::ext::AERA_SETTINGS)),
         ]);
         return (list.bottom, hits(&list.rows, &[Action::Open(Screen::AeraSettings)]));
     }
-    let mut bottom = widgets::paragraph(canvas, theme, fonts, theme.m.content_top, lang.pick(crate::texts::ext::AERA_PLACE_HINT));
+    let mut bottom = widgets::paragraph(canvas, theme, fonts, top, lang.pick(crate::texts::ext::AERA_PLACE_HINT));
     let mut out = Vec::new();
     if let Some(saved) = &cx.state.aera_font_selection {
         let name = cx.state.aera_font.as_deref().unwrap_or(&saved.filename);
@@ -407,14 +420,31 @@ fn draw_aera_catalog(cx: &Ctx, canvas: &mut Canvas) -> (f32, Vec<Hit>) {
             }
             if catalog.rejected > 0 {
                 let label = lang.pick(crate::texts::ext::AERA_SKIPPED_PREFIX);
-                bottom = widgets::paragraph(canvas, theme, fonts, bottom, &format!("{label}{}", catalog.rejected));
+                let mut text = format!("{label}{}", catalog.rejected);
+                if catalog.rejected_unsigned > 0 && !cx.state.allow_unofficial_aera_plugins {
+                    let hint = lang.among(
+                        "（其中未签名包需在「AERA 插件设置」中允许非官方插件）",
+                        "（其中未簽章套件需在「AERA 外掛設定」中允許非官方外掛）",
+                        " (enable Unofficial plugins in AERA Settings for unsigned packages)",
+                    );
+                    text.push_str(hint);
+                }
+                bottom = widgets::paragraph(canvas, theme, fonts, bottom, &text);
             }
             if catalog.truncated {
                 bottom = widgets::paragraph(canvas, theme, fonts, bottom, lang.pick(crate::texts::ext::AERA_SCAN_LIMIT));
             }
             if !catalog.plugins.is_empty() {
-                let rows: Vec<_> = catalog.plugins.iter().map(|entry| Row::new(&entry.name).subtitle(&entry.details)
-                    .trail(if entry.launchable { Trail::Arrow } else { Trail::None })).collect();
+                let bg_tag = lang.among("后台", "背景", "BG");
+                let rows: Vec<_> = catalog.plugins.iter().map(|entry| {
+                    let running = entry.background || cx.state.aera_background.iter().any(|id| id == &entry.id);
+                    let mut row = Row::new(&entry.name).subtitle(&entry.details)
+                        .trail(if entry.launchable { Trail::Arrow } else { Trail::None });
+                    if running {
+                        row = row.tag(bg_tag);
+                    }
+                    row
+                }).collect();
                 let list = widgets::list(canvas, theme, fonts, bottom, &rows);
                 out.extend(list.rows.into_iter().zip(&catalog.plugins).enumerate()
                     .filter(|(_, (_, entry))| entry.launchable)
@@ -430,12 +460,26 @@ fn draw_aera_catalog(cx: &Ctx, canvas: &mut Canvas) -> (f32, Vec<Hit>) {
 
 fn aera(cx: &Ctx) -> Frame {
     if let Some(browser) = &cx.state.aera_browser { return aera_browser(cx, browser); }
+    if let Some(plugin) = &cx.state.aera {
+        if let Some(editor) = &plugin.text_editor {
+            return aera_text_editor(cx, plugin, editor);
+        }
+        if let Some(picker) = &plugin.file_picker {
+            return aera_file_picker(cx, picker);
+        }
+        if let Some(op) = &plugin.pending_operation {
+            return aera_operation_prompt(cx, plugin, op);
+        }
+    }
     let theme = cx.t;
     let mut measure = Canvas::band(theme.m.w, theme.m.h, 0..0, 0..0, theme.pal.bg);
     let (bottom, _) = draw_aera(cx, &mut measure);
     let mut canvas = sheet(cx, fitted(theme, bottom), theme.pal.bg);
     let (_, hits) = draw_aera(cx, &mut canvas);
-    Frame::new(theme, canvas, hits, "AERA", theme.m.content_top)
+    let title = cx.state.aera.as_ref()
+        .filter(|page| !page.title.is_empty())
+        .map_or_else(|| "AERA".into(), |page| std::borrow::Cow::Owned(page.title.clone()));
+    Frame::new(theme, canvas, hits, title, theme.m.content_top)
 }
 
 fn aera_browser(cx: &Ctx, browser: &crate::app::AeraBrowser) -> Frame {
@@ -606,30 +650,348 @@ fn aera_load_manager(cx: &Ctx, browser: &crate::app::AeraBrowser, canvas: &mut C
     }
 }
 
-fn draw_aera(cx: &Ctx, canvas: &mut Canvas) -> (f32, Vec<Hit>) {
-    let (t, f) = (cx.t, cx.f);
-    let mut y = t.m.content_top;
+fn aera_tone_color(t: &Theme, tone: crate::app::AeraTone) -> Rgba {
+    use crate::app::AeraTone;
+    match tone {
+        AeraTone::Normal => t.pal.text,
+        AeraTone::Good => Rgba::rgb(34, 165, 90),
+        AeraTone::Warning => Rgba::rgb(218, 138, 16),
+        AeraTone::Critical => t.pal.danger,
+        AeraTone::Accent => t.pal.accent,
+    }
+}
+
+fn aera_text_editor(cx: &Ctx, plugin: &crate::app::AeraPage, editor: &crate::app::AeraTextEditor) -> Frame {
+    use crate::app::AeraAction;
+    let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
+    let m = &t.m;
+    let mut c = page(cx);
     let mut out = Vec::new();
-    if let Some(plugin) = &cx.state.aera {
-        y = widgets::paragraph(canvas, t, f, y, &plugin.title);
-        if !plugin.body.is_empty() { y = widgets::paragraph(canvas, t, f, y, &plugin.body); }
-        for (id, label, disabled) in &plugin.buttons {
-            if *disabled { continue }
-            let rect = widgets::button(canvas, t, f, y, label);
-            y = rect.y + rect.h + t.m.dp(8.0);
-            out.push(Hit { rect, action: Action::AeraButton(*id) });
+    let mut y = m.content_top;
+    if !plugin.title.is_empty() {
+        y = widgets::footnote(&mut c, t, f, y, &plugin.title);
+    }
+    let display_text = if editor.flags.password {
+        "•".repeat(editor.line.as_str().chars().count())
+    } else {
+        editor.line.as_str().to_owned()
+    };
+    let (field_bottom, caret) = widgets::text_field(&mut c, t, f, y + m.dp(8.0), &display_text);
+    let mut next_y = field_bottom + m.dp(10.0);
+    if editor.line.is_empty() && !editor.placeholder.is_empty() {
+        next_y = widgets::footnote(&mut c, t, f, next_y, &editor.placeholder);
+    }
+    let gap = m.dp(8.0);
+    let total_w = m.w as f32 - m.margin * 2.0;
+    let btn_w = (total_w - gap * 2.0) / 3.0;
+    let btn_h = m.dp(44.0);
+    let actions = [
+        (l.pick(texts::common::CANCEL), AeraAction::CancelTextInput, t.pal.card, t.pal.text),
+        (l.among("清空", "清除", "Clear"), AeraAction::ClearTextInput, t.pal.card, t.pal.subtitle),
+        (l.among("完成", "完成", "Done"), AeraAction::SubmitTextInput, t.pal.accent, Rgba::rgb(255, 255, 255)),
+    ];
+    for (idx, (label, act, bg, fg)) in actions.into_iter().enumerate() {
+        let rect = Rect::new(m.margin + idx as f32 * (btn_w + gap), next_y + m.dp(6.0), btn_w, btn_h);
+        c.fill_round_rect(rect.x, rect.y, rect.w, rect.h, rect.h / 2.0, bg);
+        c.text_center_in(&f.heading, label, rect.x + rect.w / 2.0, rect.y + rect.h / 2.0, m.row_title_px, fg, rect.w - m.dp(12.0));
+        out.push(Hit { rect, action: Action::Aera(act) });
+    }
+    let enter = if editor.flags.multiline {
+        l.among("换行", "換行", "Newline")
+    } else {
+        l.among("完成", "完成", "Done")
+    };
+    keyboard_hits(&mut c, t, f, s, enter, &mut out);
+    Frame { caret: Some(caret), ..Frame::new(t, c, out, editor.title.clone(), m.content_top) }
+}
+
+fn aera_file_picker(cx: &Ctx, picker: &crate::app::AeraFilePicker) -> Frame {
+    let (t, l) = (cx.t, cx.state.lang);
+    let m = &t.m;
+    let mut measure = Canvas::band(m.w, m.h, 0..0, 0..0, t.pal.bg);
+    let (bottom, _) = draw_aera_file_picker(cx, picker, &mut measure);
+    let mut canvas = sheet(cx, fitted(t, bottom), t.pal.bg);
+    let (_, hits) = draw_aera_file_picker(cx, picker, &mut canvas);
+    let title = if picker.folders {
+        l.among("选择文件夹", "選擇資料夾", "Select Folder")
+    } else {
+        l.among("选择文件", "選擇檔案", "Select File")
+    };
+    Frame::new(t, canvas, hits, title, m.content_top)
+}
+
+fn draw_aera_file_picker(cx: &Ctx, picker: &crate::app::AeraFilePicker, canvas: &mut Canvas) -> (f32, Vec<Hit>) {
+    use crate::app::AeraAction;
+    let (t, f, l) = (cx.t, cx.f, cx.state.lang);
+    let m = &t.m;
+    let mut y = m.content_top;
+    let mut out = Vec::new();
+    y = widgets::paragraph(canvas, t, f, y, &picker.directory);
+    if !picker.extensions.is_empty() {
+        let filter_label = format!(
+            "{}: {}",
+            l.among("筛选", "篩選", "Filter"),
+            picker.extensions.join(", ")
+        );
+        y = widgets::footnote(canvas, t, f, y, &filter_label);
+    }
+    let gap = m.dp(8.0);
+    let total_w = m.w as f32 - m.margin * 2.0;
+    let btn_h = m.dp(42.0);
+    let can_up = picker.directory != "/" && !picker.directory.is_empty();
+    let count = 1 + usize::from(can_up) + usize::from(picker.folders);
+    let btn_w = (total_w - gap * (count.saturating_sub(1) as f32)) / count as f32;
+    let mut slot = 0;
+    let mut add_btn = |label: &str, act: AeraAction, bg: Rgba, fg: Rgba| {
+        let rect = Rect::new(m.margin + slot as f32 * (btn_w + gap), y + m.dp(6.0), btn_w, btn_h);
+        canvas.fill_round_rect(rect.x, rect.y, rect.w, rect.h, rect.h / 2.0, bg);
+        canvas.text_center_in(&f.heading, label, rect.x + rect.w / 2.0, rect.y + rect.h / 2.0, m.sub_px, fg, rect.w - m.dp(10.0));
+        out.push(Hit { rect, action: Action::Aera(act) });
+        slot += 1;
+    };
+    if can_up {
+        add_btn(l.among("上一级", "上一層", "Up"), AeraAction::PickUp, t.pal.card, t.pal.text);
+    }
+    if picker.folders {
+        add_btn(l.among("使用此文件夹", "使用此資料夾", "Use this folder"), AeraAction::PickUseFolder, t.pal.accent, Rgba::rgb(255, 255, 255));
+    }
+    add_btn(l.pick(texts::common::CANCEL), AeraAction::PickCancel, t.pal.card, t.pal.danger);
+    y += btn_h + m.dp(16.0);
+    match &picker.entries {
+        Ok(entries) if entries.is_empty() => {
+            y = widgets::paragraph(canvas, t, f, y, l.among("此目录没有可选项。", "此目錄沒有可選項。", "No matching items in this folder."));
         }
-        if !plugin.status.is_empty() { y = widgets::paragraph(canvas, t, f, y, &plugin.status); }
-        let mut rows = Vec::new();
-        for (id, name, value) in &plugin.metrics {
-            if *id == 0 {
-                if !rows.is_empty() { y = widgets::list(canvas, t, f, y, &rows).bottom; rows.clear(); }
-                y = widgets::paragraph(canvas, t, f, y, name);
-            } else {
-                rows.push(Row::new(name).trail(Trail::Value(value)));
+        Ok(entries) => {
+            let rows: Vec<_> = entries.iter().map(|entry| {
+                let mut row = Row::new(&entry.name);
+                if entry.is_dir {
+                    row = row.icon(BLUE, Icon::Folder).trail(Trail::Arrow);
+                } else {
+                    row = row.trail(Trail::None);
+                }
+                row
+            }).collect();
+            let list = widgets::list(canvas, t, f, y, &rows);
+            for (index, rect) in list.rows.into_iter().enumerate() {
+                out.push(Hit { rect, action: Action::Aera(AeraAction::PickNavigate(index)) });
+            }
+            y = list.bottom;
+        }
+        Err(error) => {
+            y = widgets::paragraph(canvas, t, f, y, error);
+        }
+    }
+    (y, out)
+}
+
+fn aera_operation_prompt(cx: &Ctx, plugin: &crate::app::AeraPage, op: &crate::app::AeraOperationPrompt) -> Frame {
+    use crate::app::AeraAction;
+    let (t, f, l) = (cx.t, cx.f, cx.state.lang);
+    let m = &t.m;
+    let mut c = long_page(cx);
+    let mut out = Vec::new();
+    let mut y = m.content_top;
+    if !plugin.title.is_empty() {
+        y = widgets::footnote(&mut c, t, f, y, &plugin.title);
+    }
+    y = widgets::paragraph_card(&mut c, t, f, y + m.dp(8.0), &op.prompt);
+    let gap = m.dp(10.0);
+    let total_w = m.w as f32 - m.margin * 2.0;
+    let half_w = (total_w - gap) / 2.0;
+    let btn_h = m.dp(48.0);
+    let btn_y = y + m.dp(18.0);
+    let cancel_rect = Rect::new(m.margin, btn_y, half_w, btn_h);
+    c.fill_round_rect(cancel_rect.x, cancel_rect.y, cancel_rect.w, cancel_rect.h, btn_h / 2.0, t.pal.card);
+    c.text_center_in(&f.heading, l.pick(texts::common::CANCEL), cancel_rect.x + cancel_rect.w / 2.0, cancel_rect.y + btn_h / 2.0, m.row_title_px, t.pal.text, cancel_rect.w - m.dp(12.0));
+    out.push(Hit { rect: cancel_rect, action: Action::Aera(AeraAction::DenyOperation(op.request_id)) });
+    let approve_rect = Rect::new(m.margin + half_w + gap, btn_y, half_w, btn_h);
+    let approve_bg = if op.destructive { t.pal.danger } else { t.pal.accent };
+    c.fill_round_rect(approve_rect.x, approve_rect.y, approve_rect.w, approve_rect.h, btn_h / 2.0, approve_bg);
+    c.text_center_in(&f.heading, l.among("允许", "允許", "Allow"), approve_rect.x + approve_rect.w / 2.0, approve_rect.y + btn_h / 2.0, m.row_title_px, Rgba::rgb(255, 255, 255), approve_rect.w - m.dp(12.0));
+    out.push(Hit { rect: approve_rect, action: Action::Aera(AeraAction::ApproveOperation(op.request_id)) });
+    Frame::new(t, fit(c, t, btn_y + btn_h), out, op.title.clone(), m.content_top)
+}
+
+fn draw_aera_button(
+    canvas: &mut Canvas,
+    t: &Theme,
+    f: &Fonts,
+    rect: Rect,
+    button: &crate::app::AeraButton,
+    readable: bool,
+) {
+    use crate::app::AeraButtonStyle;
+    let m = &t.m;
+    let (bg, title_fg, detail_fg) = if button.disabled {
+        (t.pal.card, t.pal.placeholder, t.pal.placeholder)
+    } else {
+        match button.style {
+            AeraButtonStyle::Primary => (t.pal.accent, Rgba::rgb(255, 255, 255), Rgba::rgb(255, 255, 255).with_alpha(215)),
+            AeraButtonStyle::Destructive => (t.pal.danger, Rgba::rgb(255, 255, 255), Rgba::rgb(255, 255, 255).with_alpha(215)),
+            AeraButtonStyle::Normal => (t.pal.card, t.pal.text, t.pal.subtitle),
+        }
+    };
+    let radius = if button.detail.is_empty() && !button.tile { rect.h / 2.0 } else { m.card_radius };
+    canvas.fill_round_rect(rect.x, rect.y, rect.w, rect.h, radius, bg);
+    let title_px = if readable { m.row_title_px * 1.1 } else { m.row_title_px };
+    let detail_px = if readable { m.sub_px * 1.1 } else { m.sub_px };
+    let pad = m.inner;
+    let max_w = (rect.w - pad * 2.0).max(16.0);
+    if button.detail.is_empty() {
+        canvas.text_center_in(&f.heading, &button.title, rect.x + rect.w / 2.0, rect.y + rect.h / 2.0, title_px, title_fg, max_w);
+    } else {
+        canvas.text_vc(&f.heading, &button.title, rect.x + pad, rect.y + rect.h * 0.36, title_px, title_fg, Some(max_w));
+        canvas.text_vc(&f.body, &button.detail, rect.x + pad, rect.y + rect.h * 0.68, detail_px, detail_fg, Some(max_w));
+    }
+}
+
+fn draw_aera(cx: &Ctx, canvas: &mut Canvas) -> (f32, Vec<Hit>) {
+    use crate::app::{AeraAction, AeraRow};
+    let (t, f, l) = (cx.t, cx.f, cx.state.lang);
+    let m = &t.m;
+    let mut y = m.content_top;
+    let mut out = Vec::new();
+    let Some(plugin) = &cx.state.aera else {
+        return (y, out);
+    };
+    if !plugin.body.is_empty() {
+        y = widgets::paragraph(canvas, t, f, y, &plugin.body);
+    }
+    if let Some(activity) = &plugin.activity {
+        let done = activity.progress.map(|value| (value as f32 / 10000.0).clamp(0.0, 1.0));
+        y = widgets::progress_card(canvas, t, f, y + m.dp(6.0), &activity.title, &activity.detail, done) + m.dp(6.0);
+        if activity.active && activity.cancellable && !activity.cancelling {
+            let rect = Rect::new(m.margin, y, m.w as f32 - m.margin * 2.0, m.dp(40.0));
+            canvas.fill_round_rect(rect.x, rect.y, rect.w, rect.h, rect.h / 2.0, t.pal.danger_soft);
+            canvas.text_center_in(&f.heading, l.pick(texts::common::CANCEL), rect.x + rect.w / 2.0, rect.y + rect.h / 2.0, m.sub_px, t.pal.danger, rect.w - m.dp(12.0));
+            out.push(Hit { rect, action: Action::Aera(AeraAction::CancelActivity) });
+            y = rect.y + rect.h + m.dp(8.0);
+        }
+    }
+    if plugin.background {
+        let rect = Rect::new(m.margin, y + m.dp(4.0), m.w as f32 - m.margin * 2.0, m.dp(38.0));
+        canvas.fill_round_rect(rect.x, rect.y, rect.w, rect.h, rect.h / 2.0, t.pal.card);
+        let label = l.among("后台运行中 · 点击彻底停止", "背景執行中 · 點擊徹底停止", "Running in background · Tap to stop");
+        canvas.text_center_in(&f.body, label, rect.x + rect.w / 2.0, rect.y + rect.h / 2.0, m.sub_px, t.pal.accent, rect.w - m.dp(16.0));
+        out.push(Hit { rect, action: Action::Aera(AeraAction::StopBackground) });
+        y = rect.y + rect.h + m.dp(10.0);
+    }
+
+    let mut metric_batch: Vec<(String, String, crate::app::AeraTone)> = Vec::new();
+    let flush_metrics = |canvas: &mut Canvas, y: &mut f32, batch: &mut Vec<(String, String, crate::app::AeraTone)>| {
+        if batch.is_empty() {
+            return;
+        }
+        let rows: Vec<_> = batch.iter().map(|(name, value, tone)| {
+            let mut row = Row::new(name).trail(Trail::Text(value));
+            if *tone != crate::app::AeraTone::Normal {
+                row = row.tint(aera_tone_color(t, *tone));
+            }
+            row
+        }).collect();
+        *y = widgets::list(canvas, t, f, *y + m.dp(4.0), &rows).bottom + m.dp(4.0);
+        batch.clear();
+    };
+
+    for row in &plugin.rows {
+        match row {
+            AeraRow::Section(title) => {
+                flush_metrics(canvas, &mut y, &mut metric_batch);
+                y = widgets::section(canvas, t, f, y, title);
+            }
+            AeraRow::Metric { title, value, tone, .. } => {
+                metric_batch.push((title.clone(), value.clone(), *tone));
+            }
+            AeraRow::Progress { title, detail, progress, tone, .. } => {
+                flush_metrics(canvas, &mut y, &mut metric_batch);
+                let frac = (*progress as f32 / 10000.0).clamp(0.0, 1.0);
+                let card_x = m.margin;
+                let card_w = m.w as f32 - m.margin * 2.0;
+                let x = card_x + m.inner;
+                let width = card_w - m.inner * 2.0;
+                let card_top = y + m.dp(6.0);
+                let title_y = card_top + m.dp(24.0);
+                let bar_y = title_y + m.dp(16.0);
+                let detail_y = bar_y + m.dp(22.0);
+                let card_h = if detail.is_empty() { m.dp(60.0) } else { m.dp(78.0) };
+                canvas.fill_round_rect(card_x, card_top, card_w, card_h, m.card_radius, t.pal.card);
+                canvas.text_vc(&f.heading, title, x, title_y, m.row_title_px, t.pal.text, Some(width));
+                let bar_h = m.dp(6.0);
+                let fill = if *tone == crate::app::AeraTone::Normal { t.pal.accent } else { aera_tone_color(t, *tone) };
+                canvas.fill_round_rect(x, bar_y, width, bar_h, bar_h / 2.0, t.pal.track);
+                if frac > 0.0 {
+                    canvas.fill_round_rect(x, bar_y, (width * frac).max(bar_h), bar_h, bar_h / 2.0, fill);
+                }
+                if !detail.is_empty() {
+                    canvas.text_vc(&f.body, detail, x, detail_y, m.sub_px, t.pal.subtitle, Some(width));
+                }
+                y = card_top + card_h + m.dp(4.0);
+            }
+            AeraRow::TextInput { id, title, value, placeholder, flags, .. } => {
+                flush_metrics(canvas, &mut y, &mut metric_batch);
+                let preview = if value.is_empty() {
+                    placeholder.as_str()
+                } else if flags.password {
+                    "••••••••"
+                } else {
+                    value.as_str()
+                };
+                let mut r = Row::new(title)
+                    .subtitle(if preview.is_empty() { l.among("点击输入", "點擊輸入", "Tap to edit") } else { preview })
+                    .trail(if flags.disabled { Trail::None } else { Trail::Arrow });
+                if flags.disabled {
+                    r = r.tint(t.pal.placeholder);
+                }
+                let list = widgets::list(canvas, t, f, y + m.dp(4.0), &[r]);
+                if !flags.disabled && let Some(rect) = list.rows.first().copied() {
+                    out.push(Hit { rect, action: Action::Aera(AeraAction::OpenTextInput(*id)) });
+                }
+                y = list.bottom + m.dp(4.0);
             }
         }
-        if !rows.is_empty() { y = widgets::list(canvas, t, f, y, &rows).bottom; }
+    }
+    flush_metrics(canvas, &mut y, &mut metric_batch);
+
+    if !plugin.buttons.is_empty() {
+        y += m.dp(8.0);
+        let total_w = m.w as f32 - m.margin * 2.0;
+        let grid = plugin.layout.grid() && total_w >= m.dp(280.0);
+        let readable = plugin.layout.readable();
+        let gap = m.dp(8.0);
+        if grid {
+            let col_w = (total_w - gap) / 2.0;
+            let row_h = m.dp(if readable { 70.0 } else { 60.0 });
+            for (index, button) in plugin.buttons.iter().enumerate() {
+                let col = (index % 2) as f32;
+                let row_y = y + (index / 2) as f32 * (row_h + gap);
+                let rect = Rect::new(m.margin + col * (col_w + gap), row_y, col_w, row_h);
+                draw_aera_button(canvas, t, f, rect, button, readable);
+                if !button.disabled {
+                    out.push(Hit { rect, action: Action::AeraButton(button.id) });
+                }
+            }
+            let rows = plugin.buttons.len().div_ceil(2);
+            y += rows as f32 * (row_h + gap);
+        } else {
+            for button in &plugin.buttons {
+                let h = m.dp(if button.detail.is_empty() {
+                    if readable { 54.0 } else { 48.0 }
+                } else if readable {
+                    68.0
+                } else {
+                    60.0
+                });
+                let rect = Rect::new(m.margin, y, total_w, h);
+                draw_aera_button(canvas, t, f, rect, button, readable);
+                if !button.disabled {
+                    out.push(Hit { rect, action: Action::AeraButton(button.id) });
+                }
+                y = rect.y + rect.h + gap;
+            }
+        }
+    }
+    if !plugin.status.is_empty() {
+        y = widgets::footnote(canvas, t, f, y + m.dp(4.0), &plugin.status);
     }
     (y, out)
 }
@@ -824,17 +1186,34 @@ pub fn settings(cx: &Ctx) -> Frame {
         Row::new(l.pick(texts::page::TIME_ZONE)).icon(ORANGE, Icon::Clock).trail(Trail::Value(s.zone_name())),
     ]);
     out.extend(hits(&general.rows, &[Action::Open(Screen::Wallpaper), Action::Open(Screen::Language), Action::Open(Screen::TimeZone)]));
-    y = widgets::section(&mut c, t, f, general.bottom, "USB");
+    y = widgets::section(&mut c, t, f, general.bottom, l.pick(texts::settings::FILE_TRANSFER));
     let can_transfer = s.data.storage_open();
-    let mut transfer = Row::new(l.pick(texts::settings::FILE_TRANSFER))
+    let mut transfer = Row::new(l.pick(crate::texts::ext::USB_MTP_TRANSFER))
         .icon(if can_transfer { BLUE } else { SLATE }, Icon::Usb)
         .trail(Trail::Switch(s.file_transfer_on()));
     if !can_transfer {
         transfer = transfer.tint(t.pal.subtitle);
     }
-    let usb = widgets::list(&mut c, t, f, y, &[transfer]);
+    let has_wifi_transfer = s.offers(Screen::WifiTransfer);
+    let mut transfer_rows = vec![transfer];
+    if has_wifi_transfer {
+        let wifi_status = if s.wifi_transfer_on() {
+            l.pick(crate::texts::ext::ENABLED)
+        } else {
+            l.pick(crate::texts::ext::DISABLED)
+        };
+        transfer_rows.push(
+            Row::new(l.pick(crate::texts::ext::WIFI_TRANSFER))
+                .icon(if s.wifi_transfer_on() { GREEN } else { BLUE }, Icon::Wlan)
+                .trail(Trail::Value(wifi_status)),
+        );
+    }
+    let usb = widgets::list(&mut c, t, f, y, &transfer_rows);
     if can_transfer {
-        out.extend(hits(&usb.rows, &[Action::Toggle(Switch::FileTransfer)]));
+        out.extend(hits(&usb.rows[..1], &[Action::Toggle(Switch::FileTransfer)]));
+    }
+    if has_wifi_transfer {
+        out.extend(hits(&usb.rows[1..2], &[Action::Open(Screen::WifiTransfer)]));
     }
     y = widgets::footnote(&mut c, t, f, usb.bottom, l.pick(texts::settings::FILE_TRANSFER_NOTE));
     y = widgets::section(&mut c, t, f, y, l.pick(crate::texts::ext::SETTINGS_SECURITY));
@@ -914,13 +1293,38 @@ pub fn wallpaper(cx: &Ctx) -> Frame {
     let mut c = long_page(cx);
     let top = t.m.content_top;
     let current = s.wallpaper.as_ref().map_or(l.pick(crate::texts::ext::DEFAULT_BG), |(name, _)| name.as_str());
+    let mut set_splash = Row::new(l.pick(crate::texts::ext::SET_AS_SPLASH));
+    if s.wallpaper.is_none() {
+        set_splash = set_splash
+            .subtitle(l.pick(crate::texts::ext::SELECT_WALLPAPER_FIRST))
+            .tint(t.pal.subtitle);
+    }
     let controls = widgets::list(&mut c, t, f, top, &[
         Row::new(l.pick(crate::texts::ext::CURRENT_WALLPAPER)).subtitle(current).trail(Trail::None),
+        set_splash,
         Row::new(l.pick(crate::texts::ext::RESTORE_DEFAULT_BG)),
     ]);
-    let mut out = vec![Hit { rect: controls.rows[1], action: Action::ClearWallpaper }];
-    let bottom = widgets::footnote(&mut c, t, f, controls.bottom, crate::wallpaper::SOURCE);
-    let mut y = bottom + t.m.card_gap;
+    let mut out = Vec::new();
+    if s.wallpaper.is_some() {
+        out.push(Hit { rect: controls.rows[1], action: Action::SetSplash });
+    }
+    out.push(Hit { rect: controls.rows[2], action: Action::ClearWallpaper });
+    let mut y = widgets::section(&mut c, t, f, controls.bottom, l.pick(crate::texts::ext::STARTUP_SPLASH));
+    let current_splash = s.splash.as_deref().unwrap_or(l.pick(crate::texts::ext::DEFAULT_SPLASH));
+    let mut clear_splash = Row::new(l.pick(crate::texts::ext::RESTORE_DEFAULT_SPLASH));
+    if s.splash.is_none() {
+        clear_splash = clear_splash.tint(t.pal.subtitle);
+    }
+    let splash_card = widgets::list(&mut c, t, f, y, &[
+        Row::new(l.pick(crate::texts::ext::CURRENT_SPLASH)).subtitle(current_splash).trail(Trail::None),
+        clear_splash,
+    ]);
+    if s.splash.is_some() {
+        out.push(Hit { rect: splash_card.rows[1], action: Action::ClearSplash });
+    }
+    y = widgets::footnote(&mut c, t, f, splash_card.bottom, l.pick(crate::texts::ext::SPLASH_FALLBACK_NOTE));
+    y = widgets::footnote(&mut c, t, f, y, crate::wallpaper::SOURCE);
+    y += t.m.card_gap;
     if !s.data.storage_open() {
         y = widgets::footnote(&mut c, t, f, y, l.pick(crate::texts::ext::WALLPAPER_UNLOCK_HINT));
         let unlock = widgets::list(&mut c, t, f, y, &[Row::new(l.pick(texts::page::DECRYPT))]);
@@ -944,6 +1348,61 @@ pub fn wallpaper(cx: &Ctx) -> Frame {
             Frame { button, ..Frame::new(t, fit(c, t, y), out, wallpaper_title(l), top) }
         }
     }
+}
+
+pub fn wifi_transfer(cx: &Ctx) -> Frame {
+    let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
+    let mut c = long_page(cx);
+    let mut out = Vec::new();
+    let top = t.m.content_top;
+    let ip = s.wlan_ip();
+    let storage_open = s.data.storage_open();
+    let ready = storage_open && ip.is_some();
+    let active = s.wifi_transfer_on();
+    let mut toggle = Row::new(l.pick(crate::texts::ext::WIFI_TRANSFER_SWITCH))
+        .icon(if active { GREEN } else if ready { BLUE } else { SLATE }, Icon::Wlan)
+        .trail(Trail::Switch(active));
+    if !ready {
+        toggle = toggle.tint(t.pal.subtitle);
+    }
+    let controls = widgets::list(&mut c, t, f, top, &[toggle]);
+    if ready {
+        out.extend(hits(&controls.rows, &[Action::Toggle(Switch::WifiTransfer)]));
+    }
+    let status_text = if active {
+        l.pick(texts::fastboot::RUNNING)
+    } else {
+        l.pick(crate::texts::ext::DISABLED)
+    };
+    let ip_text = ip.map_or_else(|| l.pick(crate::texts::ext::WIFI_NOT_CONNECTED).to_string(), |addr| addr.to_string());
+    let url_text = match (ip, active) {
+        (Some(addr), true) => format!("http://{addr}:{}", s.wifi_transfer_port),
+        (Some(addr), false) => format!("http://{addr}:{} ({})", s.wifi_transfer_port, l.pick(crate::texts::ext::DISABLED)),
+        (None, _) => l.pick(crate::texts::ext::UNAVAILABLE).to_string(),
+    };
+    let mut y = widgets::section(&mut c, t, f, controls.bottom, l.pick(crate::texts::ext::WIFI_TRANSFER_INFO));
+    y = widgets::info_card(&mut c, t, f, y, &[
+        (l.pick(texts::wlan::STATUS), status_text.to_string()),
+        (l.pick(texts::wlan::IP_ADDRESS), ip_text),
+        (l.pick(crate::texts::ext::WIFI_TRANSFER_URL), url_text),
+        (l.pick(crate::texts::ext::WIFI_TRANSFER_ROOT), "/sdcard".to_string()),
+    ]);
+    if !storage_open {
+        y = widgets::footnote(&mut c, t, f, y, l.pick(crate::texts::ext::WIFI_TRANSFER_UNLOCK_HINT));
+        let unlock = widgets::list(&mut c, t, f, y + t.m.card_gap, &[Row::new(l.pick(texts::page::DECRYPT))]);
+        out.extend(hits(&unlock.rows, &[Action::Open(Screen::Decrypt)]));
+        y = unlock.bottom;
+    } else if ip.is_none() {
+        y = widgets::footnote(&mut c, t, f, y, l.pick(crate::texts::ext::WIFI_TRANSFER_WLAN_HINT));
+        let wlan = widgets::list(&mut c, t, f, y + t.m.card_gap, &[Row::new(l.pick(texts::page::WLAN)).icon(BLUE, Icon::Wlan)]);
+        out.extend(hits(&wlan.rows, &[Action::Open(Screen::Wlan)]));
+        y = wlan.bottom;
+    } else if active {
+        y = widgets::footnote(&mut c, t, f, y, l.pick(crate::texts::ext::WIFI_TRANSFER_RUNNING_NOTE));
+    } else {
+        y = widgets::footnote(&mut c, t, f, y, l.pick(crate::texts::ext::WIFI_TRANSFER_READY_NOTE));
+    }
+    Frame::new(t, fit(c, t, y), out, l.pick(crate::texts::ext::WIFI_TRANSFER), top)
 }
 
 /// What the settings page says beside its Skyward update entry: an update
@@ -3184,7 +3643,7 @@ pub fn advanced(cx: &Ctx) -> Frame {
         #[cfg(feature = "ab")]
         Row::new(l.pick(texts::page::UPDATE)).icon(GREEN, Icon::Layers).trail(Trail::Value(update_value(cx))),
     ]);
-    let out = hits(&tools.rows, &[
+    let mut out = hits(&tools.rows, &[
         Action::Open(Screen::Terminal),
         #[cfg(feature = "ab")]
         Action::Open(Screen::Relabel),
@@ -3193,7 +3652,66 @@ pub fn advanced(cx: &Ctx) -> Frame {
         #[cfg(feature = "ab")]
         Action::Open(Screen::Update),
     ]);
-    Frame::new(t, fit(c, t, tools.bottom), out, l.pick(texts::page::ADVANCED), top)
+    let mut bottom = tools.bottom;
+    if cx.state.raphael_layout.is_some() {
+        let restore = widgets::list(&mut c, t, f, bottom + t.m.card_gap, &[
+            Row::new(gpt_restore_title(l)).icon(RED, Icon::Layers),
+        ]);
+        out.extend(hits(&restore.rows, &[Action::Open(Screen::GptRestore)]));
+        bottom = restore.bottom;
+    }
+    Frame::new(t, fit(c, t, bottom), out, l.pick(texts::page::ADVANCED), top)
+}
+
+fn gpt_restore_title(lang: Lang) -> &'static str {
+    lang.among("还原分区表", "還原分割區表", "Restore partition table")
+}
+
+fn gpt_restore(cx: &Ctx) -> Frame {
+    let (t, f, s, lang) = (cx.t, cx.f, cx.state, cx.state.lang);
+    let mut canvas = long_page(cx);
+    let top = t.m.content_top;
+    let mut actions = Vec::new();
+    let mut bottom = widgets::paragraph(&mut canvas, t, f, top, lang.among(
+        "用于给 Mindows、HaikOS 等改变分区的行为恢复 Data 空间。",
+        "用於恢復被 Mindows、HaikOS 等重新分割占用的 Data 空間。",
+        "Recover Data space after repartitioning for Mindows, HaikOS, or similar systems.",
+    ));
+    match &s.gpt_restore {
+        Some(Ok(info)) => {
+            let detected = info.detected.map_or_else(|| lang.among("未识别", "未辨識", "Unknown").into(), |size| format!("{size} GB"));
+            let physical = fmt::file_size(info.bytes);
+            let facts = [(lang.among("物理 UFS 容量", "實體 UFS 容量", "Physical UFS size"), physical)];
+            bottom = widgets::info_card(&mut canvas, t, f, bottom + t.m.card_gap, &facts);
+            let options = GPT_CAPACITIES.map(|size| format!("{size} GB"));
+            let automatic = format!("{} · {detected}", lang.among("自动识别", "自動辨識", "Automatic"));
+            let mut rows = vec![Row::new(&automatic).trail(Trail::Check(s.gpt_capacity.is_none()))];
+            rows.extend(GPT_CAPACITIES.iter().zip(&options).map(|(&capacity, label)| {
+                Row::new(label).trail(Trail::Check(s.gpt_capacity == Some(capacity)))
+            }));
+            let list = widgets::list(&mut canvas, t, f, bottom + t.m.card_gap, &rows);
+            let capacities = std::iter::once(Action::GptCapacity(None))
+                .chain(GPT_CAPACITIES.map(|size| Action::GptCapacity(Some(size)))).collect::<Vec<_>>();
+            actions.extend(hits(&list.rows, &capacities));
+            bottom = list.bottom;
+            if s.gpt_restore_choice().is_some() {
+                bottom = widgets::paragraph(&mut canvas, t, f, bottom + t.m.card_gap, lang.among(
+                    "此操作会删除自定义分区。重启 Recovery 后将格式化 Data 和 Metadata，清除 System、Vendor 和 Cust 的文件系统头。请先备份，再安装适用的静态分区 ROM。",
+                    "此操作會刪除自訂分割區。重新啟動 Recovery 後將格式化 Data 和 Metadata，清除 System、Vendor 和 Cust 的檔案系統標頭。請先備份，再安裝適用的靜態分割區 ROM。",
+                    "This removes custom partitions. Restarting Recovery formats Data and Metadata and clears System, Vendor and Cust filesystem headers. Back up first, then install a compatible static-layout ROM.",
+                ));
+                let (label, danger) = confirm_label(Confirm::RestoreGpt, s);
+                let track = widgets::confirm(&mut canvas, t, f, bottom + t.m.card_gap, label, danger, s.confirm);
+                actions.push(Hit { rect: track, action: Action::Confirm(Confirm::RestoreGpt) });
+                bottom = track.y + track.h;
+            } else {
+                bottom = widgets::footnote(&mut canvas, t, f, bottom, lang.among("请选择与实际 UFS 容量匹配的规格。", "請選擇與實際 UFS 容量相符的規格。", "Select a capacity matching the physical UFS device."));
+            }
+        }
+        Some(Err(why)) => bottom = widgets::footnote(&mut canvas, t, f, bottom, why),
+        None => bottom = widgets::footnote(&mut canvas, t, f, bottom, lang.pick(texts::installing::GETTING_READY)),
+    }
+    Frame::new(t, fit(canvas, t, bottom), actions, gpt_restore_title(lang), top)
 }
 
 /// Giving the data partition's files the SELinux labels the installed
@@ -4283,11 +4801,17 @@ pub fn row(screen: Screen, cx: &Ctx, i: usize, c: &mut Canvas) {
             let name = &s.wallpapers.as_ref().expect("listed wallpapers")[i];
             c.clear(t.pal.bg);
             let selected = s.wallpaper.as_ref().is_some_and(|(current, _)| current == name);
-            let detail = if selected { s.lang.pick(crate::texts::ext::APPLIED) } else { "" };
+            let is_splash = s.splash.as_deref() == Some(name.as_str());
+            let detail = match (selected, is_splash) {
+                (true, true) => format!("{}  ·  {}", s.lang.pick(crate::texts::ext::APPLIED), s.lang.pick(crate::texts::ext::STARTUP_SPLASH)),
+                (true, false) => s.lang.pick(crate::texts::ext::APPLIED).to_string(),
+                (false, true) => s.lang.pick(crate::texts::ext::STARTUP_SPLASH).to_string(),
+                (false, false) => String::new(),
+            };
             let width = c.w as f32 - 2.0 * t.m.margin;
             c.fill_round_rect(t.m.margin, t.m.dp(3.0), width, c.h as f32 - t.m.dp(6.0), t.m.dp(12.0), t.pal.card);
             c.text_vc(&f.body, name, t.m.margin + t.m.dp(12.0), c.h as f32 * 0.4, t.m.dp(16.0), t.pal.text, Some(width - t.m.dp(24.0)));
-            c.text_vc(&f.body, detail, t.m.margin + t.m.dp(12.0), c.h as f32 * 0.73, t.m.dp(12.0), t.pal.subtitle, Some(width - t.m.dp(24.0)));
+            c.text_vc(&f.body, &detail, t.m.margin + t.m.dp(12.0), c.h as f32 * 0.73, t.m.dp(12.0), t.pal.subtitle, Some(width - t.m.dp(24.0)));
         }
         Screen::Files | Screen::Choose(_) => {
             let folder = cx.state.folder(screen);
@@ -4337,6 +4861,10 @@ pub fn file_info(cx: &Ctx) -> Frame {
     if e.kind == FileKind::File {
         rows.push(Row::new(l.pick(texts::files::EDIT)));
         acts.push(Action::EditEntry);
+    }
+    if s.file_location != FileLocation::Usb && let Some(action) = ArchiveAction::for_entry(e) {
+        rows.push(Row::new(action.label(l)));
+        acts.push(Action::ArchiveEntry(action));
     }
     rows.extend([Row::new(l.pick(texts::files::COPY)), Row::new(l.pick(texts::files::MOVE_TO)), Row::new(l.pick(texts::files::RENAME))]);
     acts.extend([Action::PickEntry(FileOp::Copy), Action::PickEntry(FileOp::Move), Action::RenameEntry]);
@@ -4450,7 +4978,8 @@ pub fn file_job(cx: &Ctx) -> Frame {
     let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
     let job = s.job.as_ref().expect("the job page shows work on files");
     let path = match &job.task {
-        FileTask::Copy { path, .. } | FileTask::Move { path, .. } | FileTask::Delete { path } => path,
+        FileTask::Copy { path, .. } | FileTask::Move { path, .. } | FileTask::Delete { path }
+        | FileTask::Archive { path, .. } => path,
     };
     use texts::files::job as said;
     let name = Path::new(path).file_name().map_or_else(|| path.clone(), |n| n.to_string_lossy().into_owned());
@@ -4465,6 +4994,10 @@ pub fn file_job(cx: &Ctx) -> Frame {
         (Some((_, entries)), FileTask::Copy { .. }) => (said::copied_items(l, entries.0, entries.1), share(entries)),
         (Some((_, entries)), FileTask::Move { .. }) => (said::moved_items(l, entries.0, entries.1), share(entries)),
         (Some((_, entries)), FileTask::Delete { .. }) => (said::deleted_items(l, entries.0, entries.1), share(entries)),
+        (Some((bytes, entries)), FileTask::Archive { action, .. }) => (
+            format!("{} · {}", action.label(l), fmt::file_size(bytes.0)),
+            if bytes.1 > 0 { share(bytes) } else { share(entries) },
+        ),
     };
     let mut c = page(cx);
     let top = t.m.content_top;
@@ -4486,6 +5019,8 @@ pub fn file_job(cx: &Ctx) -> Frame {
                 (JobEnd::Failed(why), FileTask::Copy { .. }) => said::copy_failed(l, why),
                 (JobEnd::Failed(why), FileTask::Move { .. }) => said::move_failed(l, why),
                 (JobEnd::Failed(why), FileTask::Delete { .. }) => said::delete_failed(l, why),
+                (JobEnd::Stopped, FileTask::Archive { .. }) => l.pick(texts::common::STOPPED).to_string(),
+                (JobEnd::Failed(why), FileTask::Archive { .. }) => why.clone(),
                 (JobEnd::Done, _) => unreachable!("work done leaves its page"),
             };
             let y = widgets::footnote(&mut c, t, f, y, &why);
@@ -4493,14 +5028,18 @@ pub fn file_job(cx: &Ctx) -> Frame {
             out.extend(hits(&finish.rows, &[Action::Back]));
         }
     }
-    let title = l.pick(match (&job.task, job.outcome.is_none()) {
+    let title = match (&job.task, job.outcome.is_none()) {
+        (FileTask::Archive { action, .. }, _) => action.label(l),
+        (task, running) => l.pick(match (task, running) {
         (FileTask::Copy { .. }, true) => said::COPYING,
         (FileTask::Copy { .. }, false) => said::COPY_INCOMPLETE,
         (FileTask::Move { .. }, true) => said::MOVING,
         (FileTask::Move { .. }, false) => said::MOVE_INCOMPLETE,
         (FileTask::Delete { .. }, true) => said::DELETING,
         (FileTask::Delete { .. }, false) => said::DELETE_INCOMPLETE,
-    });
+            (FileTask::Archive { .. }, _) => unreachable!(),
+        }),
+    };
     Frame { back: job.outcome.is_some(), ..Frame::new(t, c, out, title, top) }
 }
 

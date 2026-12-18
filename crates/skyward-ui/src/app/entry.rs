@@ -77,7 +77,7 @@ impl App {
     }
 
     pub fn set_aera_catalog(&mut self, catalog: Result<AeraCatalog, String>) {
-        if self.screen() == Screen::AeraCatalog {
+        if self.screen() == Screen::Tools {
             self.state.aera_catalog = Some(catalog);
             self.refresh();
         }
@@ -149,6 +149,7 @@ impl App {
                 Field::Name => Some(LineTarget::WlanName),
                 Field::Password => Some(LineTarget::WlanPassword),
             },
+            Screen::Aera => self.aera_line_target(),
             _ => None,
         }
     }
@@ -160,6 +161,7 @@ impl App {
             (Screen::WlanAdd, LineTarget::WlanName) => Some(&mut self.state.adding.as_mut()?.name),
             (Screen::WlanAdd | Screen::WlanPassword, LineTarget::WlanPassword) => Some(&mut self.state.password),
             (Screen::Aera, LineTarget::Address) => self.state.aera_browser.as_mut()?.draft.as_mut(),
+            (Screen::Aera, LineTarget::AeraInput) => self.state.aera.as_mut()?.text_editor.as_mut().map(|editor| &mut editor.line),
             _ => None,
         }
     }

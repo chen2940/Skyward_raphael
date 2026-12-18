@@ -31,7 +31,7 @@ impl AudioBridge {
         Self::serve(listener, uid, move |pcm| {
             Command::new(crate::media::PLAYER).env_clear().current_dir("/")
                 .args(["raphael-speaker", &volume.to_string()])
-                .stdin(pcm).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
+                .stdin(pcm).stdout(Stdio::null()).stderr(Stdio::piped()).spawn()
         })
     }
 
@@ -109,7 +109,19 @@ fn play(mut child: Child, stream: &UnixStream, stopping: impl Fn() -> bool) {
         match child.try_wait() {
             Ok(Some(_status)) => {
                 #[cfg(target_os = "android")]
-                if !_status.success() { let _ = skyward_sys::kmsg(&format!("AERA audio: speaker player exited: {_status}")); }
+                if !_status.success() {
+                    let detail = child.stderr.take().and_then(|pipe| {
+                        let mut buf = Vec::new();
+                        let _ = pipe.take(512).read_to_end(&mut buf);
+                        let text = String::from_utf8_lossy(&buf).trim().to_owned();
+                        (!text.is_empty()).then_some(text)
+                    });
+                    if let Some(detail) = detail {
+                        let _ = skyward_sys::kmsg(&format!("AERA audio: speaker player exited ({_status}): {detail}"));
+                    } else {
+                        let _ = skyward_sys::kmsg(&format!("AERA audio: speaker player exited: {_status}"));
+                    }
+                }
                 return;
             }
             Ok(None) => thread::sleep(TICK),

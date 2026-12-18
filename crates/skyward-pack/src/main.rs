@@ -53,7 +53,7 @@ enum Cmd {
         #[arg(long)]
         out: PathBuf,
     },
-    /// Build from the sealed Skyward Raphael 5.4 ramdisk, without a TWRP input.
+        /// Build from the sealed Skyward Raphael 5.4 ramdisk, without a TWRP input.
     RaphaelRelease {
         #[arg(long)]
         reference: PathBuf,
@@ -61,6 +61,8 @@ enum Cmd {
         binary: PathBuf,
         #[arg(long)]
         aera_browser_jail: PathBuf,
+        #[arg(long)]
+        tinyplay: Option<PathBuf>,
         /// Known Raphael Android 11 SQE firmware, for a local test image only.
         #[arg(long)]
         test_gpu_firmware: Option<PathBuf>,
@@ -224,8 +226,8 @@ fn main() -> Result<()> {
             raphael_ramdisk::pack(&reference, &aera_browser_jail, compact, prune_legacy_metadata, &out)
         }
         Cmd::RaphaelTest155 { reference, binary, out } => raphael_ramdisk::pack_test155(&reference, &binary, &out),
-        Cmd::RaphaelRelease { reference, binary, aera_browser_jail, test_gpu_firmware, test_rom_boot, version, build_number, out } =>
-            raphael_ramdisk::pack_release(&reference, &binary, &aera_browser_jail, &version, build_number, test_gpu_firmware.as_deref(), test_rom_boot.as_deref(), &out),
+        Cmd::RaphaelRelease { reference, binary, aera_browser_jail, tinyplay, test_gpu_firmware, test_rom_boot, version, build_number, out } =>
+            raphael_ramdisk::pack_release(&reference, &binary, &aera_browser_jail, tinyplay.as_deref(), &version, build_number, test_gpu_firmware.as_deref(), test_rom_boot.as_deref(), &out),
         Cmd::RaphaelTest156 { reference, binary, artifacts, version, out } => raphael_ramdisk::pack_ice_release(&reference, &binary, &artifacts, &version, &out),
         Cmd::List { image } => list(&image),
         Cmd::Cat { image, path } => {

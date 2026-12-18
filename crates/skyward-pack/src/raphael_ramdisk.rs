@@ -15,6 +15,7 @@ const RELEASE_BASE: &str = "b59efb4de61eba534c37616fe2eb43f102721a8f00153bb6a842
 const TEST155_UBUNTU_FIX: &str = "17626c4359799883b7b440a1780cf35a3b73895daf43a2addd83f495608b4f66";
 const ICE_KERNEL: &str = "a2409a4613b8792a6642c8bd153257bbd185e9749f57eec6794c1b214ad6bedc";
 const JAIL: &str = "system/bin/skyward-aera-browser-jail";
+const TINYPLAY: &str = "system/bin/skyward-tinyplay";
 const RAPHAEL_MIUI11_SQE: &str = "a0e1b583f620fabe32729ce367959d1960638663244d7d0cfc21b9a5215a018b";
 const LEGACY_METADATA: [&str; 8] = [
     "ramdisk-files.txt",
@@ -45,7 +46,7 @@ pub(super) fn pack_test155(reference: &Path, binary: &Path, out: &Path) -> Resul
     repack(reference, VALIDATED_TEST154, true, out, |rd| set_release(rd, DISPLAY, TEST155_VERSION, binary))
 }
 
-pub(super) fn pack_release(reference: &Path, binary: &Path, jail: &Path, version: &str, build_number: std::num::NonZeroU64,
+pub(super) fn pack_release(reference: &Path, binary: &Path, jail: &Path, tinyplay: Option<&Path>, version: &str, build_number: std::num::NonZeroU64,
     test_gpu_firmware: Option<&Path>, test_rom_boot: Option<&Path>, out: &Path) -> Result<()> {
     ensure!(!version.is_empty() && version.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'.'),
         "invalid Raphael release version");
@@ -57,6 +58,14 @@ pub(super) fn pack_release(reference: &Path, binary: &Path, jail: &Path, version
     let binary = recovery_binary(binary, version)?;
     let jail = fs::read(jail).context("read the built AERA browser launcher")?;
     ensure!(is_arm64_elf(&jail), "expected an ARM64 AERA launcher");
+    let tinyplay = match tinyplay {
+        Some(path) => {
+            let bytes = fs::read(path).context("read the built Raphael PCM player")?;
+            ensure!(is_arm64_elf(&bytes), "expected an ARM64 Raphael PCM player");
+            Some(bytes)
+        }
+        None => None,
+    };
     let (reference, mut image) = read_reference(reference, RELEASE_BASE)?;
     let build_properties = if let Some(rom_boot) = test_rom_boot {
         let mut boot = File::open(rom_boot).with_context(|| format!("open ROM boot {}", rom_boot.display()))?;
@@ -78,6 +87,9 @@ pub(super) fn pack_release(reference: &Path, binary: &Path, jail: &Path, version
     skyward_config::DeviceConfig::parse(&config)?;
     rd.replace(skyward_config::ramdisk::CONFIG, config.into_bytes())?;
     rd.replace(JAIL, jail)?;
+    if let Some(tinyplay) = tinyplay {
+        rd.replace(TINYPLAY, tinyplay)?;
+    }
     // Target for a private installer mount table; ordinary recovery keeps it empty.
     rd.add("system/etc/fstab", 0o644, Vec::new())?;
     if let Some(firmware) = test_gpu_firmware {

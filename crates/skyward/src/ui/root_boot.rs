@@ -263,13 +263,17 @@ impl Pages<'_> {
         Ok(())
     }
 
-    pub(super) fn switch_raphael_layout(&mut self, dynamic: bool, resize: Option<[Option<bool>; 2]>, now: u64) -> Result<()> {
+    pub(super) fn switch_raphael_layout(&mut self, change: partwork::LayoutChange, now: u64) -> Result<()> {
         let lang = self.app.state.lang;
-        ensure!(self.cfg.raphael_dual_layout && (resize.is_some() || self.cfg.raphael_retrofit != dynamic), "{}", lang.among(
+        ensure!(self.cfg.raphael_dual_layout && !matches!(change, partwork::LayoutChange::Switch(dynamic) if self.cfg.raphael_retrofit == dynamic), "{}", lang.among(
             "请选择不同的目标分区类型。", "請選擇不同的目標分割區類型。", "Choose a different target partition layout.",
         ));
         if let Some(reason) = self.preflight_op(OpSpec {
-            name: if resize.is_some() { "layout-resize" } else { "layout-switch" },
+            name: match change {
+                partwork::LayoutChange::Switch(_) => "layout-switch",
+                partwork::LayoutChange::Resize { .. } => "layout-resize",
+                partwork::LayoutChange::RestoreStock { .. } => "restore-stock-gpt",
+            },
             release_storage: true,
             require_storage_open: false,
             require_rom_ready: false,
@@ -281,7 +285,7 @@ impl Pages<'_> {
         }
         self.done_with_request()?;
         let wifi = self.wifi_interlock();
-        let worker = partwork::Worker::start(partwork::Task::SwitchLayout { current: Box::new(self.cfg.clone()), dynamic, resize, wifi })?;
+        let worker = partwork::Worker::start(partwork::Task::SwitchLayout { current: Box::new(self.cfg.clone()), change, wifi })?;
         self.app.part_work_started(PartKind::SwitchLayout, false);
         self.part_worker = Some(worker);
         self.layout_restart_required = true;
@@ -305,6 +309,10 @@ impl Pages<'_> {
             return Ok(false);
         }
         if crate::standalone::rom_allows_power(self.raphael_waiting_for_rom, power_target(target)) {
+            if self.app.state.torch_on && crate::raphael::torch::set(false).is_ok() {
+                self.app.state.torch_on = false;
+                self.app.refresh();
+            }
             return Ok(true);
         }
         skyward_sys::kmsg("system reboot stopped: Raphael is waiting for a matching ROM")?;

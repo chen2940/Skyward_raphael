@@ -102,6 +102,31 @@ pub enum FileTask {
     Copy { path: String, into: String },
     Move { path: String, into: String },
     Delete { path: String },
+    Archive { path: String, action: ArchiveAction },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArchiveAction {
+    Extract,
+    Compress,
+}
+
+impl ArchiveAction {
+    pub fn for_entry(entry: &FileRow) -> Option<Self> {
+        match entry.kind {
+            FileKind::Folder { .. } => Some(Self::Compress),
+            FileKind::File if std::path::Path::new(&entry.name).extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("zip")) => Some(Self::Extract),
+            _ => None,
+        }
+    }
+
+    pub fn label(self, lang: Lang) -> &'static str {
+        match self {
+            Self::Extract => lang.among("解压 ZIP", "解壓 ZIP", "Extract ZIP"),
+            Self::Compress => lang.among("压缩文件夹为 ZIP", "壓縮資料夾為 ZIP", "Compress folder to ZIP"),
+        }
+    }
 }
 
 /// How work on files ended.
@@ -316,6 +341,13 @@ impl App {
             (JobEnd::Done, FileTask::Delete { .. }) => Some(texts::toast::DELETED),
             _ => None,
         };
+        let done = done.map(|said| self.state.lang.pick(said)).or_else(|| match (&end, &job.task) {
+            (JobEnd::Done, FileTask::Archive { action: ArchiveAction::Extract, .. }) =>
+                Some(self.state.lang.among("已解压", "已解壓", "Extracted")),
+            (JobEnd::Done, FileTask::Archive { action: ArchiveAction::Compress, .. }) =>
+                Some(self.state.lang.among("已压缩", "已壓縮", "Compressed")),
+            _ => None,
+        });
         job.outcome = Some(end);
         match done {
             Some(said) => {
@@ -326,7 +358,7 @@ impl App {
                     self.settle_page();
                 }
                 self.refresh();
-                self.say(self.state.lang.pick(said), now);
+                self.say(said, now);
             }
             None => {
                 self.wake(now);

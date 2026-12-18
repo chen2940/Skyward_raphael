@@ -63,7 +63,7 @@ use skyward_systems::Who;
 #[cfg(feature = "ab")]
 use skyward_ui::app::{DownloadEnd, Have, DOWNLOADS};
 use skyward_ui::app::{
-    App, Asked, BackupAt, ClashChoice, Data, Effect, EraseStop, FileOp, FileTask, FsAction,
+    App, Asked, BackupAt, ClashChoice, Data, Effect, EraseStop, FileOp, FileTask, FsAction, GptRestoreInfo, GPT_CAPACITIES,
     ItemEnd, ItemState, JobEnd, Keys, MountFailure, Part, PartKind, PartStop, Place,
     RenameRefused, SavedNetwork, Screen, Secret, SkywardEnd, SkywardStage, Target, UsbDrive,
     UsbLink, Wipe, DATA_PARTITION, INSTALL_UNFINISHED, USB_DRIVE,
@@ -679,6 +679,7 @@ struct Pages<'a> {
     /// storage while that is open; one that does not start says why on
     /// screen, and the recovery carries on.
     transfer: Option<Transfer>,
+    wifi_transfer: Option<crate::wifi_transfer::Server>,
     /// A sideload has the port, which goes back to rest once it ends.
     sideloading: bool,
     misc: PathBuf,
@@ -710,7 +711,7 @@ struct Pages<'a> {
     decryptor: Option<Decryptor>,
     media: Option<crate::media::Worker>,
     aera_catalog: Option<crate::aera::Catalog>,
-    aera: Option<crate::aera::Session>,
+    aera: crate::aera::SessionPool,
     aera_browser: Option<crate::aera::browser::BrowserSession>,
     aera_browser_selection: Option<usize>,
     aera_frame_sample: Option<(Instant, u32, u32, [u64; 5])>,
@@ -836,8 +837,16 @@ impl<'a> Pages<'a> {
             surface.present(&screen)?;
             surface.settle()?;
         }
+        let raphael = cfg.device.codename == "raphael";
+        let custom_splash = match settings::read_splash(raphael, (w, h)) {
+            Ok(splash) => splash,
+            Err(error) => {
+                let _ = skyward_sys::kmsg(&format!("custom startup splash unavailable, using default: {error:#}"));
+                None
+            }
+        };
         let startup_until = if startup {
-            Some(Self::present_startup(cfg, &mut surface, &mut backlight, &mut screen, &fonts)?)
+            Some(Self::present_startup(cfg, &mut surface, &mut backlight, &mut screen, &fonts, custom_splash.as_ref().map(|(_, paper)| paper))?)
         } else {
             None
         };
@@ -902,6 +911,7 @@ impl<'a> Pages<'a> {
             Ok(wallpaper) => app.state.wallpaper = wallpaper,
             Err(error) => eprintln!("saved wallpaper not loaded: {error:#}"),
         }
+        app.state.splash = custom_splash.map(|(name, _)| name);
         let remembered_enabled = app.state.remember_credential;
         match backup::Layout::for_device(cfg) {
             backup::Layout::RaphaelRetrofit => {
@@ -1041,6 +1051,7 @@ impl<'a> Pages<'a> {
             fastboot,
             port_at,
             transfer: None,
+            wifi_transfer: None,
             sideloading: false,
             misc: bcb::misc(),
             kept: request.work.lasts(),
@@ -1056,7 +1067,7 @@ impl<'a> Pages<'a> {
             decryptor: None,
             media: None,
             aera_catalog: None,
-            aera: None,
+            aera: crate::aera::SessionPool::default(),
             aera_browser: None,
             aera_browser_selection: None,
             aera_frame_sample: None,
@@ -1242,9 +1253,16 @@ impl<'a> Pages<'a> {
         Ok(())
     }
 
-    fn present_startup(cfg: &DeviceConfig, surface: &mut KmsSurface, backlight: &mut Backlight, screen: &mut Canvas, fonts: &Fonts) -> Result<Instant> {
+    fn present_startup(
+        cfg: &DeviceConfig,
+        surface: &mut KmsSurface,
+        backlight: &mut Backlight,
+        screen: &mut Canvas,
+        fonts: &Fonts,
+        custom: Option<&skyward_ui::wallpaper::Wallpaper>,
+    ) -> Result<Instant> {
         let _affinity = RenderAffinity::enter(&cfg.display.render_cpus);
-        App::draw_startup(screen, fonts, cfg.display.density as f32 / 160.0);
+        App::draw_startup_with(screen, fonts, cfg.display.density as f32 / 160.0, custom);
         surface.present(screen)?;
         surface.settle()?;
         backlight.show(Some(skyward_ui::app::SLIDER_START))?;
@@ -1303,6 +1321,7 @@ impl<'a> Pages<'a> {
         if self.leave_at.is_some_and(|at| now >= at) {
             self.leave_at = None;
             if self.can_leave_for(self.leave, now)? {
+                self.stop_wifi_transfer(true);
                 skyward_sys::power(power_target(self.leave))?;
             }
         }
@@ -1366,7 +1385,7 @@ impl<'a> Pages<'a> {
         self.skyward_told(now)?;
         self.decrypt_told(now)?;
         self.media_told(now);
-        self.aera_told();
+        self.aera_told(now)?;
         self.shell_told()?;
         self.take_in(drive_told, now)?;
         self.boot_targets_told(now);
@@ -1641,7 +1660,7 @@ impl<'a> Pages<'a> {
         if let Some(media) = &self.media {
             fds.push(media.fd());
         }
-        if let Some(plugin) = &self.aera { fds.push(plugin.fd()); }
+        fds.extend(self.aera.poll_fds());
         if let Some(browser) = &self.aera_browser && !browser.is_closing() { fds.push(browser.fd()); }
         if let Some(p) = &self.part_worker {
             fds.push(p.fd());
@@ -1697,12 +1716,13 @@ impl<'a> Pages<'a> {
             (self.worker.is_some(), "file operation in progress"),
             (self.backuper.is_some(), "backup or restore in progress"),
             (self.decryptor.is_some(), "decryption in progress"),
-            (self.aera.is_some() || self.aera_browser.is_some(), "AERA session active"),
+            (!self.aera.is_empty() || self.aera_browser.is_some(), "AERA session active"),
             (self.part_worker.is_some(), "partition operation in progress"),
             (self.root_worker.is_some(), "root operation in progress"),
             (self.skyward_checker.is_some() || self.skyward_updater.is_some() || self.ab_busy(), "system or update operation in progress"),
             (self.fastboot, "fastboot in use"),
             (self.sideloading, "sideload in use"),
+            (self.wifi_transfer.is_some(), "Wi-Fi file transfer active"),
             (self.leave_at.is_some(), "power action pending"),
         ] {
             if active {
@@ -1776,6 +1796,7 @@ impl Pages<'_> {
                 // storage go keeps it from starting.
                 Told::Wipe => {
                     ensure!(self.eraser.is_none(), "erasing is under way already");
+                    self.stop_wifi_transfer(true);
                     if withhold(&mut self.transfer, &mut self.app, now)? {
                         let interlock = self.wlan.as_ref().and_then(wlan::Worker::interlock);
                         self.eraser = Some(rescue_wipe(&mut self.app, &self.cfg, interlock)?);
@@ -2670,7 +2691,53 @@ impl Pages<'_> {
             skyward_sys::kmsg(&format!("file transfer stops: {why:#}"))?;
             self.app.file_transfer_failed(false, &skyward_ui::fmt::transfer_stopped(self.app.state.lang, &format!("{why:#}")), now);
         }
+        self.sync_wifi_transfer(now);
         Ok(())
+    }
+
+    pub(super) fn stop_wifi_transfer(&mut self, clear_switch: bool) {
+        if let Some(server) = self.wifi_transfer.take() {
+            server.stop();
+            let _ = skyward_sys::kmsg("Wi-Fi file transfer stopped");
+        }
+        if clear_switch && self.app.state.wifi_transfer {
+            self.app.state.wifi_transfer = false;
+            self.app.refresh();
+        }
+    }
+
+    fn sync_wifi_transfer(&mut self, now: u64) {
+        let want = self.app.state.wifi_transfer_on() && self.can_offer_storage() && !self.fastboot && !self.sideloading;
+        if !want {
+            self.stop_wifi_transfer(false);
+            return;
+        }
+        if self.wifi_transfer.as_ref().is_some_and(|server| !server.running()) {
+            self.stop_wifi_transfer(false);
+            let lang = self.app.state.lang;
+            let msg = lang.among("Wi-Fi 无线传输服务已停止", "Wi-Fi 無線傳輸服務已停止", "Wi-Fi transfer stopped");
+            self.app.wifi_transfer_failed(false, msg, now);
+            return;
+        }
+        if self.wifi_transfer.is_none() {
+            match crate::wifi_transfer::Server::start(PathBuf::from(SDCARD)) {
+                Ok(server) => {
+                    let port = server.port();
+                    self.wifi_transfer = Some(server);
+                    self.app.wifi_transfer_started(port);
+                    let _ = skyward_sys::kmsg(&format!("Wi-Fi file transfer started on port {port}"));
+                }
+                Err(error) => {
+                    let _ = skyward_sys::kmsg(&format!("Wi-Fi file transfer failed to start: {error:#}"));
+                    let lang = self.app.state.lang;
+                    let reason = format!(
+                        "{}: {error:#}",
+                        lang.among("无法开启 Wi-Fi 无线传输", "無法開啟 Wi-Fi 無線傳輸", "Could not start Wi-Fi transfer")
+                    );
+                    self.app.wifi_transfer_failed(false, &reason, now);
+                }
+            }
+        }
     }
 }
 
@@ -2735,15 +2802,18 @@ impl Pages<'_> {
         let cfg = self.cfg;
         match fx {
             Effect::ScanAera => {
-                if self.app.screen() == Screen::AeraCatalog && self.app.state.allow_aera_plugins {
+                if self.app.screen() == Screen::Tools && self.app.state.allow_aera_plugins {
                     self.aera_catalog = None;
                     let lang = self.app.state.lang;
+                    let locale = self.aera_locale();
                     let scan = if self.aera_available() {
-                        crate::aera::Catalog::scan(Path::new(SDCARD), self.app.state.allow_unofficial_aera_plugins)
+                        crate::aera::Catalog::scan_localized(Path::new(SDCARD), self.app.state.allow_unofficial_aera_plugins, Some(locale))
                             .map_err(|error| format!("{error:#}"))
                     } else {
                         Err(lang.among("内部存储当前不可用。", "內部儲存空間目前無法使用。", "Internal storage is not available right now.").into())
                     };
+                    let bg_ids = self.aera.background_ids();
+                    self.app.aera_set_background_plugins(bg_ids.clone());
                     self.app.set_aera_catalog(scan.map(|catalog| {
                         let view = skyward_ui::app::AeraCatalog {
                             plugins: catalog.plugins().map(|plugin| {
@@ -2754,14 +2824,24 @@ impl Pages<'_> {
                                 let launchable = plugin.kind.launchable();
                                 if plugin.kind == crate::aera::Kind::Font {
                                     details.push_str(lang.among("  ·  字体", "  ·  字型", "  ·  Font"));
+                                } else if plugin.kind == crate::aera::Kind::Gallery {
+                                    details.push_str(lang.among("  ·  相册", "  ·  相簿", "  ·  Gallery"));
                                 } else if plugin.kind == crate::aera::Kind::Telegram {
                                     details.push_str(lang.among("  ·  登录宿主未适配", "  ·  登入宿主未適配", "  ·  Login host not supported"));
                                 } else if !launchable {
                                     details.push_str(lang.among("  ·  当前不支持", "  ·  目前不支援", "  ·  Unsupported"));
                                 }
-                                skyward_ui::app::AeraCatalogEntry { name: plugin.name.clone(), details, launchable }
+                                let background = bg_ids.iter().any(|id| id == &plugin.id);
+                                skyward_ui::app::AeraCatalogEntry {
+                                    id: plugin.id.clone(),
+                                    name: plugin.name.clone(),
+                                    details,
+                                    launchable,
+                                    background,
+                                }
                             }).collect(),
                             rejected: catalog.rejected,
+                            rejected_unsigned: catalog.rejected_unsigned,
                             truncated: catalog.truncated,
                         };
                         self.aera_catalog = Some(catalog);
@@ -2770,17 +2850,39 @@ impl Pages<'_> {
                 }
             }
             Effect::SelectAera(index) => {
-                if self.app.screen() == Screen::AeraCatalog && self.aera_available() {
+                if self.app.screen() == Screen::Tools && self.aera_available() {
                     let lang = self.app.state.lang;
+                    let locale = self.aera_locale();
                     let changed = lang.among("插件不可用或已更改，请重新扫描。", "外掛無法使用或已變更，請重新掃描。", "The plugin is unavailable or changed. Rescan to refresh the list.");
                     let selected = self.aera_catalog.as_ref().context(changed).and_then(|catalog| {
-                        catalog.select(Path::new(SDCARD), index, self.app.state.allow_unofficial_aera_plugins)
+                        catalog.select_localized(Path::new(SDCARD), index, self.app.state.allow_unofficial_aera_plugins, Some(locale))
                     });
                     let Ok(package) = selected else {
                         self.aera_catalog = None;
                         self.app.set_aera_catalog(Err(changed.into()));
                         return Ok(Vec::new());
                     };
+                    if package.plugin.kind == crate::aera::Kind::Gallery {
+                        let mut package = package;
+                        match package.verify_capability_payload() {
+                            Ok(()) => {
+                                let gallery_dir = [
+                                    format!("{SDCARD}/DCIM"),
+                                    format!("{SDCARD}/Pictures"),
+                                    SDCARD.to_owned(),
+                                ]
+                                .into_iter()
+                                .find(|path| Path::new(path).is_dir())
+                                .unwrap_or_else(|| SDCARD.to_owned());
+                                let mut queue = std::collections::VecDeque::from(self.app.open_aera_gallery(gallery_dir));
+                                while let Some(fx) = queue.pop_front() {
+                                    queue.extend(self.effect(fx, now)?);
+                                }
+                            }
+                            Err(error) => self.app.report(&format!("{error:#}"), now),
+                        }
+                        return Ok(Vec::new());
+                    }
                     if package.plugin.kind == crate::aera::Kind::Font {
                         let result = self.aera_catalog.as_ref().context(changed).and_then(|catalog| catalog.font_selection(index))
                             .and_then(|selection| {
@@ -2799,7 +2901,10 @@ impl Pages<'_> {
                     let title = package.plugin.name.clone();
                     let starting = lang.among("正在启动…", "正在啟動…", "Starting…");
                     self.app.open_aera(skyward_ui::app::AeraPage {
-                        title: title.clone(), status: starting.into(), ..Default::default()
+                        plugin_id: package.plugin.id.clone(),
+                        title: title.clone(),
+                        status: starting.into(),
+                        ..Default::default()
                     });
                     if package.plugin.kind == crate::aera::Kind::RetroArch {
                         let volume = self.cfg.raphael_image().then(|| (self.app.state.media_volume * 100.0).round() as u8);
@@ -2833,8 +2938,13 @@ impl Pages<'_> {
                         self.app.aera_page(skyward_ui::app::AeraPage { title, status: notice, ..Default::default() });
                         return Ok(Vec::new());
                     }
-                    match crate::aera::Session::start(package, lang.among("zh_CN", "zh_TW", "en_US")) {
-                        Ok(session) => self.aera = Some(session),
+                    match self.aera.open_or_resume(package, locale) {
+                        Ok(mut page) => {
+                            if page.status.is_empty() && page.buttons.is_empty() && page.rows.is_empty() {
+                                page.status = starting.into();
+                            }
+                            self.app.aera_page(page);
+                        }
                         Err(error) => self.app.aera_page(skyward_ui::app::AeraPage { title, status: format!("{error:#}"), ..Default::default() }),
                     }
                 }
@@ -2843,13 +2953,102 @@ impl Pages<'_> {
                 self.app.state.aera_font_selection = None;
                 self.unload_aera_font();
             }
+            Effect::Aera(aera_fx) => {
+                use skyward_ui::app::AeraEffect;
+                match aera_fx {
+                    AeraEffect::Button(id) => {
+                        if let Some(session) = self.aera.active() && let Err(error) = session.action(id) {
+                            self.app.report(&format!("{error:#}"), now);
+                        }
+                    }
+                    AeraEffect::TextInputSubmit { field_id, value } => {
+                        if let Some(session) = self.aera.active_mut() && let Err(error) = session.submit_text_input(field_id, value) {
+                            self.app.report(&format!("{error:#}"), now);
+                        }
+                    }
+                    AeraEffect::TextInputCancel { field_id } => {
+                        if let Some(session) = self.aera.active() {
+                            let _ = session.cancel_text_input(field_id);
+                        }
+                    }
+                    AeraEffect::OperationDecision { request_id, approved } => {
+                        if let Some((pending_id, op)) = self.aera.active().and_then(crate::aera::Session::pending_operation)
+                            && pending_id == request_id
+                        {
+                            let (ok, message) = if approved {
+                                let plugin = self.aera.active().unwrap().plugin().clone();
+                                let current = self.app.settings();
+                                let mut restored_settings = None;
+                                let outcome = crate::aera::operations::run_operation(
+                                    &plugin,
+                                    op,
+                                    self.cfg.device.codename == "raphael",
+                                    Some(&current),
+                                    &mut |restored| restored_settings = Some(restored),
+                                );
+                                if let Some(restored) = restored_settings {
+                                    self.app.take_settings(Some(&restored), None);
+                                    self.keeper.written(restored);
+                                }
+                                outcome
+                            } else {
+                                (false, "Host operation cancelled by the user.".into())
+                            };
+                            if let Some(session) = self.aera.active_mut() {
+                                match session.finish_operation(request_id, ok, &message) {
+                                    Ok(Some(page)) => self.app.aera_page(page),
+                                    Ok(None) => (),
+                                    Err(error) => self.app.report(&format!("{error:#}"), now),
+                                }
+                            }
+                        }
+                    }
+                    AeraEffect::FilePickerBrowse { directory } => {
+                        if let Some(picker) = self.app.state.aera.as_ref().and_then(|page| page.file_picker.as_ref()) {
+                            let entries = crate::aera::file_picker::list_directory(
+                                &directory,
+                                picker.folders,
+                                &picker.extensions,
+                            );
+                            self.app.aera_update_file_picker(directory, entries);
+                        }
+                    }
+                    AeraEffect::FilePickerSelect { request_id, path } => {
+                        if let Some(session) = self.aera.active_mut() && let Err(error) = session.select_file_picker(request_id, &path) {
+                            self.app.report(&format!("{error:#}"), now);
+                        }
+                    }
+                    AeraEffect::FilePickerCancel { request_id } => {
+                        if let Some(session) = self.aera.active_mut() {
+                            let _ = session.cancel_file_picker(request_id);
+                        }
+                    }
+                    AeraEffect::CancelActivity => {
+                        match self.aera.cancel_active_activity() {
+                            Ok(Some(page)) => self.app.aera_page(page),
+                            Ok(None) => (),
+                            Err(error) => self.app.report(&format!("{error:#}"), now),
+                        }
+                    }
+                    AeraEffect::StopBackground => {
+                        let lang = self.app.state.lang;
+                        self.aera.stop_active();
+                        self.app.aera_set_background_plugins(self.aera.background_ids());
+                        self.app.aera_page(skyward_ui::app::AeraPage {
+                            status: lang.among("后台插件已停止", "背景外掛已停止", "Background plugin stopped").into(),
+                            ..Default::default()
+                        });
+                    }
+                }
+            }
             Effect::AeraButton(id) => {
-                if let Some(session) = &self.aera && let Err(error) = session.action(id) {
+                if let Some(session) = self.aera.active() && let Err(error) = session.action(id) {
                     self.app.report(&format!("{error:#}"), now);
                 }
             }
             Effect::CloseAera => {
-                self.aera = None;
+                self.aera.detach_active();
+                self.app.aera_set_background_plugins(self.aera.background_ids());
                 self.aera_browser_selection = None;
                 if let Some(browser) = &mut self.aera_browser { browser.close(); }
             }
@@ -2858,10 +3057,11 @@ impl Pages<'_> {
                     && self.app.state.aera_browser.as_ref().is_some_and(|browser| browser.stopped)
                 {
                     let lang = self.app.state.lang;
+                    let locale = self.aera_locale();
                     let changed = lang.among("浏览器插件不可用或已更改，请返回插件列表重新扫描。", "瀏覽器外掛無法使用或已變更，請返回外掛清單重新掃描。", "Browser plugin is unavailable or changed. Return to the plugin list and rescan.");
                     let result = self.aera_browser_selection.zip(self.aera_catalog.as_ref()).context(changed)
                         .and_then(|(index, catalog)| {
-                            catalog.select(Path::new(SDCARD), index, self.app.state.allow_unofficial_aera_plugins).context(changed)
+                            catalog.select_localized(Path::new(SDCARD), index, self.app.state.allow_unofficial_aera_plugins, Some(locale)).context(changed)
                         })
                         .and_then(|package| self.launch_aera_browser(package, address));
                     match result {
@@ -2891,9 +3091,25 @@ impl Pages<'_> {
                 };
                 self.app.wallpaper_applied(applied, now);
             }
+            Effect::SetSplash(name) => {
+                let raphael = self.cfg.device.codename == "raphael";
+                let applied = match name {
+                    Some(wanted) => {
+                        if let Some(current) = self.app.state.wallpaper.as_ref().filter(|(n, _)| n == &wanted) {
+                            settings::set_splash(raphael, Some(current)).map_err(|error| format!("{error:#}"))
+                        } else {
+                            Err(self.app.state.lang.among("请先选择一张壁纸", "請先選擇一張桌布", "Select a wallpaper first").into())
+                        }
+                    }
+                    None => settings::set_splash(raphael, None).map_err(|error| format!("{error:#}")),
+                };
+                self.app.splash_applied(applied, now);
+            }
             // Leaving is the user's answer to whatever the request
             // still kept in misc asked.
             Effect::Reboot(target) => {
+                self.stop_wifi_transfer(true);
+                self.aera.stop_all();
                 if let Some(browser) = &mut self.aera_browser {
                     browser.close();
                     let lang = self.app.state.lang;
@@ -3008,14 +3224,29 @@ impl Pages<'_> {
                 }
             }
             Effect::SwitchLayout(dynamic) => {
-                if let Err(error) = self.switch_raphael_layout(dynamic, None, now) {
+                if let Err(error) = self.switch_raphael_layout(partwork::LayoutChange::Switch(dynamic), now) {
                     skyward_sys::kmsg(&format!("Raphael layout switch: {error:#}"))?;
                     self.app.report(&format!("{error:#}"), now);
                 }
             }
             Effect::ResizeLayout { dynamic, changes } => {
-                if let Err(error) = self.switch_raphael_layout(dynamic, Some(changes), now) {
+                if let Err(error) = self.switch_raphael_layout(partwork::LayoutChange::Resize { dynamic, changes }, now) {
                     skyward_sys::kmsg(&format!("Raphael layout resize: {error:#}"))?;
+                    self.app.report(&format!("{error:#}"), now);
+                }
+            }
+            Effect::ReadGptRestore => {
+                let result = crate::raphael_resize::restore_capacity().map(|bytes| GptRestoreInfo {
+                    bytes,
+                    detected: crate::raphael_gpt::stock_capacity(bytes),
+                    compatible: GPT_CAPACITIES.map(|capacity| crate::raphael_gpt::stock_capacity_matches(bytes, capacity)),
+                });
+                self.app.state.gpt_restore = Some(result.map_err(|err| format!("{err:#}")));
+                self.app.refresh();
+            }
+            Effect::RestoreGpt { bytes, capacity } => {
+                if let Err(error) = self.switch_raphael_layout(partwork::LayoutChange::RestoreStock { bytes, capacity }, now) {
+                    let _ = skyward_sys::kmsg(&format!("Raphael GPT restore: {error:#}"));
                     self.app.report(&format!("{error:#}"), now);
                 }
             }
@@ -3163,12 +3394,38 @@ impl Pages<'_> {
                 }
             }
             Effect::ReadDir(folder) => list(&mut self.app, folder)?,
+            Effect::Torch(on) => {
+                if self.cfg.raphael_dual_layout {
+                    match crate::raphael::torch::set(on) {
+                        Ok(()) => {
+                            self.app.state.torch_on = on;
+                            self.app.refresh();
+                        }
+                        Err(error) => self.app.report(&format!("{error:#}"), now),
+                    }
+                }
+            }
             Effect::ReadPlace(place, folder) => list_place(&mut self.app, place, folder)?,
             Effect::Paste { op, path, into, clash } => self.paste(op, path, into, clash, now)?,
             Effect::Delete(path) => {
                 ensure!(self.worker.is_none(), "work on files is under way already");
                 self.worker = Some(filework::Worker::start(filework::Task::Delete { path: PathBuf::from(&path) })?);
                 self.app.file_job_started(FileTask::Delete { path });
+            }
+            Effect::Archive { path, action } => {
+                let started = (|| -> Result<_> {
+                    if let Some(reason) = self.op_blocker(false) { anyhow::bail!("{reason}"); }
+                    let source = PathBuf::from(&path);
+                    let ownership = ownership(source.parent().context("archive source has no parent folder")?)?;
+                    filework::Worker::start(filework::Task::Archive { path: source, action, ownership })
+                })();
+                match started {
+                    Ok(worker) => {
+                        self.worker = Some(worker);
+                        self.app.file_job_started(FileTask::Archive { path, action });
+                    }
+                    Err(error) => self.app.report(&format!("{error:#}"), now),
+                }
             }
             Effect::StopJob => self.worker.as_ref().context("there is no work on files to stop")?.stop(),
             #[cfg(feature = "ab")]
@@ -3386,6 +3643,7 @@ impl Pages<'_> {
                 "共享存储由其他挂载占用，无法卸载 Data。", "共用儲存空間由其他掛載佔用，無法卸載 Data。", "Another mount holds shared storage; Data cannot be unmounted."), now);
             return Ok(());
         }
+        self.stop_wifi_transfer(true);
         if !withhold(&mut self.transfer, &mut self.app, now)? {
             return Ok(());
         }
@@ -3870,7 +4128,17 @@ impl Pages<'_> {
             }
             skyward_sys::usb::set(skyward_sys::usb::resting(), USB_TIMEOUT)?;
             let _ = skyward_sys::kmsg("Raphael recovery resumed from fastbootd");
-            self.startup_until = Some(Self::present_startup(self.cfg, &mut self.surface, &mut self.backlight, &mut self.screen, &self.fonts)?);
+            let custom_splash = settings::read_splash(self.cfg.device.codename == "raphael", (self.screen.w, self.screen.h))
+                .ok()
+                .flatten();
+            self.startup_until = Some(Self::present_startup(
+                self.cfg,
+                &mut self.surface,
+                &mut self.backlight,
+                &mut self.screen,
+                &self.fonts,
+                custom_splash.as_ref().map(|(_, paper)| paper),
+            )?);
             self.boot_frames = 20;
         } else {
             skyward_sys::usb::switch(skyward_sys::usb::resting(), USB_TIMEOUT)?;

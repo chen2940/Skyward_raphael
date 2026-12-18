@@ -515,6 +515,12 @@ pub fn make_file(path: &Path, ownership: Ownership) -> Result<File> {
     Ok(file)
 }
 
+pub fn give_staged_entry(path: &Path, into: &Path, ownership: Ownership) -> Result<()> {
+    let kind = path.symlink_metadata()?.file_type();
+    ensure!(kind.is_file() || kind.is_dir(), "expected a staged file or folder");
+    given(path, &give(into, ownership)?, kind.is_dir())
+}
+
 /// Give an entry just made what `give` says, where it is the folder's: its
 /// label and owner and, in shared storage, its permissions, a file's
 /// without execute. One that keeps an original's keeps what it was made

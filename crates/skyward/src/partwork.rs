@@ -53,8 +53,14 @@ pub enum Task {
     Unshare { slot: Slot },
     /// Repair a filesystem, or make it afresh when a format is specified.
     Filesystem { part: Part, format: Option<String>, raphael: bool, wifi: Option<crate::wlan::Interlock> },
-    SwitchLayout { current: Box<skyward_config::DeviceConfig>, dynamic: bool, resize: Option<[Option<bool>; 2]>, wifi: Option<crate::wlan::Interlock> },
+    SwitchLayout { current: Box<skyward_config::DeviceConfig>, change: LayoutChange, wifi: Option<crate::wlan::Interlock> },
     BootSwitch { current: Box<skyward_config::DeviceConfig>, root: PathBuf, target: skyward_ui::app::BootProfile },
+}
+
+pub enum LayoutChange {
+    Switch(bool),
+    Resize { dynamic: bool, changes: [Option<bool>; 2] },
+    RestoreStock { bytes: u64, capacity: u16 },
 }
 
 /// A partition the filesystem page works on.
@@ -142,7 +148,7 @@ impl Worker {
                             Stop::Failed(said(&error))
                         })
                 }
-                Task::SwitchLayout { current, dynamic, resize, wifi } => {
+                Task::SwitchLayout { current, change, wifi } => {
                     let guard = match crate::wlan::pause_for(wifi.as_ref(), "layout-switch") {
                         Ok(guard) => guard,
                         Err(error) => {
@@ -158,9 +164,10 @@ impl Worker {
                         writing |= index != 0;
                         tell(Event::LayoutStage(index));
                     };
-                    let result = match resize {
-                        Some(changes) => crate::raphael_resize::start(&current, dynamic, changes, stage),
-                        None => crate::raphael_layout::switch(&current, dynamic, stage),
+                    let result = match change {
+                        LayoutChange::Resize { dynamic, changes } => crate::raphael_resize::start(&current, dynamic, changes, stage),
+                        LayoutChange::Switch(dynamic) => crate::raphael_layout::switch(&current, dynamic, stage),
+                        LayoutChange::RestoreStock { bytes, capacity } => crate::raphael_resize::restore_stock(&current, bytes, capacity, stage),
                     };
                     if writing {
                         if let Some(guard) = guard { guard.until_restart(); }

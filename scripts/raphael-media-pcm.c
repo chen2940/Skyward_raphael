@@ -49,6 +49,8 @@ static int has_line(const char *path, const char *expected) {
     int found = 0;
     while (!found && fgets(value, sizeof(value), file)) {
         value[strcspn(value, "\r\n")] = '\0';
+        size_t len = strlen(value);
+        while (len > 0 && (value[len - 1] == ' ' || value[len - 1] == '\t')) value[--len] = '\0';
         found = !strcmp(value, expected);
     }
     fclose(file);
@@ -89,11 +91,13 @@ static int set_route(const struct route_control *entry, int restore) {
 }
 
 static struct mixer *find_speaker(unsigned int *card) {
-    for (unsigned int retry = 0; retry < 40 && !stopping; retry++) {
+    for (unsigned int retry = 0; retry < 150 && !stopping; retry++) {
         for (unsigned int index = 0; index < 32; index++) {
             char path[64];
             snprintf(path, sizeof(path), "/proc/asound/card%u/id", index);
             if (!has_line(path, "sm8150tavilsndc")) continue;
+            snprintf(path, sizeof(path), "/proc/asound/card%u/state", index);
+            if (!has_line(path, "ONLINE")) continue;
             snprintf(path, sizeof(path), "/dev/snd/pcmC%uD0p", index);
             if (access(path, R_OK | W_OK)) continue;
             struct mixer *mixer = mixer_open(index);
@@ -156,6 +160,7 @@ int main(int argc, char **argv) {
         }
         mixer = find_speaker(&card);
         if (!mixer) {
+            fprintf(stderr, "speaker route unavailable\n");
             result = 7;
             goto done;
         }
@@ -163,17 +168,27 @@ int main(int argc, char **argv) {
             struct route_control *entry = &speaker_route[index];
             applied = index + 1;
             if (set_route(entry, 0)) {
+                fprintf(stderr, "set route failed: %s\n", entry->name);
                 result = 8;
                 goto done;
             }
         }
+        usleep(100000);
     }
     const struct pcm_config config = {
         .channels = 2, .rate = 48000, .period_size = speaker ? 960 : 512, .period_count = 4,
         .format = PCM_FORMAT_S16_LE, .start_threshold = speaker ? 960 : 0,
     };
     if (stopping) goto done;
-    stream = pcm_open(card, device, PCM_OUT | (speaker ? PCM_MMAP : 0), &config);
+    for (unsigned int attempt = 0; attempt < (speaker ? 15 : 1) && !stopping; attempt++) {
+        stream = pcm_open(card, device, PCM_OUT | (speaker ? PCM_MMAP : 0), &config);
+        if (stream && pcm_is_ready(stream)) break;
+        if (stream) {
+            pcm_close(stream);
+            stream = NULL;
+        }
+        if (speaker) usleep(100000);
+    }
     if (!stream || !pcm_is_ready(stream)) {
         result = 3;
         goto done;
@@ -194,12 +209,26 @@ int main(int argc, char **argv) {
                 count = config.period_size;
             }
         }
-        if (pcm_writei(stream, data, (unsigned int)count) != (int)count) {
-            if (stopping) break;
-            fprintf(stderr, "PCM write: %s\n", pcm_get_error(stream));
-            result = 4;
+        for (unsigned int attempt = 0; attempt < 3; attempt++) {
+            if (pcm_writei(stream, data, (unsigned int)count) == (int)count) {
+                goto wrote_ok;
+            }
+            if (stopping) goto wrote_ok;
+            if (attempt + 1 < 3 && speaker && written == 0) {
+                pcm_close(stream);
+                stream = NULL;
+                usleep(200000);
+                stream = pcm_open(card, device, PCM_OUT | PCM_MMAP, &config);
+                if (!stream || !pcm_is_ready(stream)) break;
+                continue;
+            }
             break;
         }
+        fprintf(stderr, "PCM write: %s\n", stream ? pcm_get_error(stream) : "reopen failed");
+        result = 4;
+        break;
+    wrote_ok:
+        if (stopping) break;
         written += input_frames;
         if (progress && written >= next_report) {
             report_position(stream, written, 0);

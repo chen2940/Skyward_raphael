@@ -260,11 +260,16 @@ impl Gpt {
     }
 
     pub fn write(&self, file: &File) -> Result<()> {
+        self.write_from(file, self)
+    }
+
+    pub fn write_from(&self, file: &File, previous: &Self) -> Result<()> {
         self.validate()?;
         let bytes = (self.end + 1) * self.sector;
         let copies = Self::copies(file, self.sector, bytes)?;
         for actual in copies.iter().filter_map(|copy| copy.as_ref().ok()) {
-            ensure!(actual.header[56..72] == self.header[56..72] && actual.usable() == self.usable()
+            ensure!(actual.header[56..72] == self.header[56..72]
+                && (actual.usable() == self.usable() || actual.same(previous))
                 && actual.entries == self.entries, "GPT disk identity or table geometry changed");
         }
         for index in Self::rewrite_order(&copies)? {
@@ -420,6 +425,105 @@ pub(crate) fn plan_static_switch(original: &[Gpt; 2]) -> Result<Option<[Gpt; 2]>
     Ok(Some(next))
 }
 
+pub(crate) fn stock_capacity(bytes: u64) -> Option<u16> {
+    match bytes / 1_000_000_000 {
+        54..=64 => Some(64),
+        113..=128 => Some(128),
+        231..=256 => Some(256),
+        478..=512 => Some(512),
+        _ => None,
+    }
+}
+
+pub(crate) fn stock_capacity_matches(bytes: u64, capacity: u16) -> bool {
+    match capacity {
+        64 | 128 | 256 | 512 => {
+            let nominal = u64::from(capacity) * 1_000_000_000;
+            (nominal * 83 / 100..=nominal).contains(&bytes)
+        }
+        _ => false,
+    }
+}
+
+pub(crate) const STOCK_AREA_START: u64 = CUST_BEGIN;
+pub(crate) const STOCK_OS_END: u64 = VENDOR_BEGIN + STOCK_VENDOR + STOCK_SYSTEM;
+
+pub(crate) fn plan_stock(original: &[Gpt; 2]) -> Result<[Gpt; 2]> {
+    let [data, os] = original;
+    ensure!(data.header[56..72] != os.header[56..72] && data.sector == os.sector, "unexpected Raphael UFS pair");
+    for (table, slot, name, start, end) in [
+        (data, 11, "misc", 4 * MIB, 8 * MIB), (data, 19, "metadata", 80 * MIB, 96 * MIB),
+        (data, 28, "recovery", 640 * MIB, 704 * MIB), (data, 29, "cache", 704 * MIB, CUST_BEGIN),
+        (os, 10, "vbmeta", MIB, MIB + 128 * 1024), (os, 49, "boot", 320 * MIB, 448 * MIB),
+        (os, 52, "modem", 640 * MIB, VENDOR_BEGIN),
+    ] {
+        ensure!(table.location(&table.need(slot, name)?) == (start, end), "unexpected original {name} extent");
+    }
+    let mut restored = original.clone();
+    let [next_data, next_os] = &mut restored;
+    let os_end = STOCK_OS_END;
+    for (current, next, first_slot, end) in [(data, &mut *next_data, CUST_SLOT, (data.end + 1) * data.sector), (os, &mut *next_os, VENDOR_SLOT, os_end)] {
+        ensure!(current.entries >= first_slot + 1, "GPT entry array is too short for stock layout");
+        for slot in 1..=current.entries {
+            if let Some(entry) = current.entry(slot) {
+                let (start, stop) = current.location(&entry);
+                if start < end && stop > STOCK_AREA_START {
+                    ensure!(slot >= first_slot && start >= STOCK_AREA_START && stop <= end,
+                        "partition {} crosses the stock restoration area", entry.name()?);
+                    next.set(slot, None);
+                }
+            }
+        }
+        ensure!(next.entry(first_slot).is_none() && next.entry(first_slot + 1).is_none(), "stock GPT slots hold unrelated partitions");
+    }
+
+    let reserved = (16 * 1024 / data.sector).max(data.table.len() as u64 / data.sector);
+    let last = data.end.checked_sub(reserved + 1).context("Data LUN has no room for the backup GPT")?;
+    put64(&mut next_data.header, 48, last);
+    let data_end = (last + 1) * data.sector;
+    ensure!(data_end >= CUST_BEGIN + STOCK_CUST + MIN_DATA, "stock userdata would be too small");
+
+    let cust_type = [0x46, 0x82, 0x00, 0xc3, 0x2a, 0x51, 0xeb, 0x4f, 0x8a, 0x51, 0x06, 0x8f, 0xa4, 0xad, 0x5f, 0x6d];
+    let os_type = [0x11, 0xb0, 0xd7, 0x97, 0xda, 0x54, 0x35, 0x48, 0xb3, 0xc4, 0x91, 0x7a, 0xd6, 0xe7, 0x3d, 0x74];
+    for (index, slot, name, kind, attrs, start, end) in [
+        (0, CUST_SLOT, "cust", cust_type, 0, CUST_BEGIN, CUST_BEGIN + STOCK_CUST),
+        (0, DATA_SLOT, "userdata", RAPHAEL_DATA_TYPE, 0, CUST_BEGIN + STOCK_CUST, data_end),
+        (1, VENDOR_SLOT, "vendor", os_type, 1 << 60, VENDOR_BEGIN, VENDOR_BEGIN + STOCK_VENDOR),
+        (1, SYSTEM_SLOT, "system", os_type, 1 << 60, VENDOR_BEGIN + STOCK_VENDOR, os_end),
+    ] {
+        let next = if index == 0 { &mut *next_data } else { &mut *next_os };
+        use sha2::{Digest, Sha256};
+        let mut entry = Entry([0; ENTRY_BYTES]);
+        entry.0[..16].copy_from_slice(&kind);
+        let mut previous_id = None;
+        for current in original {
+            if let Some((_, previous)) = current.named(name)? {
+                ensure!(current.location(&previous).0 >= CUST_BEGIN && previous_id.is_none(), "unexpected existing {name} partition");
+                previous_id = Some(<[u8; 16]>::try_from(&previous.0[16..32]).unwrap());
+            }
+        }
+        let id = previous_id.unwrap_or_else(|| {
+            let mut hash = Sha256::new();
+            hash.update(&next.header[56..72]);
+            hash.update(name);
+            let mut id: [u8; 16] = hash.finalize()[..16].try_into().unwrap();
+            id[7] = (id[7] & 0x0f) | 0x40;
+            id[8] = (id[8] & 0x3f) | 0x80;
+            id
+        });
+        entry.0[16..32].copy_from_slice(&id);
+        put64(&mut entry.0, 48, attrs);
+        for (index, ch) in name.encode_utf16().enumerate() {
+            entry.0[56 + index * 2..58 + index * 2].copy_from_slice(&ch.to_le_bytes());
+        }
+        next.set(slot, Some(next.place(&entry, start, end)?));
+    }
+    next_data.validate()?;
+    next_os.validate()?;
+    ensure!(inspect(next_data, next_os)? == (Profile { system: false, cust: false }), "restored GPT does not match stock layout");
+    Ok(restored)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -475,6 +579,52 @@ mod tests {
             table.write_copy(file, false).unwrap();
         }
         ([data_file, os_file], [data, os])
+    }
+
+    #[test]
+    fn stock_restore_uses_full_ufs_with_custom_partitions_and_rolls_back_a_torn_commit() {
+        for (capacity, bytes) in [(64, 57_412_812_800), (128, 121_425_100_800), (256, 249_980_518_400), (512, 505_304_580_096)] {
+            assert_eq!(stock_capacity(bytes), Some(capacity));
+            for other in [64, 128, 256, 512] {
+                assert_eq!(stock_capacity_matches(bytes, other), capacity == other);
+            }
+            let (files, mut original) = fixture(4096, bytes);
+            let [data, os] = &mut original;
+            add(data, 11, "misc", 4 * MIB, 8 * MIB);
+            add(data, 19, "metadata", 80 * MIB, 96 * MIB);
+            add(data, 28, "recovery", 640 * MIB, 704 * MIB);
+            add(os, 10, "vbmeta", MIB, MIB + 128 * 1024);
+            add(os, 49, "boot", 320 * MIB, 448 * MIB);
+            add(os, 52, "modem", 640 * MIB, 960 * MIB);
+            data.set(CUST_SLOT, None);
+            data.set(DATA_SLOT, None);
+            add(data, CUST_SLOT, "userdata", 2_048 * MIB, 8_192 * MIB);
+            add(data, DATA_SLOT, "Windows", 8_192 * MIB, 16_384 * MIB);
+            os.set(SYSTEM_SLOT, None);
+            add(os, SYSTEM_SLOT, "Haiku", 2_496 * MIB, 6_080 * MIB);
+            let trimmed_lba = data.end - 2_048;
+            put64(&mut data.header, 48, trimmed_lba);
+            for (file, table) in files.iter().zip(&original) {
+                table.write_copy(file, true).unwrap();
+                table.write_copy(file, false).unwrap();
+            }
+
+            let restored = plan_stock(&original).unwrap();
+            assert_eq!(restored[0].range("userdata").unwrap(), (1984 * MIB, bytes - 5 * 4096));
+            assert_eq!(restored[0].entry(29), original[0].entry(29));
+            assert_eq!(restored[1].entry(55), original[1].entry(55));
+            assert!(!restored[0].contains("Windows").unwrap() && !restored[1].contains("Haiku").unwrap());
+            assert_eq!(plan_stock(&restored).unwrap(), restored);
+            let refs = [&files[0], &files[1]];
+            restored[0].write_copy(&files[0], true).unwrap();
+            assert_eq!(transaction_state(refs, &original, &restored).unwrap(), TransactionState::Interrupted);
+            original[0].write_from(&files[0], &restored[0]).unwrap();
+            assert_eq!(transaction_state(refs, &original, &restored).unwrap(), TransactionState::Original);
+            for index in [1, 0] {
+                restored[index].write_from(&files[index], &original[index]).unwrap();
+            }
+            assert_eq!(transaction_state(refs, &original, &restored).unwrap(), TransactionState::Target);
+        }
     }
 
     #[test]

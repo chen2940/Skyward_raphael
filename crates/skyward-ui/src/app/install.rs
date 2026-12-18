@@ -321,6 +321,12 @@ impl App {
         self.install_named(source, name, size, Effect::InstallPath(path), now)
     }
 
+    /// Open Skyward's native package review and confirmation screen for a ZIP
+    /// path provided by an AERA Host API 2 plugin (`kReviewPackage`).
+    pub fn review_aera_package(&mut self, path: String, size: u64, now: u64) -> Vec<Effect> {
+        self.install_opened(path, size, now)
+    }
+
     /// Install the file `name` of `size` bytes from `source`, `start` asking
     /// the runtime to, its page following how it goes; one install at a
     /// time.

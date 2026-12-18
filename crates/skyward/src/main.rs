@@ -16,6 +16,8 @@ mod backlight;
 mod boot_font;
 #[cfg(target_os = "android")]
 mod decrypt;
+#[cfg(any(target_os = "android", test))]
+mod file_archive;
 #[cfg(target_os = "android")]
 mod filework;
 #[cfg(target_os = "android")]
@@ -89,6 +91,8 @@ mod usb_output;
 mod waveform;
 #[cfg(target_os = "android")]
 mod wipe;
+#[cfg(any(target_os = "android", all(target_os = "linux", test)))]
+mod wifi_transfer;
 #[cfg(target_os = "android")]
 mod wlan;
 

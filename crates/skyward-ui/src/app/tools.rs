@@ -289,6 +289,24 @@ fn format_value(value: f64) -> String {
     if text == "-0" { "0".into() } else { text }
 }
 
+pub const GPT_CAPACITIES: [u16; 4] = [64, 128, 256, 512];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GptRestoreInfo {
+    pub bytes: u64,
+    pub detected: Option<u16>,
+    pub compatible: [bool; 4],
+}
+
+impl super::State {
+    pub fn gpt_restore_choice(&self) -> Option<(u64, u16)> {
+        let info = self.gpt_restore.as_ref()?.as_ref().ok()?;
+        let capacity = self.gpt_capacity.or(info.detected)?;
+        let index = GPT_CAPACITIES.iter().position(|&item| item == capacity)?;
+        info.compatible[index].then_some((info.bytes, capacity))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -302,7 +320,10 @@ mod tests {
         let (fonts, device) = (fonts(), info());
         assert!(!app.state.data.storage_open());
         let actions: Vec<_> = app.frame(&fonts, &device).hits.iter().map(|hit| hit.action).collect();
-        assert_eq!(actions, [Action::Open(Screen::Clock), Action::Open(Screen::Calculator), Action::Open(Screen::FilePlaces), Action::OpenAeraCatalog]);
+        assert_eq!(actions, [
+            Action::Open(Screen::Clock), Action::Open(Screen::Calculator),
+            Action::Open(Screen::FilePlaces), Action::Open(Screen::AeraSettings),
+        ]);
         assert!(tap(&mut app, &fonts, &device, Action::Open(Screen::FilePlaces)).is_empty());
         assert_eq!(app.screen(), Screen::FilePlaces);
         app.set_usb_drive(Some(UsbDrive::Shown));
@@ -314,12 +335,14 @@ mod tests {
     }
 
     #[test]
-    fn aera_uses_settings_instead_of_launch_confirmation() {
+    fn tools_shows_flashlight_first_and_launches_aera_from_its_group() {
         use crate::{app::{AeraCatalog, AeraCatalogEntry, AeraPage, Switch}, widgets::Glyph};
         let mut app = App::new(Screen::Tools, W, H, PPD);
+        app.state.raphael_layout = Some(false);
         let (fonts, device) = (fonts(), info());
-        assert!(tap(&mut app, &fonts, &device, Action::OpenAeraCatalog).is_empty());
-        assert_eq!(app.screen(), Screen::AeraCatalog);
+        assert_eq!(app.frame(&fonts, &device).hits[0].action, Action::ToggleTorch);
+        assert_eq!(tap(&mut app, &fonts, &device, Action::ToggleTorch), vec![Effect::Torch(true)]);
+        assert!(app.arrive().is_empty());
         assert!(app.act(Action::ScanAera, 0).is_empty());
         assert!(app.frame(&fonts, &device).button.is_none());
         app.data_waiting(None);
@@ -333,23 +356,40 @@ mod tests {
         assert!(tap(&mut app, &fonts, &device, Action::Toggle(Switch::UnofficialAeraPlugins)).is_empty());
         assert!(app.state.allow_unofficial_aera_plugins);
         assert_eq!(app.key(Key::Back, 30), vec![Effect::ScanAera]);
+        assert_eq!(app.screen(), Screen::Tools);
         assert_eq!(app.frame(&fonts, &device).button, Some((Glyph::Refresh, Action::ScanAera)));
         assert_eq!(tap_button(&mut app, &fonts, &device, 1000), vec![Effect::ScanAera]);
         app.set_aera_catalog(Ok(AeraCatalog { plugins: vec![
-            AeraCatalogEntry { name: "Legacy".into(), details: "Unsupported".into(), launchable: false },
-            AeraCatalogEntry { name: "Example".into(), details: "1.0".into(), launchable: true },
+            AeraCatalogEntry { id: "legacy".into(), name: "Legacy".into(), details: "Unsupported".into(), launchable: false, background: false },
+            AeraCatalogEntry { id: "example".into(), name: "Example".into(), details: "1.0".into(), launchable: true, background: false },
         ], ..Default::default() }));
         assert!(app.act(Action::SelectAera(0), 1000).is_empty());
         assert!(!app.frame(&fonts, &device).hits.iter().any(|hit| hit.action == Action::SelectAera(0)));
         assert!(app.act(Action::SelectAera(2), 1000).is_empty());
         assert_eq!(tap(&mut app, &fonts, &device, Action::SelectAera(1)), vec![Effect::SelectAera(1)]);
-        app.open_aera(AeraPage { buttons: vec![(42, "Example".into(), false)], back_action: Some(42), ..Default::default() });
+        app.open_aera(AeraPage {
+            buttons: vec![crate::app::AeraButton {
+                id: 42,
+                title: "Example".into(),
+                detail: String::new(),
+                style: crate::app::AeraButtonStyle::Primary,
+                disabled: false,
+                icon: crate::app::AeraIcon::Default,
+                tile: false,
+            }],
+            back_action: Some(42),
+            ..Default::default()
+        });
         assert_eq!(app.screen(), Screen::Aera);
         assert_eq!(tap(&mut app, &fonts, &device, Action::AeraButton(42)), vec![Effect::AeraButton(42)]);
         assert_eq!(app.edge_back(1100), vec![Effect::AeraButton(42)]);
         assert_eq!(app.screen(), Screen::Aera);
         assert_eq!(app.key(Key::Back, 1200), vec![Effect::CloseAera]);
-        assert_eq!(app.screen(), Screen::AeraCatalog);
+        assert_eq!(app.screen(), Screen::Tools);
+        assert_eq!(app.act(Action::SelectAera(1), 1201), vec![Effect::SelectAera(1)]);
+        assert!(app.act(Action::Open(Screen::Clock), 1202).is_empty());
+        assert_eq!(app.key(Key::Back, 1203), vec![Effect::ScanAera]);
+        assert!(app.state.aera_catalog.is_none());
     }
 
     #[test]
@@ -379,11 +419,16 @@ mod tests {
 
     #[test]
     fn aera_metrics_extend_past_three_screens() {
-        use crate::app::AeraPage;
+        use crate::app::{AeraPage, AeraRow, AeraTone};
         use crate::pages::{self, Band, Ctx};
         let mut app = App::new(Screen::Files, W, H, PPD);
         app.open_aera(AeraPage {
-            metrics: (1..=64).map(|id| (id, format!("Metric {id}"), "Value".into())).collect(),
+            rows: (1..=64).map(|id| AeraRow::Metric {
+                id,
+                title: format!("Metric {id}"),
+                value: "Value".into(),
+                tone: AeraTone::Normal,
+            }).collect(),
             ..Default::default()
         });
         let (fonts, device) = (fonts(), info());
@@ -395,6 +440,70 @@ mod tests {
         let tail = pages::render(Screen::Aera, &context).canvas;
         assert_eq!(tail.h, height);
         assert_eq!(tail.held(), height - H..height);
+    }
+
+    #[test]
+    fn aera_text_input_file_picker_and_operation_modals_round_trip() {
+        use crate::app::{
+            AeraAction, AeraEffect, AeraFilePicker, AeraFilePickerEntry, AeraInputFlags,
+            AeraOperationPrompt, AeraPage, AeraRow, Cap,
+        };
+        let mut app = App::new(Screen::Tools, W, H, PPD);
+        app.state.allow_aera_plugins = true;
+        app.data_waiting(None);
+        let (fonts, device) = (fonts(), info());
+        app.open_aera(AeraPage {
+            title: "Plugin".into(),
+            rows: vec![AeraRow::TextInput {
+                id: 9,
+                title: "Port".into(),
+                value: "80".into(),
+                placeholder: "Port".into(),
+                flags: AeraInputFlags { number: true, ..Default::default() },
+                max_chars: 5,
+            }],
+            ..Default::default()
+        });
+        assert!(tap(&mut app, &fonts, &device, Action::Aera(AeraAction::OpenTextInput(9))).is_empty());
+        assert_eq!(app.aera_editing_field(), Some(9));
+        // Non-digits rejected in number mode.
+        assert!(app.act(Action::Type(Cap::Char('a')), 10).is_empty());
+        assert!(app.act(Action::Type(Cap::Char('8')), 11).is_empty());
+        assert_eq!(
+            tap(&mut app, &fonts, &device, Action::Aera(AeraAction::SubmitTextInput)),
+            vec![Effect::Aera(AeraEffect::TextInputSubmit { field_id: 9, value: "808".into() })]
+        );
+        assert_eq!(app.aera_editing_field(), None);
+
+        app.aera_open_file_picker(AeraFilePicker {
+            request_id: 17,
+            folders: false,
+            directory: "/sdcard".into(),
+            extensions: vec![".zip".into()],
+            entries: Ok(vec![
+                AeraFilePickerEntry { name: "Download".into(), path: "/sdcard/Download".into(), is_dir: true },
+                AeraFilePickerEntry { name: "rom.zip".into(), path: "/sdcard/rom.zip".into(), is_dir: false },
+            ]),
+        });
+        assert_eq!(
+            tap(&mut app, &fonts, &device, Action::Aera(AeraAction::PickNavigate(0))),
+            vec![Effect::Aera(AeraEffect::FilePickerBrowse { directory: "/sdcard/Download".into() })]
+        );
+        assert_eq!(
+            tap(&mut app, &fonts, &device, Action::Aera(AeraAction::PickNavigate(1))),
+            vec![Effect::Aera(AeraEffect::FilePickerSelect { request_id: 17, path: "/sdcard/rom.zip".into() })]
+        );
+
+        app.state.aera.as_mut().unwrap().pending_operation = Some(AeraOperationPrompt {
+            request_id: 21,
+            title: "Backup?".into(),
+            prompt: "Save settings".into(),
+            destructive: false,
+        });
+        assert_eq!(
+            tap(&mut app, &fonts, &device, Action::Aera(AeraAction::ApproveOperation(21))),
+            vec![Effect::Aera(AeraEffect::OperationDecision { request_id: 21, approved: true })]
+        );
     }
 
     #[test]

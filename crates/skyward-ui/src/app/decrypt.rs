@@ -92,6 +92,9 @@ impl App {
         let is_open = self.state.data.storage_open();
         if was_open != is_open {
             self.state.file_transfer = is_open;
+            if !is_open {
+                self.state.wifi_transfer = false;
+            }
         }
         self.state.code.clear();
         self.refresh();
@@ -101,6 +104,7 @@ impl App {
     pub fn data_mounted(&mut self) {
         self.state.data = Data::Mounted;
         self.state.file_transfer = false;
+        self.state.wifi_transfer = false;
         self.state.code.clear();
         self.refresh();
     }
@@ -111,6 +115,7 @@ impl App {
         self.state.root.selected_module = None;
         self.state.raphael_staging = false;
         self.state.file_transfer = false;
+        self.state.wifi_transfer = false;
         self.state.code.clear();
         self.state.pattern.clear();
         self.refresh();

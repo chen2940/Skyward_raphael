@@ -238,7 +238,7 @@ impl BrowserSession {
                 None
             }
         } };
-        let audio = speaker_volume.filter(|_| package.plugin.official && package.plugin.audio_output
+        let audio = speaker_volume.filter(|_| package.plugin.audio_output
             && std::path::Path::new(crate::media::PLAYER).is_file()).and_then(|volume| match audio::AudioBridge::start(volume, downloads::BROWSER_UID) {
             Ok(bridge) => Some(bridge),
             Err(error) => {
@@ -260,7 +260,7 @@ impl BrowserSession {
     #[cfg(target_os = "android")]
     pub fn start_retro(mut package: super::Package, speaker_volume: Option<u8>) -> Result<Self> {
         const JAIL: &str = "/system/bin/skyward-aera-browser-jail";
-        ensure!(package.plugin.kind == super::Kind::RetroArch && package.plugin.official, "expected official RetroArch package");
+        ensure!(package.plugin.kind == super::Kind::RetroArch, "expected RetroArch package");
         ensure!(std::path::Path::new(JAIL).is_file(), "AERA isolation is not packaged in this Recovery");
         let meminfo = std::fs::read_to_string("/proc/meminfo")?;
         let available = meminfo.lines().find_map(|line| line.strip_prefix("MemAvailable:")?

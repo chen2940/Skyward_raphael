@@ -11,7 +11,7 @@ impl App {
                 if (matches!(s, Screen::RootProvider(_)) && (self.screen() != Screen::Root || !self.state.root.android()))
                     || (s == Screen::RootModules && (self.screen() != Screen::Root || !self.state.raphael_boot_switch))
                     || s == Screen::RootModule
-                    || (s == Screen::AeraSettings && !matches!(self.screen(), Screen::Settings | Screen::AeraCatalog))
+                    || (s == Screen::AeraSettings && !matches!(self.screen(), Screen::Settings | Screen::Tools))
                 { return Vec::new(); }
                 if s == Screen::Search && self.screen() == Screen::Home {
                     // The bar moves up from where it stands unfolded: a
@@ -70,19 +70,15 @@ impl App {
             }
             Action::OpenData => return self.open_data(),
             Action::Clock(action) => return self.clock_action(action, now),
-            Action::OpenAeraCatalog if self.screen() == Screen::Tools => {
-                self.state.aera_catalog = None;
-                self.open(Screen::AeraCatalog);
-                if self.state.allow_aera_plugins && self.state.data.storage_open() { return vec![Effect::ScanAera]; }
-            }
-            Action::ScanAera if self.screen() == Screen::AeraCatalog && self.state.allow_aera_plugins
+            Action::ScanAera if self.screen() == Screen::Tools && self.state.allow_aera_plugins
                 && self.state.data.storage_open() => return vec![Effect::ScanAera],
-            Action::SelectAera(index) if self.screen() == Screen::AeraCatalog && self.state.allow_aera_plugins && self.state.data.storage_open()
+            Action::SelectAera(index) if self.screen() == Screen::Tools && self.state.allow_aera_plugins && self.state.data.storage_open()
                 && self.state.aera_catalog.as_ref().and_then(|result| result.as_ref().ok())
                     .and_then(|catalog| catalog.plugins.get(index)).is_some_and(|entry| entry.launchable) => return vec![Effect::SelectAera(index)],
+            Action::Aera(action) => return self.aera_action(action),
             Action::AeraButton(id) if self.screen() == Screen::Aera && self.state.allow_aera_plugins
                 && self.state.data.storage_open() => return vec![Effect::AeraButton(id)],
-            Action::ResetAeraFont if self.screen() == Screen::AeraCatalog && self.state.aera_font_selection.is_some() => {
+            Action::ResetAeraFont if self.screen() == Screen::Tools && self.state.aera_font_selection.is_some() => {
                 return vec![Effect::ResetAeraFont];
             }
             Action::Browser(BrowserAction::Close) if self.screen() == Screen::Aera => {
@@ -93,7 +89,7 @@ impl App {
                 }
             }
             Action::Browser(action) => return self.aera_browser_action(action),
-            Action::OpenAeraCatalog | Action::ScanAera | Action::SelectAera(_) | Action::AeraButton(_) | Action::ResetAeraFont => (),
+            Action::ScanAera | Action::SelectAera(_) | Action::AeraButton(_) | Action::ResetAeraFont => (),
             Action::BrowseFiles(location) => return self.browse_files(location),
             Action::AudioToggle => return self.audio_toggle(),
             Action::AudioSkip(next) => return self.audio_skip(next),
@@ -143,6 +139,12 @@ impl App {
                 }
             }
             Action::ClearWallpaper => return vec![Effect::SetWallpaper(None)],
+            Action::SetSplash => {
+                if let Some((name, _)) = &self.state.wallpaper {
+                    return vec![Effect::SetSplash(Some(name.clone()))];
+                }
+            }
+            Action::ClearSplash => return vec![Effect::SetSplash(None)],
             // The switch moves at once; the runtime then tells how the WLAN
             // came up, or went off.
             Action::Toggle(Switch::Wlan) => {
@@ -167,6 +169,7 @@ impl App {
                 self.refresh();
             }
             Action::Toggle(Switch::FileTransfer) if !self.state.data.storage_open() => {}
+            Action::Toggle(Switch::WifiTransfer) if !(self.state.data.storage_open() && self.state.wlan_ip().is_some()) => {}
             Action::Toggle(Switch::RememberCredential) => {
                 self.state.remember_credential = !self.state.remember_credential;
                 self.refresh();
@@ -192,6 +195,7 @@ impl App {
                 let on = match switch {
                     Switch::Vibrate => &mut self.state.vibrate,
                     Switch::FileTransfer => &mut self.state.file_transfer,
+                    Switch::WifiTransfer => &mut self.state.wifi_transfer,
                     Switch::Compress => &mut self.state.compress,
                     Switch::Verify => &mut self.state.verify,
                     Switch::Signature => &mut self.state.check_signature,
@@ -237,6 +241,13 @@ impl App {
             Action::LayoutTarget(target) => {
                 if self.screen() == Screen::PartitionLayout && self.state.raphael_layout.is_some() {
                     self.state.layout_target = self.state.raphael_layout.filter(|&current| current != target).map(|_| target);
+                    self.state.confirm = 0.0;
+                    self.refresh();
+                }
+            }
+            Action::GptCapacity(choice) => {
+                if self.screen() == Screen::GptRestore {
+                    self.state.gpt_capacity = choice;
                     self.state.confirm = 0.0;
                     self.refresh();
                 }
@@ -367,6 +378,17 @@ impl App {
             Action::ModeBit(bit) => {
                 let mode = self.state.file.as_ref().expect("the permissions page shows an entry").mode;
                 return vec![Effect::SetMode { path: self.entry_path(), mode: (mode ^ bit) & 0o7777 }];
+            }
+            Action::ToggleTorch if self.screen() == Screen::Tools && self.state.raphael_layout.is_some() => {
+                return vec![Effect::Torch(!self.state.torch_on)];
+            }
+            Action::ToggleTorch => {}
+            Action::ArchiveEntry(action) => {
+                if self.screen() == Screen::FileInfo && self.state.file_location != FileLocation::Usb
+                    && self.state.file.as_ref().and_then(ArchiveAction::for_entry) == Some(action)
+                {
+                    return vec![Effect::Archive { path: self.entry_path(), action }];
+                }
             }
             Action::AskDelete => {
                 self.state.asking_delete = true;
@@ -860,6 +882,11 @@ impl App {
         if self.screen() == Screen::Aera && self.state.aera_browser.is_some() {
             return self.aera_browser_type(cap);
         }
+        if self.screen() == Screen::Aera
+            && self.state.aera.as_ref().is_some_and(|page| page.text_editor.is_some())
+        {
+            return self.aera_text_type(cap);
+        }
         let (l, layer) = (self.state.lang, self.state.layer);
         if matches!(self.screen(), Screen::BackupPassword | Screen::RestorePassword)
             && self.state.backup_password.as_str().len() >= 128 && matches!(cap, Cap::Char(_) | Cap::Space)
@@ -1056,6 +1083,11 @@ impl App {
                         fx.push(Effect::SwitchLayout(target));
                     }
                     self.refresh();
+                }
+            }
+            Confirm::RestoreGpt => {
+                if self.screen() == Screen::GptRestore && let Some((bytes, capacity)) = self.state.gpt_restore_choice() {
+                    fx.push(Effect::RestoreGpt { bytes, capacity });
                 }
             }
             Confirm::Wipe => {

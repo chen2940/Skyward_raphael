@@ -20,6 +20,7 @@ pub enum Task {
     Copy { from: PathBuf, into: PathBuf, clash: Clash, ownership: Ownership },
     Move { from: PathBuf, into: PathBuf, clash: Clash, ownership: Ownership },
     Delete { path: PathBuf },
+    Archive { path: PathBuf, action: skyward_ui::app::ArchiveAction, ownership: Ownership },
     /// Give the data partition's files the labels the rules in `rules`
     /// give them.
     #[cfg(feature = "ab")]
@@ -69,6 +70,7 @@ impl Worker {
                     skyward_files::move_into(&[from], &into, clash, ownership, &stop, &mut progress)
                 }
                 Task::Delete { path } => skyward_files::delete(&[path], &stop, &mut progress),
+                Task::Archive { path, action, ownership } => crate::file_archive::run(&path, action, ownership, &stop, &mut progress),
                 #[cfg(feature = "ab")]
                 Task::Relabel { rules } => relabel::run(&rules, &stop, &mut |r| report(Event::Relabeling(r))),
             };

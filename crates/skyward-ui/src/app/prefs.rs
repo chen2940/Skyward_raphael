@@ -19,6 +19,8 @@ pub enum Switch {
     Vibrate,
     /// Offer internal storage to a computer over USB.
     FileTransfer,
+    /// Offer internal storage to devices on the local Wi-Fi network.
+    WifiTransfer,
     /// Compress a backup.
     Compress,
     /// Read a backup back once it is written.
@@ -455,6 +457,60 @@ mod tests {
         assert!(!app.state.file_transfer_on());
         app.data_waiting(None);
         assert!(app.state.file_transfer_on(), "a new owner unlock defaults to on");
+    }
+
+    #[test]
+    fn wifi_transfer_screen_tracks_storage_and_wlan_ip() {
+        use skyward_net::wlan::{Joined, Link, Power, Stage as Joining, Wlan};
+        use std::net::Ipv4Addr;
+
+        let (f, i) = (fonts(), info());
+        let mut app = App::new(Screen::Settings, W, H, PPD);
+        assert!(!app.frame(&f, &i).hits.iter().any(|hit| hit.action == Action::Open(Screen::WifiTransfer)));
+        app.set_wlan(Wlan { power: Power::On, ..Wlan::default() });
+        assert!(app.frame(&f, &i).hits.iter().any(|hit| hit.action == Action::Open(Screen::WifiTransfer)));
+
+        let (_, y) = spot(&mut app, &f, &i, Action::Open(Screen::WifiTransfer));
+        if y > H as f32 * 0.9 {
+            scroll_to(&mut app, &f, y - H as f32 * 0.8, 0);
+        }
+        tap_at(&mut app, &f, &i, Action::Open(Screen::WifiTransfer), 1000);
+        assert_eq!(app.screen(), Screen::WifiTransfer);
+        assert!(!app.frame(&f, &i).hits.iter().any(|hit| hit.action == Action::Toggle(Switch::WifiTransfer)));
+
+        app.data_waiting(None);
+        assert!(!app.frame(&f, &i).hits.iter().any(|hit| hit.action == Action::Toggle(Switch::WifiTransfer)));
+
+        app.set_wlan(Wlan {
+            power: Power::On,
+            joined: Some(Joined {
+                ssid: b"HomeWiFi".to_vec(),
+                name: "HomeWiFi".into(),
+                security: skyward_net::supplicant::Security::Psk,
+                stage: Joining::Connected(Link {
+                    address: Ipv4Addr::new(192, 168, 1, 42),
+                    mask: Ipv4Addr::new(255, 255, 255, 0),
+                    router: Some(Ipv4Addr::new(192, 168, 1, 1)),
+                    dns: vec![],
+                    signal: -50,
+                    frequency: 5180,
+                    speed: Some(866),
+                    generation: Some(5),
+                    mac: "02:00:00:00:00:01".into(),
+                    reach: None,
+                }),
+            }),
+            ..Wlan::default()
+        });
+        assert_eq!(app.state.wlan_ip(), Some(Ipv4Addr::new(192, 168, 1, 42)));
+        tap_at(&mut app, &f, &i, Action::Toggle(Switch::WifiTransfer), 2000);
+        assert!(app.state.wifi_transfer_on());
+        app.wifi_transfer_started(8081);
+        assert_eq!(app.state.wifi_transfer_port, 8081);
+
+        app.set_wlan(Wlan { power: Power::Off, ..Wlan::default() });
+        assert!(!app.state.wifi_transfer_on());
+        assert!(!app.state.wifi_transfer);
     }
 
     #[test]

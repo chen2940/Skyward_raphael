@@ -67,7 +67,23 @@ impl Pages<'_> {
         }
     }
 
-    pub(super) fn aera_told(&mut self) {
+    pub(super) fn aera_host_storage_busy(&self) -> bool {
+        self.installer.is_some()
+            || self.sideloading
+            || self.eraser.is_some()
+            || self.backuper.is_some()
+            || self.worker.is_some()
+            || self.part_worker.is_some()
+            || self.root_worker.is_some()
+            || self.decryptor.is_some()
+            || self.skyward_updater.is_some()
+    }
+
+    pub(super) fn aera_locale(&self) -> &'static str {
+        self.app.state.lang.among("zh_CN", "zh_TW", "en_US")
+    }
+
+    pub(super) fn aera_told(&mut self, now: u64) -> Result<()> {
         self.restore_aera_font();
         let available = self.aera_available();
         let browser_visible = available && self.app.screen() == Screen::Aera && self.app.state.aera_browser.is_some();
@@ -85,7 +101,7 @@ impl Pages<'_> {
                             let notice = report.host_error.or(report.worker_error)
                                 .unwrap_or_else(|| format!("RetroArch: {status}"));
                             self.app.end_aera_browser(notice);
-                            return;
+                            return Ok(());
                         }
                         let lang = self.app.state.lang;
                         let notice = match status.code() {
@@ -127,23 +143,73 @@ impl Pages<'_> {
                 Err(error) => browser.fail(error),
             }
         }
-        if !available || !matches!(self.app.screen(), Screen::AeraCatalog | Screen::Aera) {
+        if !available || !matches!(self.app.screen(), Screen::Tools | Screen::Aera) {
             self.aera_catalog = None;
         }
-        if !available || self.app.screen() != Screen::Aera {
-            self.aera = None;
-            return;
+        if !available {
+            self.aera.stop_all();
+            self.app.aera_set_background_plugins(Vec::new());
+            return Ok(());
         }
-        let Some(session) = &mut self.aera else { return };
-        match session.update() {
-            Ok((page, false)) => if let Some(page) = page { self.app.aera_page(page); },
-            result => {
-                self.aera = None;
-                let lang = self.app.state.lang;
-                let status = result.err().map_or_else(|| lang.among("插件已退出", "外掛已結束", "Plugin exited").into(), |error| format!("{error:#}"));
+        if self.app.screen() != Screen::Aera {
+            self.aera.detach_active();
+        }
+        if self.aera.is_empty() {
+            self.app.aera_set_background_plugins(Vec::new());
+            return Ok(());
+        }
+        let host_storage_busy = self.aera_host_storage_busy();
+        let editing_field = self.app.aera_editing_field();
+        let modal_open = self.app.aera_modal_open();
+        let lang = self.app.state.lang;
+        let (active_update, active_error) = self.aera.poll_all(lang, host_storage_busy, editing_field, modal_open);
+        self.app.aera_set_background_plugins(self.aera.background_ids());
+        if self.app.screen() != Screen::Aera {
+            return Ok(());
+        }
+        if let Some(error) = active_error {
+            self.app.aera_page(skyward_ui::app::AeraPage { status: error, ..Default::default() });
+            return Ok(());
+        }
+        if let Some(update) = active_update {
+            if update.exited {
+                let status = lang.among("插件已退出", "外掛已結束", "Plugin exited").into();
                 self.app.aera_page(skyward_ui::app::AeraPage { status, ..Default::default() });
+                return Ok(());
+            }
+            if update.close_file_picker {
+                self.app.aera_close_file_picker();
+            }
+            if let Some(mut page) = update.page {
+                if let Some(existing) = self.app.state.aera.as_ref() {
+                    if !update.close_file_picker && page.file_picker.is_none() {
+                        page.file_picker = existing.file_picker.clone();
+                    }
+                    if !update.close_text_editor
+                        && let Some(editor) = &existing.text_editor
+                        && page.rows.iter().any(|row| matches!(row, skyward_ui::app::AeraRow::TextInput { id, .. } if *id == editor.field_id))
+                    {
+                        page.text_editor = Some(editor.clone());
+                    }
+                }
+                self.app.aera_page(page);
+            }
+            if let Some(request) = update.open_file_picker {
+                let picker = crate::aera::file_picker::open_picker(&request, Path::new(SDCARD));
+                self.app.aera_open_file_picker(picker);
+            }
+            if let Some(path) = update.review_package {
+                if let Ok(meta) = std::fs::symlink_metadata(&path) && meta.is_file() {
+                    let mut queue = std::collections::VecDeque::from(
+                        self.app.review_aera_package(path, meta.len(), now),
+                    );
+                    while let Some(fx) = queue.pop_front() {
+                        queue.extend(self.effect(fx, now)?);
+                    }
+                }
             }
         }
+        Ok(())
     }
 
     pub(super) fn media_told(&mut self, now: u64) {

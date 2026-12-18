@@ -16,6 +16,7 @@ const MAGIC: &[u8; 8] = b"SKYRGPT1";
 const MAX_JOURNAL: u64 = 96 * 1024;
 const OEM_DATA_TYPE: u8 = 1 << 2;
 const STATIC_SWITCH: u8 = 1 << 3;
+const RESTORE_STOCK: u8 = 1 << 4;
 
 struct Disk {
     path: PathBuf,
@@ -64,11 +65,43 @@ impl Disk {
 }
 
 fn disks() -> Result<[Disk; 2]> {
-    let data = Disk::from_partition("cust")?;
+    let data = Disk::from_partition("cache")?;
     // Boot stays on the OS LUN even when a custom layout moves Vendor to the Data LUN.
     let os = Disk::from_partition("boot")?;
     ensure!(data.path != os.path, "Raphael data and original system must be on different UFS LUNs");
     Ok([data, os])
+}
+
+pub(crate) fn restore_capacity() -> Result<u64> {
+    Ok(disks()?[0].bytes)
+}
+
+pub(crate) fn stock_restore_available() -> Result<bool> {
+    let disks = disks()?;
+    let original = tables(&disks)?;
+    let stock = raphael_gpt::plan_stock(&original)?;
+    Ok([64, 128, 256, 512].into_iter().any(|capacity| raphael_gpt::stock_capacity_matches(disks[0].bytes, capacity))
+        && stock.iter().zip(&original).any(|(next, live)| !next.same(live)))
+}
+
+fn claim_restore_parts(disks: &[Disk; 2]) -> Result<Vec<File>> {
+    let mut claims = Vec::new();
+    for (disk, limit) in disks.iter().zip([disks[0].bytes, raphael_gpt::STOCK_OS_END]) {
+        let (major, minor) = devnum(&disk.path)?;
+        for entry in fs::read_dir(format!("/sys/dev/block/{major}:{minor}"))? {
+            let entry = entry?;
+            let sysfs = entry.path();
+            if !sysfs.join("partition").is_file() { continue; }
+            let start = read_number(&sysfs.join("start"))?.checked_mul(512).context("partition start overflow")?;
+            let path = Path::new("/dev/block").join(entry.file_name());
+            let end = start.checked_add(size_bytes(&path)?).context("partition end overflow")?;
+            if start < limit && end > raphael_gpt::STOCK_AREA_START {
+                ensure!(sys_partition(&path)? == sysfs.canonicalize()?, "unexpected block device {}", path.display());
+                claims.push(raphael_layout::claim(&path)?);
+            }
+        }
+    }
+    Ok(claims)
 }
 
 fn tables(disks: &[Disk; 2]) -> Result<[Gpt; 2]> {
@@ -146,6 +179,7 @@ struct Journal {
     dynamic: bool,
     reset_cust: bool,
     oem_data_type: bool,
+    restore_stock: bool,
 }
 
 impl Journal {
@@ -153,7 +187,7 @@ impl Journal {
         let mut bytes = Vec::from(MAGIC.as_slice());
         let flags = u8::from(self.dynamic) | (u8::from(self.reset_cust) << 1)
             | if self.oem_data_type { OEM_DATA_TYPE } else { 0 }
-            | if self.target.is_none() { STATIC_SWITCH } else { 0 };
+            | if self.restore_stock { RESTORE_STOCK } else if self.target.is_none() { STATIC_SWITCH } else { 0 };
         let (system, cust) = self.target.map_or((false, false), |target| (target.system, target.cust));
         bytes.extend([u8::from(system), u8::from(cust), flags]);
         for table in &self.original {
@@ -183,7 +217,7 @@ impl Journal {
             Ok(bytes)
         })?;
         ensure!(bytes.len() >= 43 && bytes.len() as u64 <= MAX_JOURNAL && &bytes[..8] == MAGIC
-            && bytes[8..10].iter().all(|&byte| byte <= 1) && bytes[10] <= 15, "invalid Raphael GPT journal");
+            && bytes[8..10].iter().all(|&byte| byte <= 1) && bytes[10] <= 31, "invalid Raphael GPT journal");
         let (contents, hash) = bytes.split_at(bytes.len() - 32);
         ensure!(&Sha256::digest(contents)[..] == hash, "damaged Raphael GPT journal");
         let mut tail = &contents[11..];
@@ -208,8 +242,12 @@ impl Journal {
         let dynamic = bytes[10] & 1 != 0;
         let reset_cust = bytes[10] & 2 != 0;
         let oem_data_type = bytes[10] & OEM_DATA_TYPE != 0;
+        let restore_stock = bytes[10] & RESTORE_STOCK != 0;
         ensure!(!dynamic || !oem_data_type, "unexpected static userdata type in a dynamic GPT journal");
-        let target = if bytes[10] & STATIC_SWITCH != 0 {
+        let target = if restore_stock {
+            ensure!(bytes[10] == RESTORE_STOCK && !target.system && !target.cust, "invalid stock GPT restore journal");
+            None
+        } else if bytes[10] & STATIC_SWITCH != 0 {
             ensure!(!dynamic && !target.system && !target.cust && oem_data_type, "invalid Raphael static switch journal");
             None
         } else {
@@ -217,7 +255,7 @@ impl Journal {
             ensure!(previous != target, "unexpected unchanged Raphael journal target");
             Some(target)
         };
-        Ok(Self { original, target, dynamic, reset_cust, oem_data_type })
+        Ok(Self { original, target, dynamic, reset_cust, oem_data_type, restore_stock })
     }
 }
 
@@ -250,7 +288,7 @@ pub(crate) fn start(current: &skyward_config::DeviceConfig, dynamic: bool, chang
     let _claims = [cust?, data?, system?, vendor?];
     let confirmed = tables(&disks)?;
     ensure!(confirmed.iter().zip(&original).all(|(current, expected)| current.same(expected)), "Raphael GPT changed during preparation");
-    let journal = Journal { original, target: Some(target), dynamic, reset_cust, oem_data_type };
+    let journal = Journal { original, target: Some(target), dynamic, reset_cust, oem_data_type, restore_stock: false };
     commit(&disks, &next, &journal, &target.write_order(), stage)
 }
 
@@ -268,8 +306,40 @@ pub(crate) fn switch_to_static(current: &skyward_config::DeviceConfig, stage: im
     let confirmed = tables(&disks)?;
     ensure!(confirmed.iter().zip(&original).all(|(live, saved)| live.same(saved)), "Raphael GPT changed during preparation");
     verify_static_kernel(&disks, &confirmed)?;
-    let journal = Journal { original, target: None, dynamic: false, reset_cust, oem_data_type: true };
+    let journal = Journal { original, target: None, dynamic: false, reset_cust, oem_data_type: true, restore_stock: false };
     commit(&disks, &next, &journal, &[0], stage)
+}
+
+pub(crate) fn restore_stock(current: &skyward_config::DeviceConfig, bytes: u64, capacity: u16, mut stage: impl FnMut(usize)) -> Result<()> {
+    stage(0);
+    ensure!(current.raphael_dual_layout && current.device.codename == "raphael", "Raphael dual-layout Recovery is required");
+    ensure!(raphael_layout::battery_ready()?, "at least 40% battery is required to restore the partition table");
+    let disks = disks()?;
+    ensure!(bytes == disks[0].bytes && raphael_gpt::stock_capacity_matches(bytes, capacity), "selected capacity does not match the physical UFS disk");
+    let original = tables(&disks)?;
+    let next = raphael_gpt::plan_stock(&original)?;
+    ensure!(next.iter().zip(&original).any(|(new, old)| !new.same(old)), "Raphael already uses the stock partition table");
+    for (name, index) in [("misc", 0), ("cache", 0), ("metadata", 0), ("boot", 1), ("vbmeta", 1)] {
+        disks[index].verify(&original[index], name)?;
+    }
+    skyward_block::tools::find("mke2fs")?;
+    if current.raphael_retrofit {
+        crate::retrofit::release_for_install()?;
+    } else {
+        crate::standalone::release_script_mounts(None)?;
+    }
+    if standalone::present("userdata")? {
+        crate::raphael_unmount::release_data()?;
+    } else {
+        use skyward_crypto::data::{MAPPED, OLD_USERDATA};
+        ensure!(mount::visible(Path::new("/data"))?.is_none() && mount::visible(Path::new("/sdcard"))?.is_none()
+            && skyward_block::dm::status(MAPPED)?.is_none() && skyward_block::dm::status(OLD_USERDATA)?.is_none(), "release Data before restoring the GPT");
+    }
+    let _claims = claim_restore_parts(&disks)?;
+    let confirmed = tables(&disks)?;
+    ensure!(confirmed.iter().zip(&original).all(|(live, saved)| live.same(saved)), "Raphael GPT changed during preparation");
+    let journal = Journal { original, target: None, dynamic: false, reset_cust: false, oem_data_type: false, restore_stock: true };
+    commit(&disks, &next, &journal, &[1, 0], stage)
 }
 
 fn commit(disks: &[Disk; 2], next: &[Gpt; 2], journal: &Journal, order: &[usize], mut stage: impl FnMut(usize)) -> Result<()> {
@@ -282,7 +352,8 @@ fn commit(disks: &[Disk; 2], next: &[Gpt; 2], journal: &Journal, order: &[usize]
     ensure!(bcb::read(&misc)? == request, "pending GPT operation could not be verified in misc");
     for &index in order {
         if !next[index].same(&journal.original[index]) {
-            next[index].write(&disks[index].open(true)?).context("commit GPT; restart Recovery to resume or restore the saved tables")?;
+            next[index].write_from(&disks[index].open(true)?, &journal.original[index])
+                .context("commit GPT; restart Recovery to resume or restore the saved tables")?;
         }
     }
     stage(4);
@@ -292,6 +363,7 @@ fn commit(disks: &[Disk; 2], next: &[Gpt; 2], journal: &Journal, order: &[usize]
 pub(crate) fn resume() -> Result<bool> {
     let disks = disks()?;
     let journal = Journal::load(&disks)?;
+    if journal.restore_stock { return resume_stock(&disks, &journal.original); }
     let Some(target) = journal.target else { return resume_static_switch(&disks, &journal); };
     let previous = raphael_gpt::inspect(&journal.original[0], &journal.original[1])?;
     let mut next = raphael_gpt::plan(&journal.original[0], &journal.original[1], target)?;
@@ -318,6 +390,26 @@ pub(crate) fn resume() -> Result<bool> {
     skyward_sys::kmsg("Raphael GPT: interrupted commit; restored original GPT, restarting Recovery")?;
     skyward_sys::power(Power::Recovery)?;
     Ok(true)
+}
+
+fn resume_stock(disks: &[Disk; 2], original: &[Gpt; 2]) -> Result<bool> {
+    let next = raphael_gpt::plan_stock(original)?;
+    let files = [disks[0].open(false)?, disks[1].open(false)?];
+    match raphael_gpt::transaction_state([&files[0], &files[1]], original, &next)? {
+        TransactionState::Target => {
+            wait_for_kernel(|| verify_kernel(disks, &next, Profile { system: false, cust: false }))?;
+            raphael_layout::initialize(false, true, |_| {})?;
+            Ok(false)
+        }
+        TransactionState::Original => Ok(false),
+        TransactionState::Interrupted => {
+            for index in [0, 1] {
+                original[index].write_from(&disks[index].open(true)?, &next[index])?;
+            }
+            skyward_sys::power(Power::Recovery)?;
+            Ok(true)
+        }
+    }
 }
 
 fn resume_static_switch(disks: &[Disk; 2], journal: &Journal) -> Result<bool> {

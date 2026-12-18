@@ -22,6 +22,7 @@ struct Entry {
 pub struct Catalog {
     entries: Vec<Entry>,
     pub rejected: usize,
+    pub rejected_unsigned: usize,
     pub truncated: bool,
 }
 
@@ -53,7 +54,12 @@ pub fn reopen_font(shared: &Path, selection: &SavedAeraFont, allow_unofficial: b
 }
 
 impl Catalog {
+    #[allow(dead_code)]
     pub fn scan(shared: &Path, allow_unofficial: bool) -> Result<Self> {
+        Self::scan_localized(shared, allow_unofficial, None)
+    }
+
+    pub fn scan_localized(shared: &Path, allow_unofficial: bool, locale: Option<&str>) -> Result<Self> {
         let mut catalog = Self::default();
         let dir = match plugin_dir(shared) {
             Ok(dir) => dir,
@@ -81,9 +87,19 @@ impl Catalog {
         candidates.sort_unstable();
         catalog.truncated |= candidates.len() > PACKAGE_LIMIT;
         for filename in candidates.into_iter().take(PACKAGE_LIMIT) {
-            match Package::open(&path.join(&filename), allow_unofficial) {
+            match Package::open_localized(&path.join(&filename), allow_unofficial, locale) {
                 Ok(package) => catalog.entries.push(Entry { filename, plugin: package.plugin }),
-                Err(_) => catalog.rejected += 1,
+                Err(error) => {
+                    catalog.rejected += 1;
+                    if error.to_string().contains("signature is not trusted") {
+                        catalog.rejected_unsigned += 1;
+                    }
+                    #[cfg(target_os = "android")]
+                    let _ = skyward_sys::kmsg(&format!(
+                        "aera: skipped {}: {error:#}",
+                        filename.to_string_lossy()
+                    ));
+                }
             }
         }
         catalog.entries.sort_by(|left, right| {
@@ -107,11 +123,22 @@ impl Catalog {
         })
     }
 
+    #[allow(dead_code)]
     pub fn select(&self, shared: &Path, index: usize, allow_unofficial: bool) -> Result<Package> {
+        self.select_localized(shared, index, allow_unofficial, None)
+    }
+
+    pub fn select_localized(
+        &self,
+        shared: &Path,
+        index: usize,
+        allow_unofficial: bool,
+        locale: Option<&str>,
+    ) -> Result<Package> {
         let entry = self.entries.get(index).context("unknown AERA plugin")?;
         ensure!(entry.plugin.kind.launchable(), "AERA package requires an unsupported host interface");
         let dir = plugin_dir(shared)?;
-        let package = Package::open(&fd_path(&dir).join(&entry.filename), allow_unofficial)?;
+        let package = Package::open_localized(&fd_path(&dir).join(&entry.filename), allow_unofficial, locale)?;
         ensure!(package.plugin == entry.plugin, "AERA package changed; rescan the plugin directory");
         Ok(package)
     }

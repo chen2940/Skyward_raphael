@@ -18,5 +18,7 @@ pub(crate) mod parts;
 pub(crate) mod radio;
 #[cfg(target_os = "android")]
 pub(crate) mod resize;
+#[cfg(any(target_os = "android", all(test, unix)))]
+pub(crate) mod torch;
 #[cfg(any(target_os = "android", test))]
 pub(crate) mod unmount;

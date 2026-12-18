@@ -35,6 +35,7 @@ pub enum Icon {
     Globe,
     /// A clock face with its hands cut out of it.
     Clock,
+    Flashlight,
     /// A window with a prompt cut out of it.
     Terminal,
     /// A plug: its metal end with two holes, its body and its cable.
@@ -216,6 +217,12 @@ const CLOCK: &[Part] = &[
     cut(Shape::Line("M14,8.9V14.3L17.4,16.4", 2.0)),
 ];
 
+const FLASHLIGHT: &[Part] = &[
+    add(Shape::Line("M14,4.9V7.0 M8.4,6.1L9.9,7.6 M19.6,6.1L18.1,7.6", 1.7)),
+    add(Shape::Fill("M8.5,10.3H19.5V12.7L17.1,16V21.8A1.9,1.9 0 0 1 15.2,23.7H12.8A1.9,1.9 0 0 1 10.9,21.8V16L8.5,12.7Z")),
+    cut(Shape::Line("M14,17.6V19.2", 1.5)),
+];
+
 const TERMINAL: &[Part] = &[
     add(Shape::Fill("M8.6,6.4H19.4A3.4,3.4 0 0 1 22.8,9.8V18.2A3.4,3.4 0 0 1 19.4,21.6H8.6A3.4,3.4 0 0 1 5.2,18.2V9.8A3.4,3.4 0 0 1 8.6,6.4Z")),
     cut(Shape::Line("M9.4,10.6L12.5,13.3L9.4,16", 1.9)),
@@ -365,6 +372,7 @@ fn outline(icon: Icon) -> (&'static [Part], f32) {
         Icon::Power => (POWER, 1.0),
         Icon::Globe => (GLOBE, 1.0),
         Icon::Clock => (CLOCK, 1.0),
+        Icon::Flashlight => (FLASHLIGHT, 1.0),
         Icon::Terminal => (TERMINAL, 1.0),
         Icon::Usb => (USB, 1.0),
         Icon::UsbDrive => (USB_DRIVE, 1.0),
@@ -508,7 +516,7 @@ fn path(d: &str) -> tiny_skia::Path {
 mod tests {
     use super::*;
 
-    const ALL: [Icon; 23] = [
+    const ALL: [Icon; 24] = [
         Icon::Install,
         Icon::Backup,
         Icon::Restore,
@@ -518,6 +526,7 @@ mod tests {
         Icon::Power,
         Icon::Globe,
         Icon::Clock,
+        Icon::Flashlight,
         Icon::Terminal,
         Icon::Usb,
         Icon::UsbDrive,

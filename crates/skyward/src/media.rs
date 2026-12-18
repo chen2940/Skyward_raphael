@@ -539,7 +539,7 @@ impl VideoSound {
                 clock.1 = SoundState::Starting { position: frame, since: now };
                 VideoPace::Wait(Duration::from_millis(8))
             }
-            SoundState::Starting { since, .. } if now.saturating_duration_since(since) < Duration::from_secs(2) => VideoPace::Wait(Duration::from_millis(8)),
+            SoundState::Starting { since, .. } if now.saturating_duration_since(since) < Duration::from_secs(12) => VideoPace::Wait(Duration::from_millis(8)),
             SoundState::Playing { position, sampled } if now.saturating_duration_since(sampled) < Duration::from_secs(1) => {
                 let elapsed = now.saturating_duration_since(sampled).as_millis() as u32;
                 let playing = position.saturating_add(elapsed);
@@ -672,7 +672,7 @@ fn audio_segment(input: File, usb: Option<&(String, String)>, volume: u8, start:
     let result = (|| {
         let pcm = decoded.stdout.take().context("audio decoder has no output")?;
         let mut command = Command::new(PLAYER);
-        command.env_clear().current_dir("/").stdin(Stdio::from(pcm)).stdout(Stdio::piped()).stderr(Stdio::null());
+        command.env_clear().current_dir("/").stdin(Stdio::from(pcm)).stdout(Stdio::piped()).stderr(Stdio::piped());
         if let Some((card, device)) = usb {
             command.args([card, device]);
             less_privilege(&mut command, 1005);
@@ -687,6 +687,7 @@ fn audio_segment(input: File, usb: Option<&(String, String)>, volume: u8, start:
         let mut position = start;
         let result = (|| -> Result<bool> {
             let mut output = player.stdout.take().context("PCM player has no progress output")?;
+            let mut err_pipe = player.stderr.take();
             let fd = output.as_raw_fd();
             if unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
                 return Err(std::io::Error::last_os_error().into());
@@ -707,6 +708,15 @@ fn audio_segment(input: File, usb: Option<&(String, String)>, volume: u8, start:
                 if let Some(status) = player.try_wait()? {
                     let at_end = status.code() == Some(5) && start != 0;
                     if !status.success() && !at_end {
+                        let detail = err_pipe.take().and_then(|pipe| {
+                            let mut buf = Vec::new();
+                            let _ = pipe.take(512).read_to_end(&mut buf);
+                            let text = String::from_utf8_lossy(&buf).trim().to_owned();
+                            (!text.is_empty()).then_some(text)
+                        });
+                        if let Some(detail) = &detail {
+                            let _ = skyward_sys::kmsg(&format!("media: player stderr: {detail}"));
+                        }
                         bail!("{}", match status.code() {
                             Some(6) => "Raphael speaker: could not start ADSP; check firmware",
                             Some(7) => "Raphael speaker: the Tavil sound card or TFA9874 mixer is unavailable",

@@ -132,6 +132,35 @@ impl Wallpaper {
         ensure!(image_name(name), "invalid saved wallpaper name");
         Ok((name.to_owned(), Self::decode(&bytes[length + 1..], screen)?))
     }
+
+    /// Fill `out` edge-to-edge with this wallpaper as an opaque startup splash.
+    pub fn draw_cover(&self, out: &mut Canvas) {
+        debug_assert!(out.whole());
+        if out.w == 0 || out.h == 0 || self.width == 0 || self.height == 0 {
+            return;
+        }
+        let (xs, ys) = cover(self.width, self.height, out.w, out.h);
+        let stride = out.w as usize * 4;
+        let mut previous = None;
+        for (row, source_y) in ys.into_iter().enumerate() {
+            let start = row * stride;
+            if previous == Some(source_y) {
+                out.data.copy_within(start - stride..start, start);
+                continue;
+            }
+            previous = Some(source_y);
+            let samples = &self.pixels.as_chunks::<4>().0[source_y * self.width as usize..];
+            let dst = out.data[start..start + stride].as_chunks_mut::<4>().0;
+            for (pixel, &source_x) in dst.iter_mut().zip(&xs) {
+                let sample = samples[source_x];
+                *pixel = match sample[3] {
+                    255 => sample,
+                    0 => [0, 0, 0, 255],
+                    alpha => flatten(sample, [0, 0, 0, 255], alpha.into()),
+                };
+            }
+        }
+    }
 }
 
 impl Backdrop {

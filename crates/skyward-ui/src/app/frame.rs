@@ -17,6 +17,7 @@ pub(crate) enum LineTarget {
     WlanName,
     WlanPassword,
     Address,
+    AeraInput,
 }
 
 /// A rendered page in page coordinates. The status-bar band at its top is

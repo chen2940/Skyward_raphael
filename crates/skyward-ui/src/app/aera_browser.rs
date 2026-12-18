@@ -456,7 +456,7 @@ mod tests {
     use crate::app::{Action, Key, testing::{H, PPD, W, tap}};
 
     fn running_browser() -> App {
-        let mut app = App::new(Screen::AeraCatalog, W, H, PPD);
+        let mut app = App::new(Screen::Tools, W, H, PPD);
         app.open_aera(crate::app::AeraPage { title: "AERA Browser".into(), ..Default::default() });
         app.begin_aera_browser(String::new());
         let frame = BrowserFrame::bgrx((1, 1), vec![0, 0, 0, 255]).unwrap();
@@ -465,7 +465,7 @@ mod tests {
     }
 
     fn starting_retro() -> App {
-        let mut app = App::new(Screen::AeraCatalog, 1080, 2340, 440.0 / 160.0);
+        let mut app = App::new(Screen::Tools, 1080, 2340, 440.0 / 160.0);
         app.open_aera(crate::app::AeraPage { title: "RetroArch".into(), ..Default::default() });
         app.begin_aera_retro("Starting...".into());
         app
@@ -502,7 +502,7 @@ mod tests {
         assert_eq!(app.touch(Touch::Up, &fonts, 5024),
             vec![Effect::WebInput(WebInput::Touch(8, 360, 792))]);
         assert_eq!(app.key(Key::Back, 5030), vec![Effect::CloseAera]);
-        assert_eq!(app.screen(), Screen::AeraCatalog);
+        assert_eq!(app.screen(), Screen::Tools);
         assert!(!app.retro_fullscreen());
     }
 
@@ -517,7 +517,7 @@ mod tests {
             assert!(app.touch(Touch::Move(start + direction * 70.0, 1170.0), &fonts, 5008).is_empty());
             app.touch(Touch::Move(start + direction * 200.0, 1170.0), &fonts, 5016);
             assert_eq!(app.touch(Touch::Up, &fonts, 5024), vec![Effect::CloseAera]);
-            assert_eq!(app.screen(), Screen::AeraCatalog);
+            assert_eq!(app.screen(), Screen::Tools);
         }
     }
 
@@ -529,7 +529,7 @@ mod tests {
         app.end_aera_browser("RetroArch stopped.".into());
         assert!(!app.retro_fullscreen());
         assert_eq!(tap(&mut app, &fonts, &info, Action::Browser(BrowserAction::Close)), vec![Effect::CloseAera]);
-        assert_eq!(app.screen(), Screen::AeraCatalog);
+        assert_eq!(app.screen(), Screen::Tools);
     }
 
     #[test]
@@ -638,13 +638,13 @@ mod tests {
         assert!(tap(&mut app, &fonts, &info, Action::Browser(BrowserAction::Address)).is_empty());
         assert!(app.state.aera_browser.as_ref().unwrap().keyboard);
         assert_eq!(tap(&mut app, &fonts, &info, Action::Browser(BrowserAction::Close)), vec![Effect::CloseAera]);
-        assert_eq!(app.screen(), Screen::AeraCatalog);
+        assert_eq!(app.screen(), Screen::Tools);
     }
 
     #[test]
     fn raphael_layout_uses_most_of_the_panel_and_keeps_web_touch_coordinates() {
         let theme = Theme::light(1080, 2340, 440.0 / 160.0);
-        let mut app = App::new(Screen::AeraCatalog, 1080, 2340, 440.0 / 160.0);
+        let mut app = App::new(Screen::Tools, 1080, 2340, 440.0 / 160.0);
         app.open_aera(crate::app::AeraPage { title: "AERA Browser".into(), ..Default::default() });
         app.begin_aera_browser(String::new());
         let frame = BrowserFrame::bgrx((1080, 2100), vec![0; 1080 * 2100 * 4]).unwrap();

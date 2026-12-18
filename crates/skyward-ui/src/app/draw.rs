@@ -290,7 +290,15 @@ impl App {
         }
     }
 
-    pub fn draw_startup(out: &mut Canvas, _fonts: &Fonts, _density: f32) {
+    pub fn draw_startup(out: &mut Canvas, fonts: &Fonts, density: f32) {
+        Self::draw_startup_with(out, fonts, density, None);
+    }
+
+    pub fn draw_startup_with(out: &mut Canvas, _fonts: &Fonts, _density: f32, custom: Option<&crate::wallpaper::Wallpaper>) {
+        if let Some(wallpaper) = custom {
+            wallpaper.draw_cover(out);
+            return;
+        }
         crate::media::Frame::decode(include_bytes!("../../../../assets/startup-r6.jpg"), (out.w, out.h))
             .expect("decode the embedded startup poster")
             .fill_video(out);
@@ -851,6 +859,19 @@ impl App {
         self.say(why, now);
     }
 
+    pub fn wifi_transfer_started(&mut self, port: u16) {
+        if self.state.wifi_transfer_port != port {
+            self.state.wifi_transfer_port = port;
+            self.refresh();
+        }
+    }
+
+    pub fn wifi_transfer_failed(&mut self, on: bool, why: &str, now: u64) {
+        self.state.wifi_transfer = on;
+        self.refresh();
+        self.say(why, now);
+    }
+
     pub fn wallpaper_list(&mut self, result: Result<Vec<String>, String>) {
         self.state.wallpapers = result;
         self.refresh();
@@ -864,6 +885,18 @@ impl App {
                 self.refresh();
             }
             Err(why) => self.say(&format!("{}: {why}", self.state.lang.pick(crate::texts::ext::WALLPAPER_FAILED)), now),
+        }
+    }
+
+    pub fn splash_applied(&mut self, result: Result<Option<String>, String>, now: u64) {
+        match result {
+            Ok(splash) => {
+                let set = splash.is_some();
+                self.state.splash = splash;
+                self.refresh();
+                self.say(self.state.lang.pick(if set { crate::texts::ext::SPLASH_SET_OK } else { crate::texts::ext::SPLASH_RESTORED }), now);
+            }
+            Err(why) => self.say(&format!("{}: {why}", self.state.lang.pick(crate::texts::ext::SPLASH_FAILED)), now),
         }
     }
 
@@ -1189,6 +1222,34 @@ mod tests {
         assert_eq!(app.act(Action::ClearWallpaper, 3), vec![Effect::SetWallpaper(None)]);
         app.wallpaper_applied(Ok(None), 3);
         assert!(app.state.wallpaper.is_none());
+    }
+
+    #[test]
+    fn wallpaper_can_be_set_as_startup_splash_and_falls_back_to_default() {
+        let (fonts, info) = (fonts(), info());
+        let mut app = App::new(Screen::Wallpaper, W, H, PPD);
+        app.data_waiting(None);
+        assert!(!app.frame(&fonts, &info).hits.iter().any(|hit| hit.action == Action::SetSplash));
+        assert!(app.act(Action::SetSplash, 0).is_empty());
+
+        let paper = crate::wallpaper::Wallpaper::decode(include_bytes!("../../../../assets/hero.jpg"), (W, H)).unwrap();
+        app.wallpaper_applied(Ok(Some(("hero.jpg".into(), paper.clone()))), 1);
+        assert!(app.frame(&fonts, &info).hits.iter().any(|hit| hit.action == Action::SetSplash));
+        assert_eq!(app.act(Action::SetSplash, 2), vec![Effect::SetSplash(Some("hero.jpg".into()))]);
+        app.splash_applied(Ok(Some("hero.jpg".into())), 3);
+        assert_eq!(app.state.splash.as_deref(), Some("hero.jpg"));
+        assert!(app.frame(&fonts, &info).hits.iter().any(|hit| hit.action == Action::ClearSplash));
+        assert_eq!(app.act(Action::ClearSplash, 4), vec![Effect::SetSplash(None)]);
+        app.splash_applied(Ok(None), 5);
+        assert!(app.state.splash.is_none());
+
+        let mut fallback = Canvas::new(W, H);
+        let mut custom = Canvas::new(W, H);
+        App::draw_startup_with(&mut fallback, &fonts, PPD, None);
+        App::draw_startup_with(&mut custom, &fonts, PPD, Some(&paper));
+        assert!(fallback.data.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
+        assert!(custom.data.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
+        assert_ne!(fallback.data, custom.data);
     }
 
     #[test]

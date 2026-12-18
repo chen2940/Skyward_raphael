@@ -23,6 +23,7 @@ const CACHE: &str = "/cache";
 const CREDENTIALS: &str = "credentials.bin";
 const CREDENTIALS_LIMIT: u64 = 256 * 1024;
 const WALLPAPER: &str = "/metadata/skyward/wallpaper.bin";
+const SPLASH_FILE: &str = "splash.bin";
 const DATA_WLAN_FOLDER: &str = "/data/.skyward-wlan";
 pub const WLAN_LIMIT: usize = 24;
 const WLAN_FILE_MAX: u64 = 64 * 1024;
@@ -259,6 +260,47 @@ fn write_wallpaper(selected: Option<&SavedWallpaper>) -> Result<()> {
         }
     }
     File::open(FOLDER)?.sync_all().context("sync wallpaper settings")
+}
+
+pub fn read_splash(raphael: bool, screen: (u32, u32)) -> Result<Option<SavedWallpaper>> {
+    settings_storage(raphael, false, |folder| {
+        let path = folder.join(SPLASH_FILE);
+        let file = match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error).context("open saved startup splash"),
+        };
+        let bytes = limited_image(file)?;
+        Wallpaper::read_saved(&bytes, screen).map(Some)
+    })
+}
+
+pub fn set_splash(raphael: bool, selected: Option<&SavedWallpaper>) -> Result<Option<String>> {
+    if let Some((name, _)) = selected {
+        anyhow::ensure!(image_name(name), "invalid splash wallpaper name");
+    }
+    settings_storage(raphael, true, |folder| {
+        let path = folder.join(SPLASH_FILE);
+        if let Some((name, wallpaper)) = selected {
+            fs::create_dir_all(folder)?;
+            let mut file = tempfile::NamedTempFile::new_in(folder)?;
+            wallpaper.write_saved(name, &mut file)?;
+            file.as_file().sync_all()?;
+            file.persist(&path).context("replace saved startup splash")?;
+            File::open(folder)?.sync_all().context("sync startup splash settings")?;
+        } else {
+            match fs::remove_file(&path) {
+                Ok(()) => {
+                    if let Ok(dir) = File::open(folder) {
+                        let _ = dir.sync_all();
+                    }
+                }
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => return Err(error).context("remove saved startup splash"),
+            }
+        }
+        Ok(selected.map(|(name, _)| name.clone()))
+    })
 }
 
 /// Read the credentials the user explicitly chose to remember. They are

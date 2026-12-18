@@ -59,7 +59,10 @@ impl Pages<'_> {
             (self.skyward_updater.is_some(), l.among("Skyward 更新正在运行。", "Skyward 更新正在執行。", "A Skyward update is running.")),
             (self.worker.is_some(), l.among("文件操作正在运行。", "檔案操作正在執行。", "A file operation is running.")),
             (self.shell.is_some(), l.among("请先退出终端会话。", "請先退出終端機工作階段。", "Exit the terminal session first.")),
-            (self.aera.is_some(), l.among("请先关闭 AERA 插件。", "請先關閉 AERA 外掛。", "Close the AERA plugin first.")),
+            (
+                self.aera.has_active() || (release_storage && self.aera.storage_busy()),
+                l.among("请先关闭或停止占用存储的 AERA 插件。", "請先關閉或停止佔用儲存的 AERA 外掛。", "Close or stop the active AERA plugin first."),
+            ),
             (
                 self.aera_browser.is_some(),
                 l.among("正在关闭浏览器，请稍后重试。", "正在關閉瀏覽器，請稍後重試。", "Closing browser; try again shortly."),
@@ -88,6 +91,9 @@ impl Pages<'_> {
             if let Some(media) = self.media.take() {
                 media.cancel();
             }
+        }
+        if spec.mtp == MtpRelease::Stop {
+            self.aera.stop_all();
         }
         if let Some(browser) = &mut self.aera_browser {
             browser.close();
@@ -139,10 +145,11 @@ impl Pages<'_> {
             let _ = skyward_sys::kmsg(&format!("op preflight ({}) keymaster release: {error:#}", spec.name));
         }
 
-        // 5. Suspend or stop MTP file transfer as required.
+        // 5. Suspend or stop MTP and Wi-Fi file transfer as required.
         match spec.mtp {
             MtpRelease::Keep => {}
             MtpRelease::Withhold => {
+                self.stop_wifi_transfer(false);
                 if !withhold(&mut self.transfer, &mut self.app, now)? {
                     let _ = skyward_sys::kmsg(&format!("op preflight blocked ({}): MTP did not release storage", spec.name));
                     return Ok(Some(
@@ -151,6 +158,7 @@ impl Pages<'_> {
                 }
             }
             MtpRelease::Stop => {
+                self.stop_wifi_transfer(true);
                 if let Some(transfer) = self.transfer.take() {
                     self.app.state.file_transfer = false;
                     transfer.stop(true).with_context(|| format!("stop file transfer before {}", spec.name))?;

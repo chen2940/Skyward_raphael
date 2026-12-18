@@ -93,7 +93,9 @@ pub fn use_waiting_fstab(dynamic: bool) -> Result<()> {
     ));
     if !dynamic {
         let f2fs = fstab::entries("/dev/block/by-name/userdata /data f2fs nosuid,nodev,noatime wait,formattable").remove(0);
-        if skyward_block::probe::filesystem(Path::new(skyward_block::BY_NAME).join("userdata").as_path())?.as_deref() == Some("f2fs") {
+        if crate::standalone::present("userdata")?
+            && skyward_block::probe::filesystem(&crate::standalone::device("userdata")?)?.as_deref() == Some("f2fs")
+        {
             entries.insert(0, f2fs);
         } else {
             entries.push(f2fs);

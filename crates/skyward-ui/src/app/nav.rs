@@ -76,7 +76,9 @@ impl App {
 
     pub(super) fn edge_back(&mut self, now: u64) -> Vec<Effect> {
         if self.screen() == Screen::Aera && self.state.allow_aera_plugins && self.state.data.storage_open()
-            && let Some(id) = self.state.aera.as_ref().and_then(|page| page.back_action)
+            && let Some(page) = self.state.aera.as_ref()
+            && !page.has_modal()
+            && let Some(id) = page.back_action
         {
             return vec![Effect::AeraButton(id)];
         }
@@ -106,13 +108,27 @@ impl App {
             self.refresh();
             return fx;
         }
+        if left == Screen::Aera && let Some(page) = self.state.aera.as_mut() {
+            if let Some(editor) = page.text_editor.take() {
+                self.refresh();
+                return vec![Effect::Aera(AeraEffect::TextInputCancel { field_id: editor.field_id })];
+            }
+            if let Some(picker) = page.file_picker.take() {
+                self.refresh();
+                return vec![Effect::Aera(AeraEffect::FilePickerCancel { request_id: picker.request_id })];
+            }
+            if let Some(op) = page.pending_operation.take() {
+                self.refresh();
+                return vec![Effect::Aera(AeraEffect::OperationDecision { request_id: op.request_id, approved: false })];
+            }
+        }
         match left {
             Screen::Aera => {
                 self.state.aera = None;
                 self.state.aera_browser = None;
                 fx.push(Effect::CloseAera);
             }
-            Screen::AeraCatalog => self.state.aera_catalog = None,
+            Screen::Tools => self.state.aera_catalog = None,
             Screen::Mount => self.state.mount_failure = None,
             // A slot picked and not switched to is put down.
             Screen::Slot => self.state.next_slot = None,
@@ -313,8 +329,7 @@ impl App {
             Screen::Restore => fx.push(self.find_backups()),
             Screen::BootSwitch => fx.push(Effect::ReadBootTargets),
             Screen::Wallpaper if left == Screen::Decrypt => fx.push(Effect::ReadWallpapers),
-            Screen::AeraCatalog if left == Screen::AeraSettings && self.state.allow_aera_plugins
-                && self.state.data.storage_open() => fx.push(Effect::ScanAera),
+            Screen::Tools if left != Screen::Aera => fx.extend(self.arrive_at(Screen::Tools)),
             Screen::Filesystem | Screen::Filesystems if left == Screen::PartWork => fx.push(Effect::ReadFilesystems),
             _ => {}
         }
@@ -331,12 +346,26 @@ impl App {
     /// how it learns which control a user's screen lock is answered with.
     pub(super) fn arrive_at(&mut self, s: Screen) -> Vec<Effect> {
         match s {
+            Screen::Tools => {
+                self.state.aera_catalog = None;
+                if self.state.allow_aera_plugins && self.state.data.storage_open() {
+                    vec![Effect::ScanAera]
+                } else {
+                    Vec::new()
+                }
+            }
             Screen::BootSwitch => vec![Effect::ReadBootTargets],
             Screen::Root => vec![Effect::ReadRoot],
             Screen::RootModules => vec![Effect::ReadRootModules],
             Screen::Wallpaper => vec![Effect::ReadWallpapers],
             Screen::Mount => vec![Effect::ReadMounts],
             Screen::Filesystems => vec![Effect::ReadFilesystems],
+            Screen::GptRestore => {
+                self.state.gpt_restore = None;
+                self.state.gpt_capacity = None;
+                self.state.confirm = 0.0;
+                vec![Effect::ReadGptRestore]
+            }
             #[cfg(feature = "ab")]
             Screen::Slot | Screen::Reboot => vec![Effect::ReadSlots],
             Screen::PartitionLayout => {

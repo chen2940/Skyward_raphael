@@ -256,7 +256,14 @@ pub fn select_raphael_layout(mut cfg: skyward_config::DeviceConfig) -> Result<sk
     if !cfg.raphael_dual_layout {
         return Ok(cfg);
     }
-    let (retrofit, waiting) = probe_raphael_layout_for_recovery(standalone_wlan(&cfg))?;
+    let (retrofit, waiting) = match probe_raphael_layout_for_recovery(standalone_wlan(&cfg)) {
+        Ok(layout) => layout,
+        Err(error) if cfg.device.codename == "raphael" && crate::raphael_resize::stock_restore_available().unwrap_or(false) => {
+            skyward_sys::kmsg(&format!("Raphael ROM probe failed; stock GPT restoration is available: {error:#}"))?;
+            (false, true)
+        }
+        Err(error) => return Err(error),
+    };
     cfg.raphael_retrofit = retrofit;
     cfg.standalone_vendor = !retrofit;
     cfg.raphael_waiting_for_rom = waiting;

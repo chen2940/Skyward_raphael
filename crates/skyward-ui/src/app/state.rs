@@ -2,27 +2,20 @@
 
 use super::*;
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct AeraPage {
-    pub title: String,
-    pub body: String,
-    pub status: String,
-    pub buttons: Vec<(u32, String, bool)>,
-    pub metrics: Vec<(u32, String, String)>,
-    pub back_action: Option<u32>,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AeraCatalogEntry {
+    pub id: String,
     pub name: String,
     pub details: String,
     pub launchable: bool,
+    pub background: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AeraCatalog {
     pub plugins: Vec<AeraCatalogEntry>,
     pub rejected: usize,
+    pub rejected_unsigned: usize,
     pub truncated: bool,
 }
 
@@ -44,6 +37,7 @@ pub struct State {
     pub dark: bool,
     pub wallpaper: Option<(String, crate::wallpaper::Wallpaper)>,
     pub wallpapers: Result<Vec<String>, String>,
+    pub splash: Option<String>,
     pub brightness: f32,
     /// How long the screen stays on with nothing touched, by its place in
     /// [`SCREEN_OFF`].
@@ -70,6 +64,9 @@ pub struct State {
     pub media_volume: f32,
     /// A computer connected over USB is offered internal storage.
     pub file_transfer: bool,
+    /// Devices on the same Wi-Fi network are offered internal storage over HTTP.
+    pub wifi_transfer: bool,
+    pub wifi_transfer_port: u16,
     pub reboot: usize,
     pub raphael_boot_switch: bool,
     pub boot_catalog: BootCatalog,
@@ -120,6 +117,9 @@ pub struct State {
     pub only_a_internal_backup: bool,
     pub raphael_retrofit: bool,
     pub raphael_layout: Option<bool>,
+    pub torch_on: bool,
+    pub gpt_restore: Option<Result<GptRestoreInfo, String>>,
+    pub gpt_capacity: Option<u16>,
     pub layout_target: Option<bool>,
     pub layout_resize: [bool; 2],
     pub layout_resize_choices: [Option<bool>; 2],
@@ -210,6 +210,7 @@ pub struct State {
     pub allow_unofficial_aera_plugins: bool,
     pub aera_browser: Option<AeraBrowser>,
     pub aera_catalog: Option<Result<AeraCatalog, String>>,
+    pub aera_background: Vec<String>,
     pub aera_font: Option<String>,
     pub aera_font_selection: Option<crate::settings::SavedAeraFont>,
     pub media: Option<crate::media::View>,
@@ -277,6 +278,7 @@ impl Default for State {
             dark: false,
             wallpaper: None,
             wallpapers: Ok(Vec::new()),
+            splash: None,
             brightness: SLIDER_START,
             // Two minutes.
             screen_off: 3,
@@ -288,6 +290,8 @@ impl Default for State {
             vibration: SLIDER_STEP,
             media_volume: 1.0,
             file_transfer: false,
+            wifi_transfer: false,
+            wifi_transfer_port: 8080,
             reboot: 0,
             raphael_boot_switch: false,
             boot_catalog: BootCatalog::default(),
@@ -321,6 +325,9 @@ impl Default for State {
             only_a_internal_backup: false,
             raphael_retrofit: false,
             raphael_layout: None,
+            torch_on: false,
+            gpt_restore: None,
+            gpt_capacity: None,
             layout_target: None,
             layout_resize: [false; 2],
             layout_resize_choices: [None; 2],
@@ -371,6 +378,7 @@ impl Default for State {
             allow_unofficial_aera_plugins: false,
             aera_browser: None,
             aera_catalog: None,
+            aera_background: Vec::new(),
             aera_font: None,
             aera_font_selection: None,
             media: None,
@@ -438,6 +446,19 @@ impl State {
         self.data.storage_open() && self.file_transfer
     }
 
+    /// The phone's current IPv4 address on Wi-Fi, when connected.
+    pub fn wlan_ip(&self) -> Option<std::net::Ipv4Addr> {
+        match self.wlan.as_ref()?.joined.as_ref()?.stage {
+            Joining::Connected(ref link) => Some(link.address),
+            _ => None,
+        }
+    }
+
+    /// Wireless file transfer can run only while internal storage is open and Wi-Fi has an address.
+    pub fn wifi_transfer_on(&self) -> bool {
+        self.data.storage_open() && self.wlan_ip().is_some() && self.wifi_transfer
+    }
+
     /// Whether the files of `place` can be read: internal storage once it
     /// is open, a USB drive once the runtime shows it.
     pub fn place_open(&self, place: Place) -> bool {
@@ -483,8 +504,8 @@ impl State {
     /// phone also keeps its recovery in a partition of each slot.
     pub fn offers(&self, screen: Screen) -> bool {
         match screen {
-            Screen::Wlan | Screen::WlanSaved => self.wlan.is_some(),
-            Screen::PartitionLayout => self.raphael_layout.is_some(),
+            Screen::Wlan | Screen::WlanSaved | Screen::WifiTransfer => self.wlan.is_some(),
+            Screen::PartitionLayout | Screen::GptRestore => self.raphael_layout.is_some(),
             Screen::SkywardUpdate => self.wlan.is_some() && (self.recovery_partitions || self.raphael_retrofit || self.raphael_layout.is_some()),
             Screen::Systems => cfg!(feature = "ab") && self.dual_boot,
             Screen::Slot | Screen::Relabel | Screen::Update => cfg!(feature = "ab"),

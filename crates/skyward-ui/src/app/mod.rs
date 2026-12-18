@@ -48,6 +48,12 @@ mod keys;
 mod manager;
 mod mount;
 mod movie;
+mod aera;
+pub use aera::{
+    AERA_MAX_INPUT_CHARS, AeraAction, AeraActivity, AeraButton, AeraButtonStyle, AeraEffect,
+    AeraFilePicker, AeraFilePickerEntry, AeraIcon, AeraInputFlags, AeraLayout, AeraOperationPrompt,
+    AeraPage, AeraRow, AeraTextEditor, AeraTone, valid_aera_input,
+};
 mod aera_browser;
 pub use aera_browser::{AeraBrowser, BrowserAction, BrowserDownload, DEFAULT_ZOOM as AERA_BROWSER_DEFAULT_ZOOM, WebInput};
 pub(crate) use aera_browser::{MAX_ZOOM as AERA_BROWSER_MAX_ZOOM, MIN_ZOOM as AERA_BROWSER_MIN_ZOOM};
@@ -99,13 +105,13 @@ pub enum Screen {
     Home,
     Tools,
     Aera,
-    AeraCatalog,
     AeraSettings,
     InstallSettings,
     Clock,
     Calculator,
     Settings,
     Wallpaper,
+    WifiTransfer,
     Reboot,
     BootSwitch,
     Wipe,
@@ -120,6 +126,7 @@ pub enum Screen {
     Installing,
     About,
     PartitionLayout,
+    GptRestore,
     Specs,
     /// How long the screen stays on with nothing touched.
     ScreenOff,
@@ -232,6 +239,7 @@ pub enum Confirm {
     RemoveRootModule,
     BootSwitch,
     SwitchLayout,
+    RestoreGpt,
     Wipe,
     Flash,
     Backup,
@@ -295,10 +303,10 @@ pub enum Action {
     SelectRootModule(usize),
     SetRootModuleEnabled(bool),
     CancelRootModuleRemoval,
-    OpenAeraCatalog,
     ScanAera,
     SelectAera(usize),
     ResetAeraFont,
+    Aera(AeraAction),
     AeraButton(u32),
     Browser(BrowserAction),
     /// Leave the decrypt page for the page it was opened from; the page
@@ -313,6 +321,8 @@ pub enum Action {
     ReadWallpapers,
     PickWallpaper(usize),
     ClearWallpaper,
+    SetSplash,
+    ClearSplash,
     Toggle(Switch),
     Calculator(CalcKey),
     Clock(ClockAction),
@@ -320,6 +330,7 @@ pub enum Action {
     RebootTarget(usize),
     BootTarget(usize),
     LayoutTarget(bool),
+    GptCapacity(Option<u16>),
     LayoutResize(LayoutCapacity),
     /// Choose or leave out what the wipe page erases.
     WipeItem(Wipe),
@@ -414,6 +425,8 @@ pub enum Action {
     RenameEntry,
     /// Open the file the file page shows to edit it.
     EditEntry,
+    ArchiveEntry(ArchiveAction),
+    ToggleTorch,
     /// Install the file the file page shows.
     InstallEntry,
     /// Write the file the editor page shows as it now stands.
@@ -511,12 +524,14 @@ pub enum Effect {
     ScanAera,
     SelectAera(usize),
     ResetAeraFont,
+    Aera(AeraEffect),
     AeraButton(u32),
     CloseAera,
     RetryAeraBrowser(Option<String>),
     WebInput(WebInput),
     ReadWallpapers,
     SetWallpaper(Option<String>),
+    SetSplash(Option<String>),
     Reboot(Target),
     ReadBootTargets,
     ReadRoot,
@@ -526,6 +541,8 @@ pub enum Effect {
     BootSwitch(String),
     RootBoot { restore: bool },
     SwitchLayout(bool),
+    ReadGptRestore,
+    RestoreGpt { bytes: u64, capacity: u16 },
     ResizeLayout { dynamic: bool, changes: [Option<bool>; 2] },
     /// A short tap of the vibration motor.
     Haptic,
@@ -642,6 +659,8 @@ pub enum Effect {
     SaveText { path: String, text: String },
     /// Delete an entry, folders whole.
     Delete(String),
+    Archive { path: String, action: ArchiveAction },
+    Torch(bool),
     /// Stop the work on files under way.
     StopJob,
     /// Give the data partition's files the SELinux labels the installed
