@@ -39,35 +39,7 @@ pub(crate) fn open_kernel_reader<'a>(
     boot: &'a mut (impl Read + Seek),
     len: u64,
 ) -> Result<Box<dyn Read + 'a>> {
-    const KERNEL_OFFSET: u64 = 4096;
-    const RAW_WRAPPER: &[u8; 16] = b"UNCOMPRESSED_IMG";
-
-    boot.seek(SeekFrom::Start(KERNEL_OFFSET))?;
-    let mut prefix = [0u8; 16];
-    let probe_len = (len as usize).min(prefix.len());
-    (&mut *boot).take(probe_len as u64).read_exact(&mut prefix[..probe_len])?;
-
-    if probe_len == RAW_WRAPPER.len() && &prefix == RAW_WRAPPER && len >= 20 {
-        let mut size = [0u8; 4];
-        let mut payload = boot.take(len - RAW_WRAPPER.len() as u64);
-        payload.read_exact(&mut size)?;
-        let size = u64::from(u32::from_le_bytes(size));
-        ensure!((64..=payload.limit()).contains(&size), "invalid wrapped ARM64 kernel size");
-        return Ok(Box::new(payload.take(size)));
-    }
-
-    boot.seek(SeekFrom::Start(KERNEL_OFFSET))?;
-    let kernel = boot.take(len);
-    if probe_len >= 2 && prefix[..2] == [0x1f, 0x8b] {
-        // Raphael gzip kernels can have uncompressed device trees appended after the gzip member.
-        Ok(Box::new(flate2::read::GzDecoder::new(kernel)))
-    } else if probe_len >= 4
-        && (prefix[..4] == [0x04, 0x22, 0x4d, 0x18] || prefix[..4] == [0x02, 0x21, 0x4c, 0x18])
-    {
-        Ok(Box::new(lz4_flex::frame::FrameDecoder::new(kernel)))
-    } else {
-        Ok(Box::new(kernel))
-    }
+    skyward_bootimg::kernel_reader(boot, 4096, len)
 }
 
 fn scan_kernel(mut reader: impl Read, needles: &[&[u8]]) -> Result<Vec<bool>> {

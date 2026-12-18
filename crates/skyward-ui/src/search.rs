@@ -65,6 +65,8 @@ pub const ENTRIES: &[Entry] = &[
     entry(ADVANCED, HOME, Screen::Advanced, keys::ADVANCED),
     entry(page::FILES, TOOLS, Screen::FilePlaces, keys::FILES),
     entry(page::TERMINAL, ADVANCED, Screen::Terminal, keys::TERMINAL),
+    entry(same("AVB"), ADVANCED, Screen::Avb, same("verified boot vbmeta verity")),
+    entry(same("SELinux"), ADVANCED, Screen::Selinux, same("enforcing permissive")),
     entry(page::RELABEL, ADVANCED, Screen::Relabel, keys::RELABEL),
     entry(page::FILESYSTEMS, ADVANCED, Screen::Filesystems, keys::FILESYSTEMS),
     entry(page::LOGS, ADVANCED, Screen::Logs, keys::LOGS),

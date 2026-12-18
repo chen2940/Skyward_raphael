@@ -2,6 +2,18 @@
 
 use super::*;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AvbStatus {
+    pub checks: skyward_install::commands::VbmetaChecks,
+    pub unlocked: Option<bool>,
+}
+
+impl AvbStatus {
+    pub fn can_disable(self) -> bool {
+        self.unlocked == Some(true) && (self.checks.verity || self.checks.verification)
+    }
+}
+
 /// Giving the data partition's files their SELinux labels, as its page
 /// shows it: how far it has come and how it ended.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -50,6 +62,35 @@ mod tests {
     use super::*;
     use crate::app::testing::*;
 
+    #[test]
+    fn raphael_security_pages_read_status_and_confirm_changes() {
+        let (fonts, info) = (fonts(), info());
+        let mut app = App::new(Screen::Advanced, W, H, PPD);
+        app.state.raphael_security = true;
+        assert_eq!(tap(&mut app, &fonts, &info, Action::Open(Screen::Avb)), vec![Effect::ReadAvb]);
+
+        let checks = skyward_install::commands::VbmetaChecks { verity: true, verification: false };
+        app.state.avb = Some(Ok(AvbStatus { checks, unlocked: Some(false) }));
+        app.refresh();
+        assert!(!app.frame(&fonts, &info).hits.iter().any(|hit| hit.action == Action::Confirm(Confirm::DisableAvb)));
+        app.state.avb = Some(Ok(AvbStatus { checks, unlocked: Some(true) }));
+        app.refresh();
+        assert_eq!(swipe(&mut app, &fonts, &info, Confirm::DisableAvb), vec![Effect::DisableAvb]);
+        tap_back(&mut app, &fonts, &info, 2000);
+        assert_eq!(app.screen(), Screen::Advanced);
+
+        assert_eq!(tap_at(&mut app, &fonts, &info, Action::Open(Screen::Selinux), 3000), vec![Effect::ReadSelinux]);
+        app.state.selinux = Some(Ok(false));
+        app.refresh();
+        assert_eq!(swipe(&mut app, &fonts, &info, Confirm::SetSelinux(true)), vec![Effect::SetSelinux(true)]);
+        assert_eq!(tap_at(&mut app, &fonts, &info, Action::Open(Screen::Relabel), 4000), vec![]);
+        assert_eq!(app.screen(), Screen::Relabel);
+        app.state.data = Data::Mounted;
+        app.refresh();
+        assert_eq!(swipe(&mut app, &fonts, &info, Confirm::Relabel), vec![Effect::Relabel]);
+    }
+
+    #[cfg(feature = "ab")]
     #[test]
     fn relabeling_starts_once_the_data_partition_is_open_and_its_page_follows_it() {
         let (f, i) = (fonts(), info());

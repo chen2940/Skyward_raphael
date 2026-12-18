@@ -29,6 +29,7 @@ skyward-lp = { path = "../skyward-lp" }
 crc32fast = "1.5.0"
 
 [target.'cfg(any(target_os = "android", target_os = "linux"))'.dependencies]
+skyward-bootimg = { path = "../skyward-bootimg" }
 flate2 = "1.1.10"
 cpio = "0.4.1"
 ring = "0.17.14"

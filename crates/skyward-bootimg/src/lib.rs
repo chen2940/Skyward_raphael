@@ -3,7 +3,9 @@
 //! on a computer and by the recovery on the phone.
 
 mod image;
+mod kernel;
 mod ramdisk;
 
 pub use image::BootImage;
+pub use kernel::{kernel_reader, kernel_release};
 pub use ramdisk::{lz4_legacy, Entry, Ramdisk};

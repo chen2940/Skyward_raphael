@@ -1,11 +1,9 @@
 //! Copying, moving, deleting and relabeling on a thread of its own, telling
 //! the screen how far it has come.
 
-#[cfg(feature = "ab")]
 use crate::relabel;
 use anyhow::Result;
 use skyward_files::{Cancelled, Clash, Ownership, Progress};
-#[cfg(feature = "ab")]
 use skyward_files::Relabeling;
 use std::os::fd::RawFd;
 use std::path::PathBuf;
@@ -23,7 +21,6 @@ pub enum Task {
     Archive { path: PathBuf, action: skyward_ui::app::ArchiveAction, ownership: Ownership },
     /// Give the data partition's files the labels the rules in `rules`
     /// give them.
-    #[cfg(feature = "ab")]
     Relabel { rules: Vec<PathBuf> },
 }
 
@@ -38,7 +35,6 @@ pub enum End {
 #[derive(Clone)]
 pub enum Event {
     Progress(Progress),
-    #[cfg(feature = "ab")]
     Relabeling(Relabeling),
     Ended(End),
 }
@@ -71,7 +67,6 @@ impl Worker {
                 }
                 Task::Delete { path } => skyward_files::delete(&[path], &stop, &mut progress),
                 Task::Archive { path, action, ownership } => crate::file_archive::run(&path, action, ownership, &stop, &mut progress),
-                #[cfg(feature = "ab")]
                 Task::Relabel { rules } => relabel::run(&rules, &stop, &mut |r| report(Event::Relabeling(r))),
             };
             // Work that stops or fails shows how far it came in the end.

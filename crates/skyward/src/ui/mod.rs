@@ -2,6 +2,7 @@ mod aera_media;
 mod hardware;
 mod ops;
 mod root_boot;
+mod security;
 mod storage;
 
 use self::hardware::{
@@ -19,7 +20,6 @@ use crate::backup;
 use crate::decrypt::{self, Decryptor};
 use crate::filework;
 use crate::haptics::Haptics;
-#[cfg(feature = "ab")]
 use crate::relabel;
 use crate::input::{boottime_ms, monotonic_ms, Event, Inputs};
 #[cfg(feature = "ab")]
@@ -738,7 +738,6 @@ struct Pages<'a> {
     /// Copying, moving or deleting under way.
     worker: Option<filework::Worker>,
     /// Giving the data partition's files their SELinux labels under way.
-    #[cfg(feature = "ab")]
     relabeler: Option<filework::Worker>,
     /// Backing up or restoring under way.
     backuper: Option<backup::Worker>,
@@ -886,6 +885,7 @@ impl<'a> Pages<'a> {
             app.enable_wake_lock();
         }
         app.state.raphael_layout = cfg.raphael_dual_layout.then_some(cfg.raphael_retrofit);
+        app.state.raphael_security = raphael && !cfg.device.ab;
         app.state.raphael_boot_switch = crate::raphael_boot::supported(cfg);
         if cfg.raphael_dual_layout {
             match crate::raphael_resize::choices() {
@@ -1091,7 +1091,6 @@ impl<'a> Pages<'a> {
             auto_patch_outcome: None,
             layout_restart_required: false,
             worker: None,
-            #[cfg(feature = "ab")]
             relabeler: None,
             backuper: None,
             restore_remaps_system: false,
@@ -1369,8 +1368,6 @@ impl<'a> Pages<'a> {
         self.installer_told(now)?;
         self.eraser_told(now)?;
         self.files_told(now)?;
-        #[cfg(feature = "ab")]
-        #[cfg(feature = "ab")]
         self.relabel_told(now);
         self.parts_told(now)?;
         self.backup_told(now);
@@ -1465,6 +1462,18 @@ impl<'a> Pages<'a> {
                     {
                         plug(&mut self.app, &self.info.battery, &all.battery, now)?;
                         self.info = all;
+                        self.app.refresh();
+                    }
+                }
+                Reading::SystemKernel(kernel) => {
+                    if let Err(error) = &kernel {
+                        let _ = skyward_sys::kmsg(&format!("installed kernel release unavailable: {error:#}"));
+                    }
+                    self.app.state.system_kernel = match kernel {
+                        Ok(Some(release)) => skyward_ui::app::SystemKernel::Release(release),
+                        _ => skyward_ui::app::SystemKernel::Unavailable,
+                    };
+                    if self.app.screen() == Screen::Specs {
                         self.app.refresh();
                     }
                 }
@@ -1643,7 +1652,6 @@ impl<'a> Pages<'a> {
         if let Some(w) = &self.worker {
             fds.push(w.fd());
         }
-        #[cfg(feature = "ab")]
         if let Some(r) = &self.relabeler {
             fds.push(r.fd());
         }
@@ -1719,7 +1727,7 @@ impl<'a> Pages<'a> {
             (!self.aera.is_empty() || self.aera_browser.is_some(), "AERA session active"),
             (self.part_worker.is_some(), "partition operation in progress"),
             (self.root_worker.is_some(), "root operation in progress"),
-            (self.skyward_checker.is_some() || self.skyward_updater.is_some() || self.ab_busy(), "system or update operation in progress"),
+            (self.skyward_checker.is_some() || self.skyward_updater.is_some() || self.relabeler.is_some() || self.ab_busy(), "system or update operation in progress"),
             (self.fastboot, "fastboot in use"),
             (self.sideloading, "sideload in use"),
             (self.wifi_transfer.is_some(), "Wi-Fi file transfer active"),
@@ -1748,7 +1756,7 @@ impl<'a> Pages<'a> {
 
     fn ab_busy(&self) -> bool {
         #[cfg(feature = "ab")]
-        return self.merger.is_some() || self.relabeler.is_some() || self.checker.is_some() || self.downloader.is_some()
+        return self.merger.is_some() || self.checker.is_some() || self.downloader.is_some()
             || self.systems_worker.as_ref().is_some_and(systems::Worker::busy);
         #[cfg(not(feature = "ab"))]
         false
@@ -2019,7 +2027,6 @@ impl Pages<'_> {
         for ev in told {
             match ev {
                 filework::Event::Progress(p) => self.app.file_progress((p.bytes, p.total_bytes), (p.entries, p.total_entries)),
-                #[cfg(feature = "ab")]
                 filework::Event::Relabeling(_) => unreachable!("work on files gives no labels"),
                 filework::Event::Ended(end) => {
                     self.app.file_job_ended(job_end(end), now);
@@ -2036,13 +2043,11 @@ impl Pages<'_> {
     }
 
     /// What giving the data partition's files their labels told.
-    #[cfg(feature = "ab")]
     fn relabel_told(&mut self, now: u64) {
         let told = self.relabeler.as_ref().map(filework::Worker::events).unwrap_or_default();
         let mut relabeled = false;
         for ev in told {
             match ev {
-                #[cfg(feature = "ab")]
                 filework::Event::Relabeling(p) => self.app.relabel_progress(p.checked, p.total, p.changed),
                 filework::Event::Progress(_) => unreachable!("relabeling moves no bytes"),
                 filework::Event::Ended(end) => {
@@ -2361,7 +2366,7 @@ impl Pages<'_> {
 
     fn settings_busy(&self) -> bool {
         self.fastboot || self.installer.is_some() || self.eraser.is_some() || self.backuper.is_some()
-            || self.part_worker.is_some() || self.root_worker.is_some() || self.ab_busy()
+            || self.part_worker.is_some() || self.root_worker.is_some() || self.relabeler.is_some() || self.ab_busy()
     }
 
     /// Settings changed go into their file a moment after the last change,
@@ -3428,9 +3433,13 @@ impl Pages<'_> {
                 }
             }
             Effect::StopJob => self.worker.as_ref().context("there is no work on files to stop")?.stop(),
-            #[cfg(feature = "ab")]
+            Effect::ReadSystemKernel => self.readings.ask_system_kernel(),
+            Effect::ReadAvb if self.app.state.raphael_security => self.read_avb(),
+            Effect::DisableAvb if self.app.state.raphael_security => self.disable_avb(now),
+            Effect::ReadSelinux if self.app.state.raphael_security => self.read_selinux(),
+            Effect::SetSelinux(enforcing) if self.app.state.raphael_security => self.set_selinux(enforcing, now),
+            Effect::ReadAvb | Effect::DisableAvb | Effect::ReadSelinux | Effect::SetSelinux(_) => {}
             Effect::Relabel => self.relabel(now)?,
-            #[cfg(feature = "ab")]
             Effect::StopRelabel => self.relabeler.as_ref().context("there is no relabeling to stop")?.stop(),
             // Partitions that cannot be read are the page's to say.
             Effect::ReadFilesystems => self.app.set_filesystems(read_filesystems(self.cfg).map_err(|e| format!("{e:#}"))),
@@ -3505,7 +3514,7 @@ impl Pages<'_> {
             Effect::StopDownload => self.downloader.as_ref().context("there is no download to stop")?.stop(),
             #[cfg(not(feature = "ab"))]
             Effect::ReadSlots | Effect::SetSlot(_) | Effect::ReadSystems | Effect::SwitchSystem(_) | Effect::RemoveSystem
-            | Effect::InstallSystem { .. } | Effect::Merge | Effect::Relabel | Effect::StopRelabel
+            | Effect::InstallSystem { .. } | Effect::Merge
             | Effect::CheckUpdate | Effect::Download(_) | Effect::StopDownload => {
                 anyhow::bail!("this feature requires an A/B build")
             }
@@ -3897,11 +3906,24 @@ impl Pages<'_> {
     /// Give the data partition's files the labels the installed system's
     /// rules give them. Rules kept on a partition that is not mounted are
     /// the page's to report, with what to do first.
-    #[cfg(feature = "ab")]
     fn relabel(&mut self, now: u64) -> Result<()> {
         ensure!(self.relabeler.is_none(), "relabeling is under way already");
-        let slot = skyward_vab::current_slot()?.context("not an A/B phone")?;
-        match relabel::rule_files(slot) {
+        let rules = if self.app.state.raphael_security {
+            if let Some(reason) = self.op_blocker(false) {
+                self.app.report(reason, now);
+                return Ok(());
+            }
+            relabel::raphael_rule_files(self.cfg.raphael_retrofit)
+        } else {
+            #[cfg(feature = "ab")]
+            {
+                let slot = skyward_vab::current_slot()?.context("not an A/B phone")?;
+                relabel::rule_files(slot)
+            }
+            #[cfg(not(feature = "ab"))]
+            anyhow::bail!("SELinux relabeling is unavailable on this device");
+        };
+        match rules {
             Ok(rules) => {
                 self.relabeler = Some(filework::Worker::start(filework::Task::Relabel { rules })?);
                 self.app.relabel_started();

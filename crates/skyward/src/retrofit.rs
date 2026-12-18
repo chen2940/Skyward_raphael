@@ -81,6 +81,22 @@ mod android {
         matches!(name, "vendor" | "odm")
     }
 
+    pub(crate) fn relabel_partitions() -> Result<Vec<(&'static str, &'static str)>> {
+        let layout = layout()?;
+        let mut partitions = Vec::new();
+        for (name, point) in ROM_MOUNT_POINTS {
+            if !layout.metadata.partition(name).is_some_and(|part| !part.extents.is_empty()) {
+                continue;
+            }
+            let visible = mount::visible(Path::new(point))?
+                .ok_or_else(|| crate::relabel::Unmounted(name.into()))?;
+            ensure!(dm::status(&mapping(name))? == Some(visible.device)
+                && visible.read_only && visible.root == Path::new("/"), "unexpected mount on {point}");
+            partitions.push((name, point));
+        }
+        Ok(partitions)
+    }
+
     fn mapping(name: &str) -> String {
         format!("skyward-retrofit-{name}")
     }
@@ -761,6 +777,8 @@ pub(crate) use android::{installed_backings, is_pending_cust_pool, system_backin
 pub(crate) use android::{independent_cust, logical_images, with_logical, with_restore_logicals};
 #[cfg(target_os = "android")]
 pub(crate) use android::physical_rows;
+#[cfg(target_os = "android")]
+pub(crate) use android::relabel_partitions;
 
 #[cfg(test)]
 mod tests {

@@ -326,7 +326,8 @@ impl Pages<'_> {
 
     pub(super) fn raphael_partition_busy(&self) -> bool {
         self.raphael_rom_mounts() && (self.installer.is_some() || self.backuper.is_some()
-            || self.eraser.is_some() || self.part_worker.is_some() || self.root_worker.is_some() || self.skyward_updater.is_some())
+            || self.eraser.is_some() || self.part_worker.is_some() || self.root_worker.is_some()
+            || self.relabeler.is_some() || self.skyward_updater.is_some())
     }
 
     pub(super) fn wait_for_raphael_partition(&mut self, now: u64) -> bool {

@@ -164,18 +164,54 @@ fn is_on(phone: &Phone, check: Check) -> io::Result<bool> {
     Ok(flags(&header) & check.off() == 0)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VbmetaChecks {
+    pub verity: bool,
+    pub verification: bool,
+}
+
+impl VbmetaChecks {
+    fn from_flags(flags: u32) -> Self {
+        Self { verity: flags & Check::Verity.off() == 0, verification: flags & Check::Verification.off() == 0 }
+    }
+}
+
+/// Read the checks configured on a dedicated top-level vbmeta partition.
+pub fn vbmeta_checks(path: &Path) -> io::Result<VbmetaChecks> {
+    let mut file = File::open(path).map_err(|e| about(path, e))?;
+    Ok(VbmetaChecks::from_flags(flags(&header(&mut file, path, 0)?)))
+}
+
+/// Disable both checks with one write to the dedicated vbmeta partition.
+pub fn disable_vbmeta_checks(path: &Path, unlocked: bool) -> io::Result<()> {
+    if !unlocked {
+        return Err(io::Error::new(ErrorKind::PermissionDenied, "the bootloader must be unlocked"));
+    }
+    change_flags(path, 0, |flags| flags | Check::Verity.off() | Check::Verification.off())
+}
+
 /// Turn `check` on or off in the slot's top-level vbmeta image, leaving the
 /// rest of it as it was.
 fn set(phone: &Phone, check: Check, on: bool) -> io::Result<()> {
     let (path, at) = top_level(phone)?;
-    let mut file = OpenOptions::new().read(true).write(true).open(&path).map_err(|e| about(&path, e))?;
-    let mut header = header(&mut file, &path, at)?;
-    let flags = match on {
-        true => flags(&header) & !check.off(),
-        false => flags(&header) | check.off(),
-    };
-    header[FLAGS_AT..FLAGS_AT + 4].copy_from_slice(&flags.to_be_bytes());
-    file.seek(SeekFrom::Start(at)).and_then(|_| file.write_all(&header)).and_then(|()| file.sync_all()).map_err(|e| about(&path, e))
+    change_flags(&path, at, |flags| if on { flags & !check.off() } else { flags | check.off() })
+}
+
+fn change_flags(path: &Path, at: u64, change: impl FnOnce(u32) -> u32) -> io::Result<()> {
+    let mut file = OpenOptions::new().read(true).write(true).open(path).map_err(|e| about(path, e))?;
+    file.lock().map_err(|e| about(path, e))?;
+    let mut image = header(&mut file, path, at)?;
+    let old = flags(&image);
+    let new = change(old);
+    if new == old {
+        return Ok(());
+    }
+    image[FLAGS_AT..FLAGS_AT + 4].copy_from_slice(&new.to_be_bytes());
+    file.seek(SeekFrom::Start(at)).and_then(|_| file.write_all(&image)).and_then(|()| file.sync_all()).map_err(|e| about(path, e))?;
+    if header(&mut file, path, at)? != image {
+        return Err(about(path, io::Error::new(ErrorKind::InvalidData, "vbmeta did not read back as written")));
+    }
+    Ok(())
 }
 
 /// Where the slot's top-level vbmeta image starts: at the start of its
@@ -278,6 +314,19 @@ mod tests {
         assert_eq!(ran(&["get-verification"], &phone).1, "verification is disabled.\n");
         assert_eq!(ran(&["enable-verification"], &phone).1, "Successfully enabled verification. Reboot the device for changes to take effect.\n");
         assert_eq!(fs::read(dir.path().join("vbmeta")).unwrap(), vbmeta(0));
+    }
+
+    #[test]
+    fn dedicated_vbmeta_changes_both_checks_and_preserves_other_bits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vbmeta");
+        fs::write(&path, vbmeta(5)).unwrap();
+        assert_eq!(vbmeta_checks(&path).unwrap(), VbmetaChecks { verity: false, verification: true });
+        assert_eq!(disable_vbmeta_checks(&path, false).unwrap_err().kind(), ErrorKind::PermissionDenied);
+        assert_eq!(fs::read(&path).unwrap(), vbmeta(5));
+        disable_vbmeta_checks(&path, true).unwrap();
+        disable_vbmeta_checks(&path, true).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), vbmeta(7));
     }
 
     #[test]

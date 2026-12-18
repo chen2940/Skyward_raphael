@@ -360,6 +360,12 @@ impl App {
             Screen::Wallpaper => vec![Effect::ReadWallpapers],
             Screen::Mount => vec![Effect::ReadMounts],
             Screen::Filesystems => vec![Effect::ReadFilesystems],
+            Screen::Avb => vec![Effect::ReadAvb],
+            Screen::Specs => {
+                self.state.system_kernel = SystemKernel::Reading;
+                vec![Effect::ReadSystemKernel]
+            }
+            Screen::Selinux => vec![Effect::ReadSelinux],
             Screen::GptRestore => {
                 self.state.gpt_restore = None;
                 self.state.gpt_capacity = None;

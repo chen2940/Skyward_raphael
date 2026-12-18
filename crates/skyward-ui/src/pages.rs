@@ -5,7 +5,7 @@ use crate::app::{
     ADDABLE, BACKUP_PARTS, DATA_PART, DATA_PARTITION, DOWNLOADS, EFS_PART, FASTBOOT_CHOICES, MEDIA_PART, SCREEN_OFF, SYSTEM_PART, TARGETS, TIME_ZONES, UTC, WIPES, installs, listed, starting,
 };
 use crate::canvas::Canvas;
-use crate::app::{ArchiveAction, GPT_CAPACITIES, LineTarget};
+use crate::app::{ArchiveAction, GPT_CAPACITIES, LineTarget, SystemKernel};
 use crate::color::Rgba;
 use crate::editor;
 use crate::files;
@@ -101,7 +101,9 @@ pub fn render(screen: Screen, cx: &Ctx) -> Frame {
         Screen::Permissions => permissions(cx),
         Screen::Editor => editor(cx),
         Screen::Terminal => terminal(cx),
-        Screen::Relabel if cfg!(feature = "ab") => relabel(cx),
+        Screen::Avb if cx.state.raphael_security => avb(cx),
+        Screen::Selinux if cx.state.raphael_security => selinux(cx),
+        Screen::Relabel if cx.state.offers(Screen::Relabel) => relabel(cx),
         Screen::Filesystems => filesystems(cx),
         Screen::Filesystem => filesystem(cx),
         Screen::PartWork => part_work(cx),
@@ -115,7 +117,7 @@ pub fn render(screen: Screen, cx: &Ctx) -> Frame {
         Screen::FontLicense => font_license(cx),
         Screen::Slot if cfg!(feature = "ab") => slot(cx),
         Screen::Systems if cfg!(feature = "ab") => systems(cx),
-        Screen::Relabel | Screen::Update | Screen::Slot | Screen::Systems => home(cx),
+        Screen::Avb | Screen::Selinux | Screen::Relabel | Screen::Update | Screen::Slot | Screen::Systems => home(cx),
         Screen::Fastboot => fastboot(cx),
         Screen::Erase => erase(cx),
         Screen::CantStart => cant_start(cx),
@@ -155,6 +157,9 @@ pub fn confirm_label(which: Confirm, s: &State) -> (&'static str, bool) {
         Confirm::BootSwitch => (confirm::SWITCH_AND_REBOOT, true),
         Confirm::SwitchLayout => unreachable!(),
         Confirm::RestoreGpt => return (s.lang.among("滑动还原分区表", "滑動還原分割區表", "Swipe to restore partition table"), true),
+        Confirm::DisableAvb => return (s.lang.among("滑动关闭 AVB", "滑動關閉 AVB", "Swipe to disable AVB"), true),
+        Confirm::SetSelinux(true) => return (s.lang.among("滑动切换为强制", "滑動切換為強制", "Swipe to set Enforcing"), false),
+        Confirm::SetSelinux(false) => return (s.lang.among("滑动切换为宽容", "滑動切換為寬容", "Swipe to set Permissive"), true),
         Confirm::Wipe | Confirm::PostInstallWipe => (confirm::WIPE, true),
         Confirm::Flash => (confirm::FLASH, true),
         Confirm::Backup => (confirm::BACK_UP, false),
@@ -1643,15 +1648,22 @@ pub fn specs(cx: &Ctx) -> Frame {
     grid.push(Spec { icon: Outline::Tag, label: l.pick(texts::specs::CODENAME), value: i.codename.clone() });
     let mut y = widgets::spec_grid(&mut c, t, f, top, &grid);
 
-    if let Some(v) = &i.os_display_version {
-        y = widgets::info_card(&mut c, t, f, y + gap, &[(l.pick(texts::specs::OS_VERSION), v.clone())]);
-    }
+    let unavailable = l.pick(texts::ext::UNREADABLE);
+    let system_kernel = match &cx.state.system_kernel {
+        SystemKernel::Release(release) => release.as_str(),
+        SystemKernel::Unavailable => unavailable,
+        SystemKernel::Reading => l.pick(texts::installing::GETTING_READY),
+    };
+    y = widgets::info_card(&mut c, t, f, y + gap, &[
+        (l.pick(texts::specs::OS_VERSION), i.os_display_version.clone().unwrap_or_else(|| unavailable.into())),
+        (l.pick(texts::specs::SYSTEM_KERNEL_VERSION), system_kernel.into()),
+    ]);
     if let Some(r) = &i.android {
         y = widgets::info_card(&mut c, t, f, y + gap, &[(l.pick(texts::specs::ANDROID_VERSION), fmt::android(l, r, i.security_patch.as_ref()))]);
     }
     y = widgets::info_card(&mut c, t, f, y + gap, &[
         (l.pick(texts::specs::RECOVERY_VERSION), format!("Skyward {VERSION}")),
-        (l.pick(texts::specs::KERNEL_VERSION), i.kernel.clone()),
+        (l.pick(texts::specs::RECOVERY_KERNEL_VERSION), i.kernel.clone()),
     ]);
 
     let mut boot = Vec::new();
@@ -3634,24 +3646,26 @@ pub fn advanced(cx: &Ctx) -> Frame {
     let (t, f, l) = (cx.t, cx.f, cx.state.lang);
     let mut c = long_page(cx);
     let top = t.m.content_top;
-    let tools = widgets::list(&mut c, t, f, top, &[
-        Row::new(l.pick(texts::page::TERMINAL)).icon(SLATE, Icon::Terminal),
-        #[cfg(feature = "ab")]
-        Row::new(l.pick(texts::page::RELABEL)).icon(PURPLE, Icon::Shield),
-        Row::new(l.pick(texts::page::FILESYSTEMS)).icon(RED, Icon::Mount),
-        Row::new(l.pick(texts::page::LOGS)).icon(ORANGE, Icon::Log),
-        #[cfg(feature = "ab")]
-        Row::new(l.pick(texts::page::UPDATE)).icon(GREEN, Icon::Layers).trail(Trail::Value(update_value(cx))),
-    ]);
-    let mut out = hits(&tools.rows, &[
-        Action::Open(Screen::Terminal),
-        #[cfg(feature = "ab")]
-        Action::Open(Screen::Relabel),
-        Action::Open(Screen::Filesystems),
-        Action::Open(Screen::Logs),
-        #[cfg(feature = "ab")]
-        Action::Open(Screen::Update),
-    ]);
+    let mut rows = vec![Row::new(l.pick(texts::page::TERMINAL)).icon(SLATE, Icon::Terminal)];
+    let mut actions = vec![Action::Open(Screen::Terminal)];
+    if cx.state.raphael_security {
+        rows.push(Row::new("AVB").icon(PURPLE, Icon::Shield));
+        rows.push(Row::new("SELinux").icon(GREEN, Icon::Shield));
+        actions.extend([Action::Open(Screen::Avb), Action::Open(Screen::Selinux)]);
+    } else if cfg!(feature = "ab") {
+        rows.push(Row::new(l.pick(texts::page::RELABEL)).icon(PURPLE, Icon::Shield));
+        actions.push(Action::Open(Screen::Relabel));
+    }
+    rows.push(Row::new(l.pick(texts::page::FILESYSTEMS)).icon(RED, Icon::Mount));
+    rows.push(Row::new(l.pick(texts::page::LOGS)).icon(ORANGE, Icon::Log));
+    actions.extend([Action::Open(Screen::Filesystems), Action::Open(Screen::Logs)]);
+    #[cfg(feature = "ab")]
+    {
+        rows.push(Row::new(l.pick(texts::page::UPDATE)).icon(GREEN, Icon::Layers).trail(Trail::Value(update_value(cx))));
+        actions.push(Action::Open(Screen::Update));
+    }
+    let tools = widgets::list(&mut c, t, f, top, &rows);
+    let mut out = hits(&tools.rows, &actions);
     let mut bottom = tools.bottom;
     if cx.state.raphael_layout.is_some() {
         let restore = widgets::list(&mut c, t, f, bottom + t.m.card_gap, &[
@@ -3661,6 +3675,87 @@ pub fn advanced(cx: &Ctx) -> Frame {
         bottom = restore.bottom;
     }
     Frame::new(t, fit(c, t, bottom), out, l.pick(texts::page::ADVANCED), top)
+}
+
+fn avb(cx: &Ctx) -> Frame {
+    let (t, f, s, lang) = (cx.t, cx.f, cx.state, cx.state.lang);
+    let mut canvas = long_page(cx);
+    let top = t.m.content_top;
+    let mut actions = Vec::new();
+    let bottom = match &s.avb {
+        Some(Ok(status)) => {
+            let check = |on| if on { lang.among("已开启", "已開啟", "Enabled") } else { lang.among("已关闭", "已關閉", "Disabled") };
+            let lock = match status.unlocked {
+                Some(true) => lang.among("已解锁", "已解鎖", "Unlocked"),
+                Some(false) => lang.among("已锁定", "已鎖定", "Locked"),
+                None => lang.among("未知", "未知", "Unknown"),
+            };
+            let mut y = widgets::info_card(&mut canvas, t, f, top, &[
+                (lang.among("启动加载器", "開機載入器", "Bootloader"), lock.into()),
+                (lang.among("镜像验证", "映像驗證", "Verification"), check(status.checks.verification).into()),
+                ("dm-verity", check(status.checks.verity).into()),
+            ]);
+            if status.can_disable() {
+                y = widgets::footnote(&mut canvas, t, f, y, lang.among(
+                    "关闭会降低启动和文件系统完整性保护，重启后生效。",
+                    "關閉會降低開機和檔案系統完整性保護，重新啟動後生效。",
+                    "Disabling AVB weakens boot and filesystem integrity protection after reboot.",
+                ));
+                let (label, danger) = confirm_label(Confirm::DisableAvb, s);
+                let track = widgets::confirm(&mut canvas, t, f, y + t.m.card_gap, label, danger, s.confirm);
+                actions.push(Hit { rect: track, action: Action::Confirm(Confirm::DisableAvb) });
+                track.y + track.h
+            } else if status.checks.verity || status.checks.verification {
+                widgets::footnote(&mut canvas, t, f, y, lang.among(
+                    "关闭 AVB 需要确认启动加载器已解锁。",
+                    "關閉 AVB 需要確認開機載入器已解鎖。",
+                    "Disabling AVB requires a confirmed unlocked bootloader.",
+                ))
+            } else {
+                widgets::footnote(&mut canvas, t, f, y, lang.among(
+                    "以上为 vbmeta 中的设置，重启时应用。",
+                    "以上為 vbmeta 中的設定，重新啟動時套用。",
+                    "These settings are stored in vbmeta and applied at boot.",
+                ))
+            }
+        }
+        Some(Err(error)) => widgets::footnote(&mut canvas, t, f, top, error),
+        None => widgets::footnote(&mut canvas, t, f, top, lang.pick(texts::installing::GETTING_READY)),
+    };
+    Frame::new(t, fit(canvas, t, bottom), actions, "AVB", top)
+}
+
+fn selinux(cx: &Ctx) -> Frame {
+    let (t, f, s, lang) = (cx.t, cx.f, cx.state, cx.state.lang);
+    let mut canvas = long_page(cx);
+    let top = t.m.content_top;
+    let mut actions = Vec::new();
+    let mut bottom = match &s.selinux {
+        Some(Ok(enforcing)) => {
+            let mode = if *enforcing { "Enforcing" } else { "Permissive" };
+            let y = widgets::info_card(&mut canvas, t, f, top, &[
+                (lang.among("Recovery 模式", "Recovery 模式", "Recovery mode"), mode.into()),
+            ]);
+            let y = widgets::footnote(&mut canvas, t, f, y, lang.among(
+                "切换仅在本次 Recovery 会话中生效。",
+                "切換僅在本次 Recovery 工作階段生效。",
+                "The mode applies to this Recovery session.",
+            ));
+            let confirm = Confirm::SetSelinux(!enforcing);
+            let (label, danger) = confirm_label(confirm, s);
+            let track = widgets::confirm(&mut canvas, t, f, y + t.m.card_gap, label, danger, s.confirm);
+            actions.push(Hit { rect: track, action: Action::Confirm(confirm) });
+            track.y + track.h
+        }
+        Some(Err(error)) => widgets::footnote(&mut canvas, t, f, top, error),
+        None => widgets::footnote(&mut canvas, t, f, top, lang.pick(texts::installing::GETTING_READY)),
+    };
+    let repair = widgets::list(&mut canvas, t, f, bottom + t.m.card_gap, &[
+        Row::new(lang.pick(texts::page::RELABEL)).icon(PURPLE, Icon::Shield),
+    ]);
+    actions.extend(hits(&repair.rows, &[Action::Open(Screen::Relabel)]));
+    bottom = repair.bottom;
+    Frame::new(t, fit(canvas, t, bottom), actions, "SELinux", top)
 }
 
 fn gpt_restore_title(lang: Lang) -> &'static str {

@@ -25,6 +25,14 @@ impl State {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum SystemKernel {
+    #[default]
+    Unavailable,
+    Reading,
+    Release(String),
+}
+
 /// Choices the pages show and the user changes, and where installing
 /// stands.
 #[derive(Clone, Debug, PartialEq)]
@@ -117,6 +125,10 @@ pub struct State {
     pub only_a_internal_backup: bool,
     pub raphael_retrofit: bool,
     pub raphael_layout: Option<bool>,
+    pub raphael_security: bool,
+    pub avb: Option<Result<AvbStatus, String>>,
+    pub selinux: Option<Result<bool, String>>,
+    pub system_kernel: SystemKernel,
     pub torch_on: bool,
     pub gpt_restore: Option<Result<GptRestoreInfo, String>>,
     pub gpt_capacity: Option<u16>,
@@ -325,6 +337,10 @@ impl Default for State {
             only_a_internal_backup: false,
             raphael_retrofit: false,
             raphael_layout: None,
+            raphael_security: false,
+            avb: None,
+            selinux: None,
+            system_kernel: SystemKernel::default(),
             torch_on: false,
             gpt_restore: None,
             gpt_capacity: None,
@@ -508,7 +524,9 @@ impl State {
             Screen::PartitionLayout | Screen::GptRestore => self.raphael_layout.is_some(),
             Screen::SkywardUpdate => self.wlan.is_some() && (self.recovery_partitions || self.raphael_retrofit || self.raphael_layout.is_some()),
             Screen::Systems => cfg!(feature = "ab") && self.dual_boot,
-            Screen::Slot | Screen::Relabel | Screen::Update => cfg!(feature = "ab"),
+            Screen::Avb | Screen::Selinux => self.raphael_security,
+            Screen::Relabel => cfg!(feature = "ab") || self.raphael_security,
+            Screen::Slot | Screen::Update => cfg!(feature = "ab"),
             _ => true,
         }
     }

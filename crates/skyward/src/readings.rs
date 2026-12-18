@@ -5,7 +5,9 @@ use anyhow::{Context, Result};
 use skyward_config::DeviceConfig;
 use skyward_info::{Battery, DeviceInfo};
 use skyward_sys::worker::{self, Told};
+use std::fs::File;
 use std::os::fd::RawFd;
+use std::path::Path;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -20,10 +22,12 @@ pub enum Reading {
     Battery(Result<Option<Battery>>, Instant),
     /// All the readings, and when taking them started.
     All(Box<Result<DeviceInfo>>, Instant),
+    SystemKernel(Result<Option<String>>),
 }
 
 enum Ask {
     Now,
+    SystemKernel,
     Active(bool),
 }
 
@@ -47,6 +51,7 @@ impl Readings {
                 let mut active = true;
                 loop {
                     let mut at_once = false;
+                    let mut system_kernel = false;
                     let first = if active {
                         match asked.recv_timeout(BATTERY_EVERY) {
                             Ok(msg) => Some(msg),
@@ -62,6 +67,7 @@ impl Readings {
                     let mut handle = |msg: Ask| {
                         match msg {
                             Ask::Now => at_once = true,
+                            Ask::SystemKernel => system_kernel = true,
                             Ask::Active(on) => {
                                 if on && !active {
                                     at_once = true;
@@ -74,6 +80,9 @@ impl Readings {
                         handle(msg);
                         while let Ok(msg) = asked.try_recv() {
                             handle(msg);
+                        }
+                        if system_kernel && !tell.tell(Reading::SystemKernel(installed_kernel(&cfg))) {
+                            return;
                         }
                         if !at_once {
                             continue;
@@ -107,6 +116,10 @@ impl Readings {
         self.asks.send(Ask::Now).expect("the readings thread runs while its readings are taken");
     }
 
+    pub fn ask_system_kernel(&self) {
+        self.asks.send(Ask::SystemKernel).expect("the readings thread runs while its readings are taken");
+    }
+
     /// Pause periodic polling while the screen is off, keeping immediate
     /// event-driven reads active.
     pub fn set_active(&mut self, active: bool) {
@@ -120,4 +133,18 @@ impl Readings {
     pub fn taken(&self) -> Vec<Reading> {
         self.taken.take()
     }
+}
+
+fn installed_kernel(cfg: &DeviceConfig) -> Result<Option<String>> {
+    let path = if cfg.device.ab {
+        let slot = skyward_block::slot_suffix()?.as_deref().and_then(skyward_vab::Slot::from_suffix)
+            .context("no current Android boot slot")?;
+        Path::new(skyward_block::BY_NAME).join(format!("boot{}", slot.suffix()))
+    } else if cfg.device.codename == "raphael" {
+        crate::raphael_parts::device("boot")?
+    } else {
+        Path::new(skyward_block::BY_NAME).join("boot")
+    };
+    let boot = File::open(&path).with_context(|| format!("open {}", path.display()))?;
+    skyward_bootimg::kernel_release(boot).with_context(|| format!("read kernel release from {}", path.display()))
 }

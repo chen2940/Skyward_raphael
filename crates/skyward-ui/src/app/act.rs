@@ -1206,6 +1206,16 @@ impl App {
                 }
             }
             Confirm::DeleteEntry => fx.push(Effect::Delete(self.entry_path())),
+            Confirm::DisableAvb => {
+                if self.screen() == Screen::Avb && matches!(&self.state.avb, Some(Ok(status)) if status.can_disable()) {
+                    fx.push(Effect::DisableAvb);
+                }
+            }
+            Confirm::SetSelinux(enforcing) => {
+                if self.screen() == Screen::Selinux && matches!(&self.state.selinux, Some(Ok(mode)) if *mode != enforcing) {
+                    fx.push(Effect::SetSelinux(enforcing));
+                }
+            }
             // The partition has to be open; whether its users have unlocked
             // their own files makes no difference.
             Confirm::Relabel => match self.state.data {

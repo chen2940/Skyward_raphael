@@ -50,7 +50,7 @@ impl Pages<'_> {
             ),
             (self.decryptor.is_some(), l.pick(DATA_OPENING)),
             (self.backuper.is_some(), l.among("备份或恢复正在运行。", "備份或還原正在執行。", "Backup or restore is running.")),
-            (self.eraser.is_some() || self.part_worker.is_some() || self.ab_busy(), self.raphael_partition_notice()),
+            (self.eraser.is_some() || self.part_worker.is_some() || self.relabeler.is_some() || self.ab_busy(), self.raphael_partition_notice()),
             (self.root_worker.is_some(), l.among("Root 任务正在运行。", "Root 工作正在執行。", "A Root task is running.")),
             (
                 release_storage && self.raphael_rom_mounts() && self.wlan.as_ref().is_some_and(wlan::Worker::uses_partitions),

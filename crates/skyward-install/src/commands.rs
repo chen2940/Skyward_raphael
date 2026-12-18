@@ -14,6 +14,7 @@ use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};
 
 mod avbctl;
+pub use avbctl::{VbmetaChecks, disable_vbmeta_checks, vbmeta_checks};
 mod resetprop;
 mod sevenzip;
 mod unzip;

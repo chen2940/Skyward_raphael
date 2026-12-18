@@ -61,7 +61,7 @@ use raphael::unmount as raphael_unmount;
 mod root_management;
 #[cfg(target_os = "android")]
 mod readings;
-#[cfg(all(target_os = "android", feature = "ab"))]
+#[cfg(target_os = "android")]
 mod relabel;
 #[cfg(any(target_os = "android", test))]
 mod remembered;

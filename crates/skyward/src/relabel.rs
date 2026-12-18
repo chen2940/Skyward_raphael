@@ -4,6 +4,7 @@
 
 use anyhow::{ensure, Context, Result};
 use skyward_files::Relabeling;
+#[cfg(feature = "ab")]
 use skyward_vab::Slot;
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
 use std::os::unix::ffi::OsStrExt;
@@ -41,6 +42,7 @@ impl std::error::Error for Unmounted {}
 /// The installed system's rules for labeling files, from each partition of
 /// `slot` that keeps some: every one of those partitions the slot has must
 /// be mounted, and the system's own are always there.
+#[cfg(feature = "ab")]
 pub fn rule_files(slot: Slot) -> Result<Vec<PathBuf>> {
     let bases = skyward_vab::slot_bases(slot)?;
     let mounted: Vec<PathBuf> = skyward_vab::mounted_partitions(slot)?.into_iter().map(|m| m.mount_point).collect();
@@ -61,6 +63,60 @@ pub fn rule_files(slot: Slot) -> Result<Vec<PathBuf>> {
     let system = skyward_vab::mount_point("system").join(RULES[0].1);
     ensure!(found.first() == Some(&system), "the system keeps no rules at {}", system.display());
     Ok(found)
+}
+
+pub fn raphael_rule_files(dynamic: bool) -> Result<Vec<PathBuf>> {
+    let data = skyward_block::mount::visible(Path::new(DATA))?.context("mount /data first")?;
+    ensure!(!data.read_only && data.root == Path::new("/") && matches!(data.filesystem.as_str(), "ext4" | "f2fs"),
+        "/data must be a writable ext4 or F2FS filesystem mounted at its root");
+    let partitions = if dynamic {
+        crate::retrofit::relabel_partitions()?
+    } else {
+        let mut partitions = Vec::new();
+        for (name, point) in crate::retrofit::ROM_MOUNT_POINTS {
+            if !crate::standalone::present(name)? && !matches!(name, "system" | "vendor") {
+                continue;
+            }
+            let mounted = skyward_block::mount::visible(Path::new(point))?
+                .ok_or_else(|| Unmounted(name.into()))?;
+            let device = crate::raphael_parts::device(name)?;
+            let direct = mounted.device == skyward_block::devnum(&device)?;
+            let relocated = !direct && name == "system" && crate::standalone::old_system_loop(&mounted)?.is_some();
+            ensure!((direct || relocated) && mounted.read_only && mounted.root == Path::new("/"),
+                "unexpected mount on {point}");
+            partitions.push((name, point));
+        }
+        partitions
+    };
+
+    let mut files = Vec::new();
+    for (name, file) in RULES {
+        let point = partitions.iter().find_map(|&(part, point)| (part == name).then_some(point));
+        let path = if let Some(point) = point {
+            installed_rule(Path::new(point), Path::new(file))?
+        } else if matches!(name, "system" | "vendor") {
+            anyhow::bail!("the installed ROM has no {name} partition");
+        } else if name == "odm" {
+            installed_rule(Path::new("/vendor"), &Path::new("odm").join(file))?
+        } else {
+            installed_rule(Path::new("/system_root"), &Path::new("system").join(name).join(file))?
+        };
+        if let Some(path) = path {
+            files.push(path);
+        } else {
+            ensure!(!matches!(name, "system" | "vendor"), "the installed {name} has no {file}");
+        }
+    }
+    Ok(files)
+}
+
+fn installed_rule(root: &Path, file: &Path) -> Result<Option<PathBuf>> {
+    match root.join(file).canonicalize() {
+        Ok(path) if path.starts_with(root) && path.is_file() => Ok(Some(path)),
+        Ok(_) => Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("resolve {}", root.join(file).display())),
+    }
 }
 
 #[repr(C)]
