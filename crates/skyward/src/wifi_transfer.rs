@@ -449,18 +449,23 @@ fn serve_browse(writer: &mut TcpStream, root: &Path, rel: &str) -> Result<()> {
     html.push_str("<!DOCTYPE html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">");
     html.push_str("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">");
     html.push_str("<title>Skyward Wi-Fi Transfer</title><style>");
-    html.push_str("body{font-family:system-ui,-apple-system,sans-serif;max-width:860px;margin:0 auto;padding:16px;background:#f5f6f8;color:#1d2129}");
-    html.push_str("h1{font-size:20px;margin:0 0 8px}.path{color:#4e5969;font-size:14px;word-break:break-all;margin-bottom:16px}");
+    html.push_str("*{box-sizing:border-box}body{font-family:system-ui,-apple-system,sans-serif;max-width:860px;margin:0 auto;padding:16px;background:#f5f6f8;color:#1d2129}");
+    html.push_str("h1{font-size:20px;margin:0 0 8px}.path{color:#4e5969;font-size:14px;overflow-wrap:anywhere;margin-bottom:16px}");
     html.push_str(".card{background:#fff;border-radius:12px;padding:14px 16px;margin-bottom:14px;box-shadow:0 1px 3px rgba(0,0,0,.06)}");
-    html.push_str(".bar{display:flex;gap:8px;flex-wrap:wrap;align-items:center}");
-    html.push_str("input[type=text]{flex:1;min-width:160px;padding:8px 10px;border:1px solid #d9dce3;border-radius:8px}");
+    html.push_str(".bar{display:flex;gap:8px;align-items:center}.bar input{flex:1;min-width:0;max-width:100%;font:inherit}");
+    html.push_str("input[type=text]{padding:8px 10px;border:1px solid #d9dce3;border-radius:8px}");
     html.push_str("button,.btn{background:#2f6bff;color:#fff;border:0;border-radius:8px;padding:8px 14px;cursor:pointer;text-decoration:none;font-size:14px}");
     html.push_str(".btn-del{background:#f53f3f;padding:5px 10px;font-size:12px}.btn-dl{background:#00b42a;padding:5px 10px;font-size:12px}");
     html.push_str("table{width:100%;border-collapse:collapse}th,td{padding:10px 6px;border-bottom:1px solid #eef0f4;text-align:left;font-size:14px}");
-    html.push_str("td.ops{white-space:nowrap;text-align:right}a.name{color:#1d2129;text-decoration:none;font-weight:500}");
-    html.push_str(".prog{margin-top:8px;font-size:13px;color:#4e5969}@media(prefers-color-scheme:dark){");
+    html.push_str("th:last-child,td.ops{text-align:right}td.size,td.ops{white-space:nowrap}.ops form{display:inline-block}a.name{color:#1d2129;text-decoration:none;font-weight:500;overflow-wrap:anywhere}");
+    html.push_str(".prog{margin-top:8px;font-size:13px;color:#4e5969;overflow-wrap:anywhere}");
+    html.push_str("@media(max-width:600px){body{padding:12px}.card{padding:12px;margin-bottom:12px}.bar{display:grid;grid-template-columns:minmax(0,1fr)}.bar input,.bar button{width:100%;min-height:44px}.bar input[type=file]{padding:8px 0}");
+    html.push_str("table,tbody,tbody>tr,td{display:block}thead{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}");
+    html.push_str("tbody>tr{padding:8px 0;border-bottom:1px solid #eef0f4}tbody>tr:last-child{border-bottom:0}td{border:0;padding:4px 0}tr.entry{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:0 8px}td.entry-name{grid-column:1/-1}");
+    html.push_str("td.size{white-space:normal;overflow-wrap:anywhere}td.ops{white-space:normal}td.ops .btn{display:inline-flex;align-items:center;justify-content:center;min-height:44px;min-width:44px;font-size:14px}}");
+    html.push_str("@media(prefers-color-scheme:dark){");
     html.push_str("body{background:#111317;color:#e5e7eb}.card{background:#1b1f26}.path,.prog{color:#9ca3af}");
-    html.push_str("th,td{border-color:#2a2f3a}a.name{color:#f3f4f6}input[type=text]{background:#111317;color:#f3f4f6;border-color:#374151}}");
+    html.push_str("th,td,tbody>tr{border-color:#2a2f3a}a.name{color:#f3f4f6}input[type=text]{background:#111317;color:#f3f4f6;border-color:#374151}}");
     html.push_str("</style></head><body><h1>Skyward Wi-Fi 无线传输</h1><div class=\"path\">");
     html.push_str(&html_escape(&display_path));
     html.push_str("</div><div class=\"card\"><form id=\"upForm\" method=\"post\" enctype=\"multipart/form-data\" action=\"/upload?path=");
@@ -469,7 +474,7 @@ fn serve_browse(writer: &mut TcpStream, root: &Path, rel: &str) -> Result<()> {
     html.push_str("<div class=\"card\"><form method=\"post\" action=\"/mkdir?path=");
     html.push_str(&encoded_dir);
     html.push_str("\"><div class=\"bar\"><input type=\"text\" name=\"name\" placeholder=\"新建文件夹名称 / New folder\" required><button type=\"submit\">新建文件夹</button></div></form></div>");
-    html.push_str("<div class=\"card\"><table><thead><tr><th>名称 / Name</th><th>大小 / Size</th><th style=\"text-align:right\">操作</th></tr></thead><tbody>");
+    html.push_str("<div class=\"card\"><table role=\"table\"><thead><tr><th scope=\"col\">名称 / Name</th><th scope=\"col\">大小 / Size</th><th scope=\"col\">操作</th></tr></thead><tbody>");
 
     if let Some(parent) = parent_link {
         html.push_str("<tr><td colspan=\"3\"><a class=\"name\" href=\"");
@@ -483,25 +488,25 @@ fn serve_browse(writer: &mut TcpStream, root: &Path, rel: &str) -> Result<()> {
         let child_rel = if norm.is_empty() { entry.name.clone() } else { format!("{norm}/{}", entry.name) };
         let encoded_child = percent_encode(&child_rel);
         let escaped_name = html_escape(&entry.name);
-        html.push_str("<tr><td>");
+        html.push_str("<tr class=\"entry\"><td class=\"entry-name\">");
         if entry.is_dir {
             html.push_str("<a class=\"name\" href=\"/browse?path=");
             html.push_str(&encoded_child);
             html.push_str("\">📁 ");
             html.push_str(&escaped_name);
-            html.push_str("</a></td><td>—</td><td class=\"ops\">");
+            html.push_str("</a></td><td class=\"size\">—</td><td class=\"ops\">");
         } else {
             html.push_str("<a class=\"name\" href=\"/download?path=");
             html.push_str(&encoded_child);
             html.push_str("\">📄 ");
             html.push_str(&escaped_name);
-            html.push_str("</a></td><td>");
+            html.push_str("</a></td><td class=\"size\">");
             html.push_str(&format_size(entry.size));
             html.push_str("</td><td class=\"ops\"><a class=\"btn btn-dl\" href=\"/download?path=");
             html.push_str(&encoded_child);
             html.push_str("\">下载</a> ");
         }
-        html.push_str("<form style=\"display:inline\" method=\"post\" action=\"/delete?path=");
+        html.push_str("<form method=\"post\" action=\"/delete?path=");
         html.push_str(&encoded_child);
         html.push_str("\" onsubmit=\"return confirm('确认删除？')\"><button class=\"btn btn-del\" type=\"submit\">删除</button></form></td></tr>");
     }

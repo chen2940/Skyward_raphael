@@ -48,6 +48,10 @@ pub fn spots(t: &Theme, frame: &Frame) -> Vec<Spot> {
     if frame.back {
         out.push(Spot { stop: Stop::Back, group: Group::Fixed, rect: widgets::back_rect(t) });
     }
+    if let Some(popup) = &frame.popup {
+        out.extend(popup.hits.iter().map(|hit| Spot { stop: Stop::Hit(hit.action), group: Group::Fixed, rect: hit.rect }));
+        return out;
+    }
     if let Some((_, action)) = frame.button {
         out.push(Spot { stop: Stop::Button(action), group: Group::Fixed, rect: widgets::button_rect(t) });
     }

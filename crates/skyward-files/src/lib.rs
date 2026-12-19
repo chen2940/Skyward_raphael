@@ -505,6 +505,24 @@ pub fn make_new_folder(path: &Path, ownership: Ownership) -> Result<()> {
     Ok(())
 }
 
+fn check_entry_name(name: &str) -> Result<()> {
+    ensure!(
+        !matches!(name, "" | "." | "..") && !name.contains(['/', '\0']),
+        "{name:?} cannot be the name of a file or folder"
+    );
+    Ok(())
+}
+
+pub fn make_named_folder(parent: &Path, name: &str, ownership: Ownership) -> Result<()> {
+    check_entry_name(name)?;
+    let path = parent.join(name);
+    match make_new_folder(&path, ownership) {
+        Err(error) if error.downcast_ref::<std::io::Error>().is_some_and(|cause| cause.kind() == ErrorKind::AlreadyExists) =>
+            Err(Taken(path).into()),
+        result => result,
+    }
+}
+
 /// Make the file `path`, which is not there yet, given what `ownership`
 /// says as a copy into its folder would be, and open it to be written.
 pub fn make_file(path: &Path, ownership: Ownership) -> Result<File> {
@@ -544,10 +562,7 @@ fn given(path: &Path, give: &Give, folder: bool) -> Result<()> {
 /// entry then goes through a free name to its new one, as the kernel
 /// leaves an entry renamed to itself as it is.
 pub fn rename(path: &Path, new: &str) -> Result<PathBuf> {
-    ensure!(
-        !new.is_empty() && new != "." && new != ".." && !new.contains(['/', '\0']),
-        "{new:?} cannot be the name of a file or folder"
-    );
+    check_entry_name(new)?;
     let folder = path.parent().with_context(|| format!("{} is in no folder", path.display()))?;
     let to = folder.join(new);
     if to == path {
@@ -1178,6 +1193,22 @@ mod tests {
         log.write_all(b"x").unwrap();
         assert_eq!(fs::read(deep.join("kernel.log")).unwrap(), b"x");
         assert!(make_file(&deep.join("kernel.log"), Ownership::Kept).is_err(), "a file there already is not made over");
+        fs::remove_dir_all(&at).unwrap();
+    }
+
+    #[test]
+    fn a_named_folder_is_created_without_replacing_existing_entries() {
+        let at = scratch("named-folder");
+        for name in ["", ".", "..", "another/folder", "/absolute", "nul\0"] {
+            assert!(make_named_folder(&at, name, Ownership::Kept).is_err());
+        }
+        make_named_folder(&at, "文件夹", Ownership::Kept).unwrap();
+        assert!(at.join("文件夹").is_dir());
+        fs::write(at.join("file"), "contents").unwrap();
+        for name in ["文件夹", "file"] {
+            assert!(make_named_folder(&at, name, Ownership::Kept).unwrap_err().is::<Taken>());
+        }
+        assert_eq!(fs::read_to_string(at.join("file")).unwrap(), "contents");
         fs::remove_dir_all(&at).unwrap();
     }
 

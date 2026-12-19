@@ -276,18 +276,21 @@ impl App {
             // Everything takes in every part, so choosing it leaves the
             // parts out, and choosing a part on its own leaves it out.
             Action::WipeItem(item) => {
-                let k = WIPES.iter().position(|&w| w == item).expect("the page offers only what it lists");
-                let on = !self.state.wipe[k];
+                if !self.state.wipe_choices(self.screen()).any(|choice| choice == item) {
+                    return Vec::new();
+                }
+                let index = item.index();
+                let on = !self.state.wipe[index];
                 match (on, item) {
                     (true, Wipe::All) => {
                         self.state.wipe = [false; WIPES.len()];
-                        self.state.wipe[k] = true;
+                        self.state.wipe[index] = true;
                     }
                     (true, _) => {
-                        self.state.wipe[0] = false;
-                        self.state.wipe[k] = true;
+                        self.state.wipe[Wipe::All.index()] = false;
+                        self.state.wipe[index] = true;
                     }
-                    (false, _) => self.state.wipe[k] = false,
+                    (false, _) => self.state.wipe[index] = false,
                 }
                 self.refresh();
             }
@@ -351,6 +354,26 @@ impl App {
                 self.state.clip = None;
                 self.refresh();
             }
+            Action::FileMenu | Action::CloseFileMenu if self.screen() == Screen::Files => {
+                self.state.file_menu = action == Action::FileMenu && !self.state.file_menu && self.state.file_location.available(&self.state);
+                self.top_mut().2 = Focus::Unset;
+                self.refresh();
+            }
+            Action::SortFiles(sort) if self.screen() == Screen::Files && self.state.file_menu => {
+                self.state.file_menu = false;
+                self.order_files(sort, self.state.files_descending);
+            }
+            Action::FileOrder(descending) if self.screen() == Screen::Files && self.state.file_menu => {
+                self.state.file_menu = false;
+                self.order_files(self.state.file_sort, descending);
+            }
+            Action::NewFolder if self.screen() == Screen::Files && self.state.file_menu && self.state.can_create_folder() => {
+                self.state.file_menu = false;
+                self.state.new_name = Line::default();
+                self.state.layer = Layer::Letters;
+                self.open(Screen::CreateFolder);
+            }
+            Action::FileMenu | Action::CloseFileMenu | Action::SortFiles(_) | Action::FileOrder(_) | Action::NewFolder => {}
             Action::RenameEntry => {
                 self.state.new_name = self.state.file.as_ref().expect("the file page shows an entry").name.clone().into();
                 self.state.layer = Layer::Letters;
@@ -416,17 +439,29 @@ impl App {
                 }
             }
             Action::OpenFilesystem(k) => {
+                let from = self.screen();
+                let Some(row) = self.state.filesystems.as_ref().and_then(|rows| rows.as_ref().ok())
+                    .and_then(|rows| rows.get(k)) else { return Vec::new() };
+                let (page, action) = match from {
+                    Screen::OtherWipe if row.can_wipe() => (Screen::WipePartition, FsAction::Repair),
+                    Screen::Filesystems if row.format_only() => (Screen::Filesystem, FsAction::Remake(row.others[0].clone())),
+                    Screen::Filesystems => (Screen::Filesystem, FsAction::Repair),
+                    _ => return Vec::new(),
+                };
                 self.state.fs_chosen = k;
-                self.state.fs_action = self.fs_row().filter(|row| row.format_only())
-                    .map_or(FsAction::Repair, |row| FsAction::Remake(row.others[0].clone()));
-                self.open(Screen::Filesystem);
+                self.state.fs_action = action;
+                self.open(page);
             }
             Action::ChooseFs(choice) => {
-                let row = self.fs_row().expect("the page of a partition shows one that was read");
+                let screen = self.screen();
+                let Some(row) = self.fs_row().filter(|row| !row.inspect_only) else { return Vec::new() };
                 let action = match choice {
-                    FsChoice::Repair if !row.format_only() => FsAction::Repair,
-                    FsChoice::Repair => return Vec::new(),
-                    FsChoice::Remake(k) => FsAction::Remake(row.others[k].clone()),
+                    FsChoice::Repair if screen == Screen::Filesystem && !row.format_only() => FsAction::Repair,
+                    FsChoice::Remake(index) if matches!(screen, Screen::WipePartition | Screen::Filesystem) => {
+                        let Some(filesystem) = row.others.get(index) else { return Vec::new() };
+                        FsAction::Remake(filesystem.clone())
+                    }
+                    _ => return Vec::new(),
                 };
                 self.state.fs_action = action;
                 self.refresh();
@@ -599,6 +634,7 @@ impl App {
             // A shell already running goes to the folder; otherwise one starts
             // there.
             Action::TerminalHere => {
+                self.state.file_menu = false;
                 let folder = self.state.files.path.clone();
                 let running = self.term.as_ref().is_some_and(|term| term.running);
                 self.open(Screen::Terminal);
@@ -876,16 +912,18 @@ impl App {
                 }
                 // A name the folder cannot take is turned down here, in
                 // the user's words; an unchanged one leaves the page.
-                Screen::Rename => {
+                Screen::Rename | Screen::CreateFolder => {
                     let name = self.state.new_name.as_str().to_owned();
-                    let current = &self.state.file.as_ref().expect("the file page shows an entry").name;
+                    let creating = self.screen() == Screen::CreateFolder;
+                    if creating && !self.state.can_create_folder() { return Vec::new(); }
                     let taken = self.state.files.entries.as_ref().is_ok_and(|entries| entries.iter().any(|e| e.name == name));
                     match name.as_str() {
                         "" => self.say(l.pick(texts::toast::ENTER_NAME), now),
                         "." | ".." => self.say(l.pick(texts::toast::NAME_DOTS), now),
                         _ if name.contains('/') => self.say(l.pick(texts::toast::NAME_SLASH), now),
-                        _ if name == *current => return self.back(now),
+                        _ if !creating && self.state.file.as_ref().is_some_and(|file| file.name == name) => return self.back(now),
                         _ if taken => self.say_taken(now),
+                        _ if creating => return vec![Effect::CreateFolder { parent: self.state.files.path.clone(), name }],
                         _ => return vec![Effect::Rename { path: self.entry_path(), name }],
                     }
                 }
@@ -1038,7 +1076,8 @@ impl App {
                 }
             }
             Confirm::Wipe => {
-                let chosen: Vec<Wipe> = WIPES.iter().zip(self.state.wipe).filter(|(_, on)| *on).map(|(&w, _)| w).collect();
+                let chosen: Vec<Wipe> = self.state.wipe_choices(self.screen())
+                    .filter(|&item| self.state.wipe_selected(item)).collect();
                 match chosen.is_empty() {
                     true => self.say(l.pick(texts::toast::CHOOSE_WIPE), now),
                     false => fx.push(Effect::Wipe(chosen)),
@@ -1155,7 +1194,11 @@ impl App {
             // The data partition is reached through its own key whether or
             // not it is open, but not while it is being opened or erased.
             Confirm::Filesystem => {
-                let row = self.fs_row().expect("the page of a partition shows one that was read");
+                let Some(row) = self.fs_row() else { return fx };
+                if self.screen() == Screen::WipePartition
+                    && !(row.can_wipe() && matches!(&self.state.fs_action, FsAction::Remake(fs) if row.others.contains(fs))) {
+                    return fx;
+                }
                 if row.inspect_only { return fx; }
                 let data = row.name == DATA_PARTITION;
                 match (&self.state.fs_action, &self.state.data) {

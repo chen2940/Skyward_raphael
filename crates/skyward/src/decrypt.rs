@@ -92,22 +92,27 @@ fn legacy_ice() -> Result<bool, String> {
         .map_err(|err| format!("{err:#}"))
 }
 
+fn metadata_fallback(raphael: bool) -> Result<Option<skyward_block::fstab::Entry>> {
+    if !raphael {
+        return Ok(None);
+    }
+    use skyward_crypto::encryption;
+    let entries = skyward_block::fstab::read(data::MOUNT)?;
+    let Some((entry, _)) = encryption::whole(&entries)? else { return Ok(None) };
+    if !encryption::key_dir(entry)?.starts_with("/metadata") {
+        return Ok(None);
+    }
+    // Resolve the Recovery fallback only on a verified physical partition.
+    Ok(crate::retrofit::physical_entries("metadata")?.into_iter().find(|entry| entry.filesystem == "ext4"))
+}
+
+pub fn reach_unmounted(raphael: bool) -> Result<data::Reached, String> {
+    let metadata = metadata_fallback(raphael).map_err(|error| format!("Raphael metadata: {error:#}"))?;
+    with_data_keys(|keys| data::reach_unmounted_with_metadata_fallback(keys, metadata.as_ref()))
+}
+
 pub fn open_data_with_keys(retrofit: bool, static_raphael: bool) -> Result<Opening, String> {
-    let metadata = (|| -> Result<_> {
-        if !static_raphael || retrofit {
-            return Ok(None);
-        }
-        use skyward_crypto::encryption;
-        let entries = skyward_block::fstab::read(data::MOUNT)?;
-        let Some((entry, _)) = encryption::whole(&entries)? else { return Ok(None) };
-        if !encryption::key_dir(entry)?.starts_with("/metadata") {
-            return Ok(None);
-        }
-        // Resolve the recovery fstab's ext4 fallback only on a verified
-        // physical partition. A ROM entry, if present, remains authoritative.
-        Ok(crate::retrofit::physical_entries("metadata")?.into_iter()
-            .find(|entry| entry.filesystem == "ext4"))
-    })().map_err(|error| format!("Raphael metadata: {error:#}"))?;
+    let metadata = metadata_fallback(static_raphael && !retrofit).map_err(|error| format!("Raphael metadata: {error:#}"))?;
     with_data_keys(|keys| data::open_with_metadata_fallback(keys, retrofit, metadata.as_ref(), static_raphael || retrofit))
 }
 

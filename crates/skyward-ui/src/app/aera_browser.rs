@@ -235,6 +235,7 @@ impl App {
 
     pub fn aera_viewport_damage(&self, now: u64) -> Option<Rect> {
         if self.dirty || self.knob.is_some() || self.slider.is_some() || !self.aera_pixels_dirty || self.screen() != Screen::Aera
+            || self.state.clock_tools.completed_countdown.is_some()
             || self.wake_locked || self.turn.is_some() || self.morph.is_some()
             || self.toast.is_some() || self.cue.is_some() || matches!(self.drag, super::Drag::Edge { .. })
             || self.charging.as_ref().is_some_and(|charge| charge.shown.level(now) > 0.0)

@@ -512,9 +512,8 @@ impl RaphaelImageRoute {
     pub(crate) fn accepts_filesystem(self, fs: Filesystem) -> bool {
         match self {
             Self::StandardFilesystem("system" | "vendor" | "cust" | "odm" | "product" | "system_ext") => true,
-            Self::StandardFilesystem("cache") => fs != Filesystem::Erofs,
-            Self::Logical(_) => matches!(fs, Filesystem::Ext4 | Filesystem::Erofs),
-            Self::IndependentFilesystem(_) => fs == Filesystem::Ext4,
+            Self::StandardFilesystem("cache") | Self::IndependentFilesystem("cache") => fs != Filesystem::Erofs,
+            Self::Logical(_) | Self::IndependentFilesystem("cust") => true,
             _ => false,
         }
     }
@@ -1111,13 +1110,8 @@ mod tests {
             {
                 assert_eq!(raphael_image_route(dynamic, kind, None), Some(Physical(target)));
             }
-            for filesystem in [ext4, erofs] {
-                for name in ["system", "vendor"] {
-                    let route = if dynamic { Logical(name) } else { StandardFilesystem(name) };
-                    assert_eq!(raphael_image_route(dynamic, filesystem, Some(name)), Some(route));
-                    assert_eq!(raphael_image_route(dynamic, f2fs, Some(name)), (!dynamic).then_some(StandardFilesystem(name)));
-                }
-                for name in ["odm", "product", "system_ext"] {
+            for filesystem in [ext4, erofs, f2fs] {
+                for name in ["system", "vendor", "odm", "product", "system_ext"] {
                     let route = if dynamic { Logical(name) } else { StandardFilesystem(name) };
                     assert_eq!(raphael_image_route(dynamic, filesystem, Some(name)), Some(route));
                 }
@@ -1125,8 +1119,8 @@ mod tests {
             for name in ["cust", "cache"] {
                 let route = if dynamic { IndependentFilesystem(name) } else { StandardFilesystem(name) };
                 assert_eq!(raphael_image_route(dynamic, ext4, Some(name)), Some(route));
-                assert_eq!(raphael_image_route(dynamic, erofs, Some(name)), (!dynamic && name == "cust").then_some(route));
-                assert_eq!(raphael_image_route(dynamic, f2fs, Some(name)), (!dynamic).then_some(route));
+                assert_eq!(raphael_image_route(dynamic, erofs, Some(name)), (name == "cust").then_some(route));
+                assert_eq!(raphael_image_route(dynamic, f2fs, Some(name)), Some(route));
             }
             assert_eq!(raphael_image_route(dynamic, recovery, Some("boot")), None);
             assert_eq!(raphael_image_route(dynamic, boot, Some("recovery")), None);

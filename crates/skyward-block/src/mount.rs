@@ -82,6 +82,25 @@ pub fn option_words<'a>(shown: impl IntoIterator<Item = (&'a str, Option<&'a str
 }
 
 impl Kept {
+    /// Keep the mount point and generic flags when a raw write replaced its filesystem.
+    pub fn replace_filesystem(&mut self, filesystem: &str) {
+        if self.filesystem == filesystem {
+            return;
+        }
+        let read_only = self.read_only() || self.shared.iter().any(|word| word == "ro") || filesystem == "erofs";
+        self.filesystem = filesystem.to_owned();
+        self.own.retain(|word| FLAGS.iter().any(|(name, _)| word == name) && word != "ro" && word != "rw");
+        self.shared.retain(|word| FLAGS.iter().any(|(name, _)| word == name) && word != "ro" && word != "rw");
+        if read_only {
+            self.own.push("ro".into());
+            match filesystem {
+                "ext4" => self.shared.push("noload".into()),
+                "f2fs" => self.shared.push("norecovery".into()),
+                _ => {}
+            }
+        }
+    }
+
     /// The options that mount the filesystem afresh as this mount shows
     /// it: the filesystem's own, read-only where either says so.
     pub fn options(&self) -> Vec<String> {
@@ -166,19 +185,19 @@ mod sys {
     /// the kernel accepts, and return its name. Only the kernel's answers for
     /// "not this filesystem" move on to the next one.
     pub fn mount_ro(device: &Path, target: &Path) -> Result<&'static str> {
-        let (src, dst) = (cstr(device)?, cstr(target)?);
         let mut refused = Vec::new();
         for fs in FILESYSTEMS {
-            let ty = CString::new(fs).expect("filesystem names hold no NUL");
-            if unsafe { libc::mount(src.as_ptr(), dst.as_ptr(), ty.as_ptr(), libc::MS_RDONLY, null()) } == 0 {
-                return Ok(fs);
+            let mut options = vec!["ro".into()];
+            match fs {
+                "ext4" => options.push("noload".into()),
+                "f2fs" => options.push("norecovery".into()),
+                _ => {}
             }
-            let e = os_error();
-            match e.raw_os_error() {
-                Some(libc::EINVAL | libc::ENODEV) => refused.push(format!("{fs}: {e}")),
-                _ => {
-                    return Err(e).with_context(|| format!("mount {} on {} as {fs}", device.display(), target.display()))
-                }
+            match mount(device, target, fs, &options) {
+                Ok(()) => return Ok(fs),
+                Err(error) if error.downcast_ref::<std::io::Error>().and_then(std::io::Error::raw_os_error)
+                    .is_some_and(|code| matches!(code, libc::EINVAL | libc::ENODEV)) => refused.push(format!("{error:#}")),
+                Err(error) => return Err(error),
             }
         }
         bail!("{} holds none of {} ({})", device.display(), FILESYSTEMS.join(", "), refused.join("; "))
@@ -271,8 +290,13 @@ mod sys {
         }
         for (done, mount) in kept.iter().enumerate().rev() {
             if let Err(e) = umount(&mount.point) {
-                let holders: Vec<String> = holding(number)?.into_iter().map(|(pid, name)| format!("{name} ({pid})")).collect();
-                let e = e.context(format!("{} is held by {}", device.display(), if holders.is_empty() { "no program".to_string() } else { holders.join(", ") }));
+                let e = match holding(number) {
+                    Ok(holders) => {
+                        let holders: Vec<String> = holders.into_iter().map(|(pid, name)| format!("{name} ({pid})")).collect();
+                        e.context(format!("{} is held by {}", device.display(), if holders.is_empty() { "no program".to_string() } else { holders.join(", ") }))
+                    }
+                    Err(error) => e.context(format!("could not list programs holding {}: {error:#}", device.display())),
+                };
                 return Err(match again(device, &kept[done + 1..], &kept[..=done]) {
                     Ok(()) => e,
                     Err(r) => e.context(format!("mounting it again where it had come off failed too: {r:#}")),

@@ -140,10 +140,10 @@ fn natural_mask(address: Ipv4Addr) -> Ipv4Addr {
     }
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", all(test, target_os = "linux")))]
 pub use client::{obtain, keep, Kept};
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", all(test, target_os = "linux")))]
 mod client {
     use super::{discover, extend, reply, request, Lease, Reply};
     use anyhow::{bail, Context, Result};
@@ -155,8 +155,11 @@ mod client {
     const CLIENT_PORT: u16 = 68;
     const SERVER_PORT: u16 = 67;
 
-    /// How long each question waits for its answer, a try after another.
-    const WAITS: [u64; 5] = [2, 4, 6, 8, 10];
+    const DISCOVER_WAITS: [u64; 5] = [1, 2, 4, 8, 15];
+    const REQUEST_WAITS: [u64; 4] = [1, 2, 4, 8];
+    const RENEW_WAITS: [u64; 5] = [2, 4, 6, 8, 10];
+    const ACQUISITION_TIMEOUT: Duration = Duration::from_secs(60);
+    const RENEW_TIMEOUT: Duration = Duration::from_secs(30);
 
     /// How often a wait looks whether it is to stop.
     const LOOK: Duration = Duration::from_millis(250);
@@ -190,7 +193,6 @@ mod client {
         if unsafe { libc::bind(s.as_raw_fd(), (&at as *const libc::sockaddr_in).cast(), len) } != 0 {
             return Err(std::io::Error::last_os_error()).context("take the DHCP client port");
         }
-        s.set_read_timeout(Some(LOOK)).context("time the DHCP socket")?;
         Ok(s)
     }
 
@@ -200,29 +202,70 @@ mod client {
         now.subsec_nanos() ^ (now.as_secs() as u32).rotate_left(13) ^ std::process::id()
     }
 
-    /// Send `question` to `to` and wait for an answer to transaction `xid`,
-    /// sending it again as long as none comes; give up after the last wait.
-    fn exchange(s: &UdpSocket, to: SocketAddrV4, question: &[u8], xid: u32, mac: [u8; 6], stop: &AtomicBool) -> Result<Option<Reply>> {
-        let mut buf = [0u8; 1500];
-        for wait in WAITS {
-            s.send_to(question, to).context("send a DHCP question")?;
-            let until = Instant::now() + Duration::from_secs(wait);
-            while Instant::now() < until {
-                if stop.load(Ordering::Relaxed) {
+    struct Client<'a> {
+        socket: &'a UdpSocket,
+        mac: [u8; 6],
+        stop: &'a AtomicBool,
+    }
+
+    impl Client<'_> {
+        fn exchange(
+            &self, to: SocketAddrV4, question: &[u8], xid: u32, waits: &[u64], deadline: Instant,
+            accepts: impl Fn(&Reply) -> bool,
+        ) -> Result<Option<Reply>> {
+            let mut buf = [0u8; 1500];
+            for &wait in waits {
+                if self.stop.load(Ordering::Relaxed) {
                     bail!(crate::Stopped);
                 }
-                match s.recv(&mut buf) {
-                    Ok(n) => {
-                        if let Some(r) = reply(&buf[..n], xid, mac) {
-                            return Ok(Some(r));
-                        }
+                if Instant::now() >= deadline {
+                    break;
+                }
+                self.socket.send_to(question, to).context("send a DHCP question")?;
+                let until = deadline.min(Instant::now() + Duration::from_secs(wait));
+                loop {
+                    if self.stop.load(Ordering::Relaxed) {
+                        bail!(crate::Stopped);
                     }
-                    Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted) => {}
-                    Err(e) => return Err(e).context("read a DHCP answer"),
+                    let remaining = until.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    self.socket.set_read_timeout(Some(remaining.min(LOOK))).context("time the DHCP socket")?;
+                    match self.socket.recv(&mut buf) {
+                        Ok(size) => {
+                            if let Some(answer) = reply(&buf[..size], xid, self.mac) && accepts(&answer) {
+                                return Ok(Some(answer));
+                            }
+                        }
+                        Err(error) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted) => {}
+                        Err(error) => return Err(error).context("read a DHCP answer"),
+                    }
                 }
             }
+            Ok(None)
         }
-        Ok(None)
+
+        fn obtain(&self, to: SocketAddrV4) -> Result<Lease> {
+            let deadline = Instant::now() + ACQUISITION_TIMEOUT;
+            let mut failure = anyhow::anyhow!("no DHCP server offered an address");
+            for _ in 0..3 {
+                let id = xid();
+                let offer = self.exchange(to, &discover(id, self.mac)?, id, &DISCOVER_WAITS, deadline,
+                    |reply| matches!(reply, Reply::Offer { .. }))?;
+                let Some(Reply::Offer { address, server }) = offer else { break };
+                failure = match self.exchange(to, &request(id, self.mac, address, server)?, id, &REQUEST_WAITS, deadline, answers_request)? {
+                    Some(Reply::Ack(lease)) => return Ok(lease),
+                    Some(_) => anyhow::anyhow!("the DHCP server at {server} took back the address it offered"),
+                    None => anyhow::anyhow!("the DHCP server at {server} did not give the address it offered"),
+                };
+            }
+            Err(failure)
+        }
+    }
+
+    fn answers_request(reply: &Reply) -> bool {
+        matches!(reply, Reply::Ack(_) | Reply::Nak)
     }
 
     fn broadcast() -> SocketAddrV4 {
@@ -230,24 +273,10 @@ mod client {
     }
 
     /// Ask the network on `interface` for an address: an offer, then the
-    /// offer taken. A server that takes back what it offered is asked
-    /// again from the start.
+    /// offer taken. An offer that goes unconfirmed leads to a fresh discovery.
     pub fn obtain(interface: &str, mac: [u8; 6], stop: &AtomicBool) -> Result<Lease> {
-        let s = socket(interface)?;
-        for _ in 0..3 {
-            let id = xid();
-            let (address, server) = match exchange(&s, broadcast(), &discover(id, mac)?, id, mac, stop)? {
-                Some(Reply::Offer { address, server }) => (address, server),
-                Some(_) => continue,
-                None => bail!("no DHCP server offered an address"),
-            };
-            match exchange(&s, broadcast(), &request(id, mac, address, server)?, id, mac, stop)? {
-                Some(Reply::Ack(lease)) => return Ok(lease),
-                Some(_) => continue,
-                None => bail!("the DHCP server at {server} did not give the address it offered"),
-            }
-        }
-        bail!("the DHCP server kept taking back the address it offered")
+        let socket = socket(interface)?;
+        Client { socket: &socket, mac, stop }.obtain(broadcast())
     }
 
     /// How asking to keep a lease went.
@@ -262,14 +291,54 @@ mod client {
     /// Ask to keep `lease`: of the server that gave it, or, `anyone`, of
     /// any server.
     pub fn keep(interface: &str, mac: [u8; 6], lease: &Lease, anyone: bool, stop: &AtomicBool) -> Result<Kept> {
-        let s = socket(interface)?;
+        let socket = socket(interface)?;
+        let client = Client { socket: &socket, mac, stop };
         let id = xid();
         let to = if anyone { broadcast() } else { SocketAddrV4::new(lease.server, SERVER_PORT) };
-        Ok(match exchange(&s, to, &extend(id, mac, lease.address)?, id, mac, stop)? {
+        Ok(match client.exchange(to, &extend(id, mac, lease.address)?, id, &RENEW_WAITS, Instant::now() + RENEW_TIMEOUT, answers_request)? {
             Some(Reply::Ack(kept)) => Kept::Kept(kept),
             Some(_) => Kept::Refused,
             None => Kept::Unanswered,
         })
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn unanswered_request_restarts_discovery() {
+        use super::tests::{answer, MAC};
+        use dhcproto::{v4::{Message, MessageType}, Decodable};
+
+        let server = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        server.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let std::net::SocketAddr::V4(to) = server.local_addr().unwrap() else { unreachable!() };
+        let server = std::thread::spawn(move || {
+            let receive = |kind| {
+                let mut bytes = [0; 1500];
+                let (size, from) = server.recv_from(&mut bytes).unwrap();
+                let message = Message::from_bytes(&bytes[..size]).unwrap();
+                assert_eq!(message.opts().msg_type(), Some(kind));
+                (message.xid(), from)
+            };
+            let (first, peer) = receive(MessageType::Discover);
+            assert_eq!(receive(MessageType::Discover).0, first);
+            let offer = answer(MessageType::Offer, first, MAC, &[]);
+            server.send_to(&offer, peer).unwrap();
+            assert_eq!(receive(MessageType::Request).0, first);
+            server.send_to(&offer, peer).unwrap();
+            for _ in 1..REQUEST_WAITS.len() {
+                assert_eq!(receive(MessageType::Request).0, first);
+            }
+            let (second, peer) = receive(MessageType::Discover);
+            assert_ne!(second, first);
+            server.send_to(&answer(MessageType::Offer, second, MAC, &[]), peer).unwrap();
+            assert_eq!(receive(MessageType::Request).0, second);
+            server.send_to(&answer(MessageType::Ack, second, MAC, &[]), peer).unwrap();
+        });
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let stop = AtomicBool::new(false);
+        let lease = Client { socket: &socket, mac: MAC, stop: &stop }.obtain(to);
+        server.join().unwrap();
+        assert_eq!(lease.unwrap().address, Ipv4Addr::new(192, 168, 1, 23));
     }
 }
 
@@ -277,10 +346,10 @@ mod client {
 mod tests {
     use super::*;
 
-    const MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x04];
+    pub(super) const MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x04];
 
     /// What a home router answers, put together as one would.
-    fn answer(kind: MessageType, xid: u32, mac: [u8; 6], with: &[DhcpOption]) -> Vec<u8> {
+    pub(super) fn answer(kind: MessageType, xid: u32, mac: [u8; 6], with: &[DhcpOption]) -> Vec<u8> {
         let server = Ipv4Addr::new(192, 168, 1, 1);
         let mut m = Message::new_with_id(xid, Ipv4Addr::UNSPECIFIED, Ipv4Addr::new(192, 168, 1, 23), server, Ipv4Addr::UNSPECIFIED, &mac);
         m.set_opcode(Opcode::BootReply);

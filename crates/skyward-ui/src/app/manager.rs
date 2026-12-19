@@ -29,6 +29,39 @@ pub enum FileLocation {
     Root,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FileSort {
+    #[default]
+    Name,
+    Size,
+    Modified,
+    Type,
+}
+
+impl FileSort {
+    fn apply(self, entries: &mut [FileRow], descending: bool) {
+        let folder = |entry: &FileRow| matches!(entry.kind, FileKind::Folder { .. } | FileKind::Link { folder: true, .. });
+        entries.sort_by_cached_key(|entry| {
+            let order = match self {
+                Self::Name => (0, 0, 0),
+                Self::Size => (if folder(entry) { 0 } else { entry.size }, 0, 0),
+                Self::Modified => (0, entry.modified, 0),
+                Self::Type => (0, 0, match entry.kind {
+                    FileKind::File | FileKind::Link { folder: false, .. } => crate::files::file_type(&entry.name) as u8,
+                    _ => crate::files::FileType::Other as u8,
+                }),
+            };
+            (!folder(entry), order, entry.name.to_lowercase(), entry.name.clone())
+        });
+        if descending {
+            let first_file = entries.partition_point(folder);
+            let (folders, files) = entries.split_at_mut(first_file);
+            folders.reverse();
+            files.reverse();
+        }
+    }
+}
+
 impl FileLocation {
     pub fn root(self) -> &'static str {
         match self { Self::Storage => "/sdcard", Self::Usb => USB_DRIVE, Self::Root => "/" }
@@ -266,7 +299,38 @@ pub(super) fn file_name(path: &str) -> Option<String> {
     std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned())
 }
 
+impl State {
+    pub(crate) fn can_create_folder(&self) -> bool {
+        self.file_location != FileLocation::Usb && self.file_location.available(self) && self.files.entries.is_ok()
+    }
+}
+
 impl App {
+    pub(super) fn order_files(&mut self, sort: FileSort, descending: bool) {
+        if self.state.file_sort != sort || self.state.files_descending != descending {
+            self.state.file_sort = sort;
+            self.state.files_descending = descending;
+            if let Ok(entries) = &mut self.state.files.entries {
+                sort.apply(entries, descending);
+            }
+            self.top_mut().1 = 0.0;
+            self.settle_page();
+        }
+        self.top_mut().2 = Focus::Unset;
+        self.refresh();
+    }
+
+    pub fn folder_created(&mut self, outcome: Result<(), RenameRefused>, now: u64) {
+        match outcome {
+            Ok(()) => {
+                self.back(now);
+                self.say(self.state.lang.among("已创建文件夹", "已建立資料夾", "Folder created"), now);
+            }
+            Err(RenameRefused::Taken) => self.say_taken(now),
+            Err(RenameRefused::Failed(why)) => self.report(&why, now),
+        }
+    }
+
     pub(super) fn browse_files(&mut self, location: FileLocation) -> Vec<Effect> {
         if self.screen() != Screen::FilePlaces {
             return Vec::new();
@@ -369,7 +433,10 @@ impl App {
 
     /// The runtime listed a folder for the file manager at `listed`, in Unix
     /// seconds, or could not: it becomes the folder shown.
-    pub fn set_files(&mut self, folder: String, files: Result<Vec<FileRow>, String>, listed: i64) {
+    pub fn set_files(&mut self, folder: String, mut files: Result<Vec<FileRow>, String>, listed: i64) {
+        if let Ok(entries) = &mut files {
+            self.state.file_sort.apply(entries, self.state.files_descending);
+        }
         self.show_folder(Screen::Files, folder, files, listed);
     }
 
@@ -396,6 +463,7 @@ impl App {
             self.state.clip = None;
         }
         if self.state.file_location == FileLocation::Usb {
+            self.state.file_menu = false;
             self.state.files = Folder::new(USB_DRIVE);
             if let Some(index) = self.stack.iter().rposition(|&(screen, ..)| screen == Screen::Files) {
                 let was = self.screen();
@@ -491,6 +559,74 @@ mod tests {
     use skyward_install::Failure;
 
     #[test]
+    fn the_file_menu_sorts_rows_and_keeps_the_order_after_a_directory_read() {
+        let (fonts, device) = (fonts(), info());
+        let mut app = App::new(Screen::Files, W, H, PPD);
+        let rows = vec![
+            FileRow { size: 8, modified: 20, ..entry("a.bin", FileKind::File) },
+            FileRow { size: 3, modified: 40, ..entry("b.jpg", FileKind::File) },
+            FileRow { size: 5, modified: 30, ..entry("c.zip", FileKind::File) },
+            entry("z", folder(0)),
+        ];
+        app.set_files("/".into(), Ok(rows.clone()), LISTED);
+        let names = |app: &App| app.state.files.entries.as_ref().unwrap().iter().map(|row| row.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&app), ["z", "a.bin", "b.jpg", "c.zip"]);
+        for (sort, expected) in [
+            (FileSort::Size, ["z", "b.jpg", "c.zip", "a.bin"]),
+            (FileSort::Modified, ["z", "a.bin", "c.zip", "b.jpg"]),
+            (FileSort::Type, ["z", "c.zip", "b.jpg", "a.bin"]),
+            (FileSort::Name, ["z", "a.bin", "b.jpg", "c.zip"]),
+        ] {
+            assert!(tap_button(&mut app, &fonts, &device, 0).is_empty());
+            assert!(tap(&mut app, &fonts, &device, Action::SortFiles(sort)).is_empty());
+            assert_eq!(names(&app), expected);
+        }
+        tap_button(&mut app, &fonts, &device, 0);
+        tap(&mut app, &fonts, &device, Action::FileOrder(true));
+        assert_eq!(names(&app), ["z", "c.zip", "b.jpg", "a.bin"]);
+        assert_eq!(tap(&mut app, &fonts, &device, Action::OpenEntry(0)), vec![Effect::ReadDir("/z".into())]);
+        app.set_files("/z".into(), Ok(rows), LISTED);
+        let (_, row_y) = spot(&mut app, &fonts, &device, Action::OpenEntry(0));
+        tap_button(&mut app, &fonts, &device, 0);
+        app.frame(&fonts, &device);
+        assert!(app.touch(Touch::Down(8.0 * PPD, row_y), &fonts, 0).is_empty());
+        assert!(app.touch(Touch::Up, &fonts, 0).is_empty());
+        assert!(app.frame(&fonts, &device).popup.is_none());
+        assert_eq!(tap(&mut app, &fonts, &device, Action::OpenEntry(2)), vec![Effect::OpenMedia {
+            path: "/z/b.jpg".into(), kind: crate::media::Kind::Image,
+        }]);
+    }
+
+    #[test]
+    fn creating_a_folder_uses_the_current_directory_and_keeps_a_refused_name() {
+        let (fonts, device) = (fonts(), info());
+        let mut app = in_sdcard(&fonts, &device);
+        tap_button(&mut app, &fonts, &device, 0);
+        tap(&mut app, &fonts, &device, Action::NewFolder);
+        assert_eq!(app.screen(), Screen::CreateFolder);
+        assert!(app.state.new_name.is_empty());
+        let submit = Action::Type(Cap::Enter);
+        for name in ["", "..", "a/b", "DCIM"] {
+            app.state.new_name = name.into();
+            app.refresh();
+            assert!(tap(&mut app, &fonts, &device, submit).is_empty());
+            assert_eq!(app.screen(), Screen::CreateFolder);
+            assert_eq!(app.state.new_name.as_str(), name);
+        }
+        app.state.new_name = Line::default();
+        app.refresh();
+        type_text(&mut app, &fonts, &device, "test");
+        assert_eq!(tap(&mut app, &fonts, &device, submit), vec![Effect::CreateFolder { parent: "/sdcard".into(), name: "test".into() }]);
+        app.folder_created(Err(RenameRefused::Taken), 0);
+        assert_eq!(app.state.new_name.as_str(), "test");
+        assert_eq!(app.screen(), Screen::CreateFolder);
+        app.folder_created(Ok(()), 0);
+        assert_eq!(app.screen(), Screen::Files);
+        app.set_files("/sdcard".into(), Ok(vec![entry("test", folder(0)), entry("DCIM", folder(2))]), LISTED);
+        assert_eq!(tap(&mut app, &fonts, &device, Action::OpenEntry(1)), vec![Effect::ReadDir("/sdcard/test".into())]);
+    }
+
+    #[test]
     fn the_file_manager_walks_folders_and_back_up_to_the_root() {
         let (f, i) = (fonts(), info());
         let mut app = App::new(Screen::Tools, W, H, PPD);
@@ -504,9 +640,9 @@ mod tests {
         assert_eq!(app.key(Key::Back, 0), vec![Effect::ReadDir("/".into())], "back climbs a folder");
         assert_eq!(app.screen(), Screen::Files);
         app.set_files("/".into(), Ok(vec![entry("vmlinux", FileKind::File), entry("init.rc", FileKind::File)]), LISTED);
-        assert_eq!(tap(&mut app, &f, &i, Action::OpenEntry(1)), vec![Effect::OpenText("/init.rc".into())], "a text file opens to edit");
+        assert_eq!(tap(&mut app, &f, &i, Action::OpenEntry(0)), vec![Effect::OpenText("/init.rc".into())], "a text file opens to edit");
         assert_eq!(app.screen(), Screen::Files);
-        tap(&mut app, &f, &i, Action::OpenEntry(0));
+        tap(&mut app, &f, &i, Action::OpenEntry(1));
         assert_eq!(app.screen(), Screen::FileInfo);
         assert_eq!(app.state.file.as_ref().map(|e| e.name.as_str()), Some("vmlinux"));
         app.key(Key::Back, 0);
@@ -533,6 +669,8 @@ mod tests {
         assert_eq!(app.screen(), Screen::Files);
         assert_eq!(app.set_usb_drive(Some(UsbDrive::Shown)), vec![Effect::ReadDir(USB_DRIVE.into())]);
         app.set_files(format!("{USB_DRIVE}/ROMs"), Ok(vec![entry("rom.zip", FileKind::File)]), LISTED);
+        tap_button(&mut app, &fonts, &device, 2000);
+        assert!(app.frame(&fonts, &device).popup.as_ref().is_some_and(|popup| popup.hits.iter().all(|hit| hit.action != Action::NewFolder)));
         assert!(app.set_usb_drive(None).is_empty());
         assert_eq!(app.state.files.path, USB_DRIVE);
         assert!(app.frame(&fonts, &device).rows.is_none());

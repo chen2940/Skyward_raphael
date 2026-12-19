@@ -230,7 +230,7 @@ fn parts_wipe(
     let retrofit = app.state.raphael_retrofit;
     let raphael = reset_layout(cfg) != wipe::ResetLayout::Generic;
     let data_step = steps.iter().copied().find(|step| *step != Step::Cache);
-    match wipe::parts(steps, &cfg.wipe.logs, reformat) {
+    match wipe::parts(steps, &cfg.wipe.logs, reformat, reset_layout(cfg)) {
         Ok(parts) => {
             app.erase_started(false, asked, parts.steps().into_iter().map(part).collect());
             Eraser::start(move |tell| {
@@ -834,7 +834,7 @@ impl<'a> Pages<'a> {
         // The wipe page offers the cache partition where the phone's table has
         // one; a table that does not read leaves it out, and the page still
         // works.
-        app.state.cache_partition = match wipe::cache() {
+        app.state.cache_partition = match wipe::cache_for_layout(reset_layout(cfg)) {
             Ok(cache) => cache.is_some(),
             Err(e) => {
                 skyward_sys::kmsg(&format!("whether the phone has a cache partition is not known: {e:#}"))?;
@@ -2866,7 +2866,7 @@ impl Pages<'_> {
             }
             Effect::Dismiss => self.done_with_request()?,
             Effect::FactoryReset => self.reset_asked(now)?,
-            Effect::Wipe(chosen) => self.wipe(chosen, true, now)?,
+            Effect::Wipe(chosen) => self.wipe(chosen, false, now)?,
             Effect::PostInstallWipe { data, cache } => {
                 if data || cache {
                     self.wipe(vec![if data { Wipe::All } else { Wipe::Cache }], cache, now)?;
@@ -3127,6 +3127,18 @@ impl Pages<'_> {
                 Err(e) if e.is::<skyward_files::Taken>() => self.app.renamed(Err(RenameRefused::Taken), now),
                 Err(e) => self.app.renamed(Err(RenameRefused::Failed(format!("{e:#}"))), now),
             },
+            Effect::CreateFolder { parent, name } => {
+                let directory = Path::new(&parent);
+                let result = ownership(directory).and_then(|owner| skyward_files::make_named_folder(directory, &name, owner));
+                match result {
+                    Ok(()) => {
+                        self.app.folder_created(Ok(()), now);
+                        list(&mut self.app, parent)?;
+                    }
+                    Err(error) if error.is::<skyward_files::Taken>() => self.app.folder_created(Err(RenameRefused::Taken), now),
+                    Err(error) => self.app.folder_created(Err(RenameRefused::Failed(format!("{error:#}"))), now),
+                }
+            }
             // A partition that will not mount, or is in use, is the
             // page's to report; the recovery carries on.
             Effect::Mount(base) => {

@@ -1,4 +1,4 @@
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", test))]
 use anyhow::Context;
 use anyhow::{Result, ensure};
 use skyward_block::fstab;
@@ -154,19 +154,11 @@ pub(crate) fn allows_physical_filesystem(raphael: bool, name: &str, filesystem: 
 
 #[cfg(any(target_os = "android", test))]
 pub(crate) fn physical_filesystem(name: &str, mut input: impl Read + Seek) -> Result<Option<(&'static str, u64)>> {
-    use skyward_block::probe::{erofs_size_from_superblock, ext4_size_from_superblock, f2fs_size_from_superblock};
     ensure!(!has_lp_geometry(&mut input)?, "physical {name} holds dynamic partition metadata; refusing a direct mount");
     let mut sb = [0; 3072];
     input.seek(SeekFrom::Start(1024))?;
     input.read_exact(&mut sb)?;
-    let primary = sb[..1024].try_into()?;
-    match (ext4_size_from_superblock(primary)?, erofs_size_from_superblock(primary)?, f2fs_size_from_superblock(&sb)?) {
-        (Some(size), None, None) => Ok(Some(("ext4", size))),
-        (None, Some(size), None) => Ok(Some(("erofs", size))),
-        (None, None, Some(size)) => Ok(Some(("f2fs", size))),
-        (None, None, None) => Ok(None),
-        _ => anyhow::bail!("{name} has conflicting filesystem signatures"),
-    }
+    skyward_block::probe::android_filesystem(&sb).with_context(|| format!("probe the filesystem on {name}"))
 }
 
 #[cfg(any(target_os = "android", test))]
@@ -218,11 +210,11 @@ pub(crate) fn raphael_rom_devices() -> Result<([PathBuf; 2], [u64; 2])> {
 }
 
 #[cfg(any(test, target_os = "android"))]
-fn logical_has_rom_filesystem(extents: &[skyward_lp::Extent], backing: &[std::fs::File]) -> Result<bool> {
+pub(crate) fn logical_rom_filesystem(extents: &[skyward_lp::Extent], backing: &[std::fs::File]) -> Result<Option<&'static str>> {
     use skyward_lp::{Extent, SECTOR_SIZE};
     use std::os::unix::fs::FileExt;
 
-    let mut prefix = [0; 1082];
+    let mut prefix = [0; 4096];
     let mut remaining = prefix.as_mut_slice();
     for extent in extents {
         let count = extent.sectors().saturating_mul(SECTOR_SIZE).min(remaining.len() as u64) as usize;
@@ -234,17 +226,20 @@ fn logical_has_rom_filesystem(extents: &[skyward_lp::Extent], backing: &[std::fs
         }
         remaining = rest;
         if remaining.is_empty() {
-            return Ok(prefix[1024..1028] == [0xe2, 0xe1, 0xf5, 0xe0] || prefix[1080..1082] == [0x53, 0xef]);
+            let capacity = extents.iter().try_fold(0u64, |sum, extent| sum.checked_add(extent.sectors()))
+                .and_then(|sectors| sectors.checked_mul(SECTOR_SIZE)).context("Raphael logical partition size overflow")?;
+            return Ok(skyward_block::probe::android_filesystem(prefix[1024..].try_into()?)?
+                .filter(|&(_, bytes)| bytes <= capacity).map(|(filesystem, _)| filesystem));
         }
     }
-    Ok(false)
+    Ok(None)
 }
 
 #[cfg(any(test, target_os = "android"))]
 fn missing_dynamic_filesystem(metadata: &skyward_lp::Metadata, backing: &[std::fs::File]) -> Result<Option<&'static str>> {
     for name in ["system", "vendor"] {
         let Some(partition) = metadata.partition(name) else { return Ok(Some(name)) };
-        if !logical_has_rom_filesystem(&partition.extents, backing)? {
+        if logical_rom_filesystem(&partition.extents, backing)?.is_none() {
             return Ok(Some(name));
         }
     }
@@ -667,18 +662,35 @@ mod tests {
         let mut metadata = skyward_lp::read_from(&system, 0)?;
         metadata.partitions = vec![
             Partition { name: "system".into(), attributes: 0, group: 0, extents: vec![
-                Extent::Zero { sectors: 2 }, Extent::Linear { sectors: 2, device: 1, sector: 32 },
+                Extent::Zero { sectors: 2 }, Extent::Linear { sectors: 1, device: 1, sector: 32 },
+                Extent::Linear { sectors: 29, device: 0, sector: 2048 },
             ] },
             Partition { name: "vendor".into(), attributes: 0, group: 0, extents: vec![
-                Extent::Linear { sectors: 4, device: 1, sector: 48 },
+                Extent::Linear { sectors: 8, device: 1, sector: 48 },
             ] },
         ];
+        system.set_len(2 * 1024 * 1024)?;
         let backing = [system, vendor];
         assert_eq!(missing_dynamic_filesystem(&metadata, &backing)?, Some("system"));
-        backing[1].write_all_at(&[0xe2, 0xe1, 0xf5, 0xe0], 32 * SECTOR_SIZE)?;
+        let mut sb = [0; 512];
+        sb[..4].copy_from_slice(&[0xe2, 0xe1, 0xf5, 0xe0]);
+        sb[0x0c] = 12;
+        sb[0x24..0x28].copy_from_slice(&5u32.to_le_bytes());
+        backing[1].write_all_at(&sb, 32 * SECTOR_SIZE)?;
+        assert_eq!(missing_dynamic_filesystem(&metadata, &backing)?, Some("system"));
+        sb[0x24..0x28].copy_from_slice(&4u32.to_le_bytes());
+        backing[1].write_all_at(&sb, 32 * SECTOR_SIZE)?;
+        assert_eq!(logical_rom_filesystem(&metadata.partitions[0].extents, &backing)?, Some("erofs"));
         assert_eq!(missing_dynamic_filesystem(&metadata, &backing)?, Some("vendor"));
         backing[1].write_all_at(&[0x53, 0xef], 48 * SECTOR_SIZE + 1080)?;
+        backing[1].write_all_at(&4u32.to_le_bytes(), 48 * SECTOR_SIZE + 1028)?;
         assert_eq!(missing_dynamic_filesystem(&metadata, &backing)?, None);
+        sb.fill(0);
+        sb[..4].copy_from_slice(&[0x10, 0x20, 0xf5, 0xf2]);
+        sb[0x10..0x14].copy_from_slice(&12u32.to_le_bytes());
+        sb[0x24..0x2c].copy_from_slice(&4u64.to_le_bytes());
+        backing[1].write_all_at(&sb, 32 * SECTOR_SIZE)?;
+        assert_eq!(logical_rom_filesystem(&metadata.partitions[0].extents, &backing)?, Some("f2fs"));
         Ok(())
     }
 
@@ -698,20 +710,23 @@ mod tests {
         cust.size = 1 << 30;
         metadata.block_devices.push(cust);
         metadata.partitions = [("system", 0), ("vendor", 1)].into_iter().map(|(name, device)| Partition {
-            name: name.into(), attributes: 0, group: 0, extents: vec![Extent::Linear { sectors: 4, device, sector: 2048 }],
+            name: name.into(), attributes: 0, group: 0, extents: vec![Extent::Linear { sectors: 8, device, sector: 2048 }],
         }).collect();
         let [system, vendor] = raphael::LEGACY_CAPACITIES;
         let capacities = [system, vendor, 1 << 30];
         for file in &backing[..2] {
             file.write_all_at(&[0xe2, 0xe1, 0xf5, 0xe0], 2048 * SECTOR_SIZE + 1024)?;
+            file.write_all_at(&[12], 2048 * SECTOR_SIZE + 1024 + 0x0c)?;
+            file.write_all_at(&1u32.to_le_bytes(), 2048 * SECTOR_SIZE + 1024 + 0x24)?;
         }
         raphael::validate_installed(&metadata, &capacities)?;
         assert_eq!(missing_dynamic_filesystem(&metadata, &backing)?, None);
 
-        metadata.partitions[1].extents[0] = Extent::Linear { sectors: 4, device: 2, sector: 2048 };
+        metadata.partitions[1].extents[0] = Extent::Linear { sectors: 8, device: 2, sector: 2048 };
         raphael::validate_installed(&metadata, &capacities)?;
         assert_eq!(missing_dynamic_filesystem(&metadata, &backing)?, Some("vendor"));
         backing[2].write_all_at(&[0x53, 0xef], 2048 * SECTOR_SIZE + 1080)?;
+        backing[2].write_all_at(&4u32.to_le_bytes(), 2048 * SECTOR_SIZE + 1028)?;
         assert_eq!(missing_dynamic_filesystem(&metadata, &backing)?, None);
         Ok(())
     }
@@ -792,7 +807,7 @@ mod tests {
         mixed[1024..1028].copy_from_slice(&[0xe2, 0xe1, 0xf5, 0xe0]);
         mixed[1024 + 0x0c] = 12;
         mixed[1024 + 0x24] = 8;
-        assert!(physical_mount(true, "cust", std::io::Cursor::new(mixed), 1 << 30).unwrap_err().to_string().contains("conflicting"));
+        assert!(format!("{:#}", physical_mount(true, "cust", std::io::Cursor::new(mixed), 1 << 30).unwrap_err()).contains("conflicting"));
         for offset in [4096, 8192] {
             let mut lp = image;
             lp[offset..offset + 4].copy_from_slice(&0x616c_4467u32.to_le_bytes());

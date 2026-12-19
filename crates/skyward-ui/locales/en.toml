@@ -755,10 +755,7 @@ not_wiped = "Not wiped"
 incomplete = "Wipe incomplete"
 keep_power = "Don't power off until it's wiped."
 reset = "Factory reset"
-all = "All data"
 # All that the cache partition holds.
-everything = "Everything"
-stays = "The system and installed updates stay. The phone has to be set up again afterwards."
 note = "Wiping app data or app caches needs the data partition decrypted first. What is wiped can't be brought back."
 
 # Exactly what each choice of the wipe page erases.
@@ -1341,6 +1338,7 @@ wallpaper_failed = "Wallpaper failed"
 media_vol_hint = "Use volume keys for media volume"
 reboot_recovery_first = "Restart into recovery first."
 countdown_done = "Countdown finished"
+countdown_total = "Total duration"
 full_charge_cap = "Full charge capacity"
 backup_pwd_wrong = "Wrong backup password or damaged metadata."
 mounted = "Mounted"

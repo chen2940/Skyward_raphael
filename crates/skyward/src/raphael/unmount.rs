@@ -163,7 +163,7 @@ pub(crate) fn release_empty_install_staging() -> Result<()> {
     let sdcard = Path::new(data::SDCARD);
     let Some(visible) = mount::visible(point)? else { return Ok(()); };
     if visible.device != devnum(crate::standalone::device("userdata")?)?
-        || visible.root != Path::new("/") || visible.read_only || visible.filesystem != "ext4" {
+        || visible.root != Path::new("/") || visible.read_only || !matches!(visible.filesystem.as_str(), "ext4" | "f2fs") {
         return Ok(());
     }
     let alias = mount::visible(sdcard)?;

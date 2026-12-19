@@ -2,8 +2,7 @@
 
 use super::*;
 
-/// What the wipe page erases: everything a factory reset erases, or any of
-/// the parts after it on their own.
+/// Data formatted whole or individual items the wipe pages can clear.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Wipe {
     All,
@@ -26,6 +25,31 @@ pub enum Wipe {
 /// What the wipe page offers, in the order it lists them.
 pub const WIPES: [Wipe; 9] =
     [Wipe::All, Wipe::AppData, Wipe::Media, Wipe::AppCaches, Wipe::SystemCaches, Wipe::Art, Wipe::Logs, Wipe::Updates, Wipe::Cache];
+
+impl State {
+    pub(crate) fn wipe_choices(&self, screen: Screen) -> impl Iterator<Item = Wipe> + '_ {
+        let items: &[Wipe] = match screen {
+            Screen::Wipe => &[Wipe::All, Wipe::AppData, Wipe::Art, Wipe::Cache],
+            Screen::OtherWipe => &[Wipe::Media, Wipe::AppCaches, Wipe::SystemCaches, Wipe::Logs, Wipe::Updates],
+            _ => &[],
+        };
+        items.iter().copied().filter(|&item| item != Wipe::Cache || self.cache_partition)
+    }
+
+    pub(crate) fn wipe_selected(&self, item: Wipe) -> bool {
+        self.wipe[item.index()]
+    }
+}
+
+impl Wipe {
+    pub(super) fn index(self) -> usize {
+        WIPES.iter().position(|&item| item == self).expect("each wipe is listed")
+    }
+}
+
+pub(crate) fn other_wipe_title(lang: Lang) -> &'static str {
+    lang.among("其他清除", "其他清除", "Other wipes")
+}
 
 /// A part of the phone that erasing goes through, in the order it does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -216,12 +240,12 @@ mod tests {
     fn the_wipe_page_erases_everything_or_the_parts_chosen() {
         let (f, i) = (fonts(), info());
         let mut app = opened(Screen::Wipe, &f, &i);
-        let chosen = |app: &App| WIPES.iter().zip(app.state.wipe).filter(|(_, on)| *on).map(|(&w, _)| w).collect::<Vec<_>>();
+        let chosen = |app: &App| app.state.wipe_choices(app.screen()).filter(|&item| app.state.wipe_selected(item)).collect::<Vec<_>>();
         assert!(swipe(&mut app, &f, &i, Confirm::Wipe).is_empty(), "nothing is chosen at first");
-        for part in [Wipe::Updates, Wipe::Logs, Wipe::Art, Wipe::SystemCaches, Wipe::AppCaches, Wipe::Media, Wipe::AppData] {
+        for part in [Wipe::Art, Wipe::AppData] {
             tap(&mut app, &f, &i, Action::WipeItem(part));
         }
-        let parts = vec![Wipe::AppData, Wipe::Media, Wipe::AppCaches, Wipe::SystemCaches, Wipe::Art, Wipe::Logs, Wipe::Updates];
+        let parts = vec![Wipe::AppData, Wipe::Art];
         assert_eq!(chosen(&app), parts, "every part the page lists can be chosen with the others");
         assert_eq!(swipe(&mut app, &f, &i, Confirm::Wipe), vec![Effect::Wipe(parts)], "in the order listed");
         tap(&mut app, &f, &i, Action::WipeItem(Wipe::All));
@@ -245,8 +269,42 @@ mod tests {
         app.refresh();
         assert!(offered(&mut app));
         tap(&mut app, &f, &i, Action::WipeItem(Wipe::Cache));
-        tap(&mut app, &f, &i, Action::WipeItem(Wipe::Media));
-        assert_eq!(swipe(&mut app, &f, &i, Confirm::Wipe), vec![Effect::Wipe(vec![Wipe::Media, Wipe::Cache])], "in the order listed");
+        tap(&mut app, &f, &i, Action::WipeItem(Wipe::Art));
+        assert_eq!(swipe(&mut app, &f, &i, Confirm::Wipe), vec![Effect::Wipe(vec![Wipe::Art, Wipe::Cache])], "in the order listed");
+    }
+
+    #[test]
+    fn other_wipe_confirms_only_its_own_items_or_one_supported_partition() {
+        let (fonts, info) = (fonts(), info());
+        let mut app = opened(Screen::Wipe, &fonts, &info);
+        tap(&mut app, &fonts, &info, Action::WipeItem(Wipe::All));
+        assert_eq!(tap(&mut app, &fonts, &info, Action::Open(Screen::OtherWipe)), [Effect::ReadFilesystems]);
+        tap(&mut app, &fonts, &info, Action::WipeItem(Wipe::Logs));
+        assert_eq!(swipe(&mut app, &fonts, &info, Confirm::Wipe), [Effect::Wipe(vec![Wipe::Logs])]);
+
+        let partition = |name: &str, inspect_only| FsRow {
+            name: name.into(), mount_point: format!("/{name}"), filesystem: Some("f2fs".into()),
+            size: 1 << 30, others: vec!["ext4".into()], inspect_only,
+        };
+        app.set_filesystems(Ok(vec![
+            partition("metadata", false), partition("vendor", false),
+            partition("system_ext", true), partition("product", false),
+        ]));
+        let listed: Vec<_> = app.frame(&fonts, &info).hits.iter().filter_map(|hit| {
+            if let Action::OpenFilesystem(index) = hit.action { Some(index) } else { None }
+        }).collect();
+        assert_eq!(listed, [3]);
+        tap(&mut app, &fonts, &info, Action::OpenFilesystem(3));
+        assert_eq!(app.screen(), Screen::WipePartition);
+        assert!(app.confirmed(Confirm::Filesystem, 0).is_empty());
+        tap(&mut app, &fonts, &info, Action::ChooseFs(FsChoice::Remake(0)));
+        assert_eq!(swipe(&mut app, &fonts, &info, Confirm::Filesystem), [
+            Effect::Filesystem { name: "product".into(), action: FsAction::Remake("ext4".into()) },
+        ]);
+        tap_back(&mut app, &fonts, &info, 0);
+        tap_back(&mut app, &fonts, &info, 0);
+        assert_eq!(app.screen(), Screen::Wipe);
+        assert!(app.confirmed(Confirm::Wipe, 0).is_empty());
     }
 
     #[test]

@@ -4,7 +4,7 @@
 
 这是 [Skyward Recovery](https://github.com/kirklin/skyward) 的 Redmi K20 Pro（`raphael`）适配版。Skyward 使用 Rust 编写。**同一个镜像**自动识别原厂静态分区和 retrofit 动态分区，安装或更新 Recovery 不需要转换分区布局。
 
-**[前往 GitHub Releases 下载](https://github.com/chen2940/Skyward_rapheal/releases)** · [使用指南](docs/raphael.md) · [构建与发布](docs/build.md)
+**[前往 GitHub Releases 下载](https://github.com/chen2940/Skyward_raphael/releases)** · [使用指南](docs/raphael.md) · [构建与发布](docs/build.md)
 
 ![Skyward Recovery](assets/hero.jpg)
 
@@ -27,6 +27,7 @@
 - 支持内部存储 / OTG 安装 ROM、脚本 ZIP、镜像及 ADB Sideload，可在 **设置 → 安全 → 安装设置** 中按需调整校验与低电量安装选项。
 - 支持分区挂载、按布局提供的分区工具、WLAN、Recovery 在线更新及可选 AERA 插件（**设置 → 安全 → AERA 插件**）。
 - 支持切换已配置的系统引导，以及统一的 Magisk / KernelSU（含 Next、SukiSU）Root 管理（模块管理、引导探测及带回读校验的 Magisk Boot 修补与回滚）。
+- 文件管理支持排序和新建文件夹，局域网传输支持手机浏览器。时钟包含秒表、倒计时和全局完成提醒。操作路径见[使用指南](docs/raphael.md)。
 
 解密和刷机兼容性因 ROM 及分区布局而异。布局转换、扩容和恢复容量是独立操作，可能清除 Data 或导致系统无法启动；操作前请将备份保存到电脑或 U 盘。
 

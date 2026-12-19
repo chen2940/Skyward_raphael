@@ -21,12 +21,19 @@ cargo test --locked --workspace
 
 export SKYWARD_RAPHAEL_BUILD=test999
 bash scripts/build-raphael-release.sh /path/to/skyward_raphael_bases.img target/raphael-test999
-bash scripts/package-raphael-dynamic.sh target/raphael-test999
 ```
 
-`test999` 仅为命令示例，不表示可用编号；构建编号需高于当前已分配的正式版本号，且输出目录在构建前必须不存在。成功后，目录内包含 `recovery.img`、镜像校验文件和包含单个镜像的 ZIP。正式包使用 `r<正整数>`，由对应的发布标签触发构建。
+`test999` 仅为命令示例。测试编号需高于当前正式构建号，且输出目录在构建前必须不存在。脚本一次生成 `recovery.img`、仅含该镜像的 `skyward-raphael-test<编号>.zip`，以及对应的 `SHA256SUMS` 和 `SHA256SUMS.release`。正式包由 `r<正整数>` 发布标签触发构建，ZIP 命名为 `skyward-raphael-r<版本号>-b<构建号>.zip`。
 
-`test999` is a placeholder. Choose an unused build number above the current release build and a new output directory. The output includes `recovery.img`, its checksum, and a ZIP containing the image. For a release, use the tagged CI build and follow the OTA policy.
+`test999` is a placeholder. Choose an unused build number above the current release build and a new output directory. The script writes `recovery.img`, a `skyward-raphael-test<number>.zip` containing that image, and their checksums in `SHA256SUMS` and `SHA256SUMS.release`. Release tags produce `skyward-raphael-r<revision>-b<build>.zip`.
+
+本地构建和 CI 统一调用 `scripts/build-raphael-release.sh`。脚本会校验固定底包、构建 ARM64 程序、校验镜像内容及 OTA 文件，并生成 ZIP。本地成品可在输出目录用以下命令验证。
+
+Local builds and CI both use `scripts/build-raphael-release.sh`. It checks the pinned base, builds the ARM64 runtime, validates the image and OTA files, and creates the ZIP. Run the following from the output directory to verify both artifacts.
+
+```bash
+sha256sum --strict -c SHA256SUMS -c SHA256SUMS.release
+```
 
 ## 重建内核与底包 / Rebuild the kernel and base
 

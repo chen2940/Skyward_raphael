@@ -10,7 +10,6 @@ use skyward_block::erase;
 use skyward_block::fsck::{self, Fixed};
 use skyward_block::fstab::{self, Entry};
 use skyward_block::{mount, probe};
-use skyward_crypto::data;
 use std::os::fd::RawFd;
 use std::path::{Path, PathBuf};
 
@@ -222,10 +221,13 @@ fn reach<T>(part: &Part, raphael: bool, work: impl FnOnce(&Path) -> Result<T>) -
         Part::RaphaelFormat { .. } => anyhow::bail!("only formatting is available for this partition"),
         Part::Data => {
             crate::wipe::release_data_for_work(raphael)?;
-            let reached = crate::decrypt::with_data_keys(data::reach_unmounted).map_err(anyhow::Error::msg)?;
+            let reached = crate::decrypt::reach_unmounted(raphael).map_err(anyhow::Error::msg)?;
             let done = work(&reached.device);
-            reached.close()?;
-            done
+            match (done, reached.close()) {
+                (result, Ok(())) => result,
+                (Ok(_), Err(error)) => Err(error).context("release the Data mapping after repair"),
+                (Err(error), Err(cleanup)) => Err(error.context(format!("releasing the Data mapping also failed: {cleanup:#}"))),
+            }
         }
         Part::Entry(entry) => {
             let at = Path::new(&entry.mount_point);

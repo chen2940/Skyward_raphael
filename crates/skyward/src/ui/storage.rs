@@ -51,7 +51,10 @@ pub(super) fn list(app: &mut App, folder: String) -> Result<()> {
 /// Read a folder of `place` to choose a file to install in, as it is now;
 /// `folder` is its path from the place's top.
 pub(super) fn list_place(app: &mut App, place: Place, folder: String) -> Result<()> {
-    let files = read_folder(&in_place(place, &folder)).map_err(|e| format!("{e:#}"));
+    let files = read_folder(&in_place(place, &folder)).map(|mut rows| {
+        rows.sort_by_key(|r| (!matches!(r.kind, FileKind::Folder { .. } | FileKind::Link { folder: true, .. }), r.name.to_lowercase()));
+        rows
+    }).map_err(|e| format!("{e:#}"));
     app.set_place(place, folder, files, unix_now()?);
     Ok(())
 }
@@ -304,7 +307,7 @@ pub(super) fn ownership(into: &Path) -> Result<Ownership> {
 }
 
 /// What the file manager lists for a folder.
-pub(super) fn read_folder(path: &Path) -> Result<Vec<FileRow>> {
+fn read_folder(path: &Path) -> Result<Vec<FileRow>> {
     let gone = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
     let mut rows = Vec::new();
     for entry in fs::read_dir(path).with_context(|| format!("read {}", path.display()))? {
@@ -340,7 +343,6 @@ pub(super) fn read_folder(path: &Path) -> Result<Vec<FileRow>> {
         let name = full.file_name().with_context(|| format!("{} has no name", full.display()))?.to_string_lossy().into_owned();
         rows.push(FileRow { name, kind, size: meta.len(), modified: meta.mtime(), mode: meta.mode(), uid: meta.uid(), gid: meta.gid() });
     }
-    rows.sort_by_key(|r| (!matches!(r.kind, FileKind::Folder { .. } | FileKind::Link { folder: true, .. }), r.name.to_lowercase()));
     Ok(rows)
 }
 
@@ -370,6 +372,12 @@ pub(super) fn read_filesystems(cfg: &DeviceConfig) -> Result<Vec<FsRow>> {
             _ => probe::filesystem(Path::new(&device))?,
         };
         let others = match (name, &filesystem) {
+            (DATA_PARTITION, held) if cfg.raphael_image() => {
+                let layout = if cfg.raphael_retrofit { crate::wipe::ResetLayout::RaphaelDynamic }
+                    else { crate::wipe::ResetLayout::RaphaelStandard };
+                crate::wipe::raphael_data_formats(layout, &entries)?.into_iter()
+                    .filter(|filesystem| held.as_ref() != Some(filesystem)).collect()
+            }
             ("metadata", _) if cfg.raphael_image() => listed.into_iter().filter(|fs| fs == "ext4").collect(),
             ("metadata", _) => Vec::new(),
             ("cache", _) if cfg.raphael_image() => listed,

@@ -212,6 +212,15 @@ mod android {
             f2fs.options = ["nosuid", "nodev", "noatime"].map(str::to_owned).to_vec();
             entries.push(f2fs);
         }
+        if !entries.iter().any(|entry| entry.filesystem == "ext4")
+            && let Some(f2fs) = entries.iter().find(|entry| entry.filesystem == "f2fs")
+        {
+            entries.push(skyward_block::fstab::Entry {
+                device: f2fs.device.clone(), mount_point: f2fs.mount_point.clone(),
+                filesystem: "ext4".into(), options: vec!["nosuid".into(), "nodev".into()],
+                extras: vec!["formattable".into()],
+            });
+        }
         Ok(entries)
     }
 
@@ -288,15 +297,24 @@ mod android {
 
     pub fn filesystem_rows() -> Result<Vec<skyward_ui::app::FsRow>> {
         let layout = layout()?;
+        if !ROM_MOUNT_POINTS.iter().any(|(name, _)| layout.metadata.partition(name).is_some_and(|part| !part.extents.is_empty())) {
+            return Ok(Vec::new());
+        }
+        let backing = installed_backings(&layout.metadata)?.into_iter()
+            .map(|(path, _)| File::open(path)).collect::<std::io::Result<Vec<_>>>()?;
         let mut rows = Vec::new();
         for (name, point) in ROM_MOUNT_POINTS {
             let Some(partition) = layout.metadata.partition(name).filter(|part| !part.extents.is_empty()) else { continue };
             let filesystem = match mount::visible(Path::new(point))? {
                 Some(visible) if visible.read_only && visible.root == Path::new("/")
                     && dm::status(&mapping(name))? == Some(visible.device) => Some(visible.filesystem),
-                _ => None,
+                _ => crate::standalone::logical_rom_filesystem(&partition.extents, &backing).unwrap_or_else(|error| {
+                    let _ = skyward_sys::kmsg(&format!("could not identify logical {name}: {error:#}"));
+                    None
+                }).map(str::to_owned),
             };
-            let wipe = crate::raphael_parts::logical_wipe(name) && partition.extents.iter().all(|e| matches!(e, Extent::Linear { .. }));
+            let wipe = layout.metadata.damaged.is_empty() && crate::raphael_parts::logical_wipe(name)
+                && partition.extents.iter().all(|e| matches!(e, Extent::Linear { .. }));
             rows.push(skyward_ui::app::FsRow {
                 name: name.into(), mount_point: point.into(), filesystem, size: partition.bytes(),
                 others: if wipe { vec!["ext4".into()] } else { Vec::new() }, inspect_only: !wipe,
@@ -552,7 +570,7 @@ mod android {
             }).collect::<Vec<_>>();
             let device = mounts.map_read_only(format!("skyward-install-{name}"), &targets)?;
             let Some((filesystem, bytes)) = crate::standalone::physical_filesystem(name, File::open(&device)?)? else { continue };
-            if !matches!(filesystem, "ext4" | "erofs") || bytes > size_bytes(&device)? { continue; }
+            if bytes > size_bytes(&device)? { continue; }
             mounts.entries.push(skyward_install::RaphaelInstallMount { point, device, filesystem: filesystem.into() });
         }
         Ok(mounts)
@@ -651,9 +669,10 @@ mod android {
             dm::remove(&dm_name)?;
         }
         let mapped = dm::create(&dm_name, &targets, true)?;
-        let result = mount::mount(&mapped, point, "ext4", &["ro".into(), "noload".into(), "nodev".into(), "nosuid".into()])
-            .or_else(|ext4| mount::mount(&mapped, point, "erofs", &["ro".into(), "nodev".into(), "nosuid".into()])
-                .with_context(|| format!("ext4 mount also failed: {ext4:#}")));
+        let result = (|| {
+            let (filesystem, options) = crate::standalone::physical_mount(true, name, File::open(&mapped)?, part.bytes())?;
+            mount::mount(&mapped, point, filesystem, &options.iter().map(|&option| option.into()).collect::<Vec<_>>())
+        })();
         if result.is_err() {
             match dm::remove(&dm_name) {
                 Ok(()) => result,

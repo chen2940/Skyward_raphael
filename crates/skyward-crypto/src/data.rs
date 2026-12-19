@@ -46,16 +46,32 @@ fn storage_key(service: &KeyMint, entry: &Entry, encryption: &Encryption, metada
     let Ok(relative) = directory.strip_prefix(metadata) else {
         return hardware_key(service, &directory, encryption.wrapped);
     };
-    if mount::is_mount_point(metadata)? {
+    let declared = skyward_block::fstab::read("/metadata")?;
+    let first = metadata_entries(&declared, metadata_fallback).iter()
+        .find(|entry| metadata_filesystem(entry, &entry.filesystem)).context("the phone's table does not describe a supported /metadata partition")?;
+    let device = PathBuf::from(skyward_block::fstab::device(first)?);
+    let number = skyward_block::devnum(&device)?;
+    let shown = mount::visible(metadata)?;
+    let filesystem = match &shown {
+        Some(visible) => {
+            anyhow::ensure!(visible.device == number && visible.root == Path::new("/"), "unexpected mount at /metadata");
+            visible.filesystem.clone()
+        }
+        None => skyward_block::probe::filesystem(&device)?.context("no filesystem found on /metadata")?,
+    };
+    let entry = metadata_entry(&declared, metadata_fallback, &filesystem)?;
+    anyhow::ensure!(skyward_block::devnum(skyward_block::fstab::device(entry)?)? == number,
+        "metadata fstab alternatives refer to different devices");
+    if shown.is_some() {
         return hardware_key(service, &directory, encryption.wrapped);
     }
-    let declared = skyward_block::fstab::read("/metadata")?;
-    let entry = metadata_entry(&declared, metadata_fallback)?;
-    let device = skyward_block::fstab::device(entry)?;
     let temporary = Path::new("/skyward/run/data-key-metadata");
     std::fs::create_dir_all(temporary)?;
-    mount::mount(Path::new(&device), temporary, "ext4", &[
-        "ro".into(), "noload".into(), "nosuid".into(), "nodev".into(), "noexec".into(),
+    anyhow::ensure!(temporary.canonicalize()? == temporary && mount::visible(temporary)?.is_none(),
+        "the temporary metadata mount point is already in use");
+    mount::mount(&device, temporary, &filesystem, &[
+        "ro".into(), if filesystem == "f2fs" { "norecovery" } else { "noload" }.into(),
+        "nosuid".into(), "nodev".into(), "noexec".into(),
     ])?;
     let result = hardware_key(service, &temporary.join(relative), encryption.wrapped);
     match mount::umount(temporary) {
@@ -64,10 +80,17 @@ fn storage_key(service: &KeyMint, entry: &Entry, encryption: &Encryption, metada
     }
 }
 
-fn metadata_entry<'a>(declared: &'a [Entry], fallback: Option<&'a Entry>) -> Result<&'a Entry> {
-    let ext4 = |entry: &&Entry| entry.filesystem == "ext4" && entry.mount_point == "/metadata";
-    let entry = if declared.is_empty() { fallback.filter(ext4) } else { declared.iter().find(ext4) };
-    entry.context("the phone's table does not describe an ext4 /metadata partition")
+fn metadata_entries<'a>(declared: &'a [Entry], fallback: Option<&'a Entry>) -> &'a [Entry] {
+    if declared.is_empty() { fallback.map_or(&[], std::slice::from_ref) } else { declared }
+}
+
+fn metadata_filesystem(entry: &Entry, filesystem: &str) -> bool {
+    matches!(filesystem, "ext4" | "f2fs") && entry.filesystem == filesystem && entry.mount_point == "/metadata"
+}
+
+fn metadata_entry<'a>(declared: &'a [Entry], fallback: Option<&'a Entry>, filesystem: &str) -> Result<&'a Entry> {
+    metadata_entries(declared, fallback).iter().find(|entry| metadata_filesystem(entry, filesystem))
+        .with_context(|| format!("the phone's table does not describe {filesystem} /metadata"))
 }
 
 /// The key a directory holds, in the form the storage hardware takes for
@@ -127,6 +150,7 @@ pub struct Opened {
 /// of each user's own files stay encrypted until that user's key is let in
 /// as well. A partition that does not mount leaves no device behind.
 fn open(keys: Option<&KeyMint>, entries: &[Entry], metadata_fallback: Option<&Entry>, raphael: bool) -> Result<Opened> {
+    anyhow::ensure!(mount::visible(Path::new(SDCARD))?.is_none(), "another mount occupies {SDCARD}");
     let reached = reach(keys, entries, metadata_fallback)?;
     let mounted = (|| -> Result<(Option<Checked>, String)> {
         let holds = skyward_block::probe::filesystem(&reached.device)?;
@@ -197,8 +221,12 @@ fn reach(keys: Option<&KeyMint>, entries: &[Entry], metadata_fallback: Option<&E
 /// repaired. The partition is to be closed, and what this gives is to be
 /// closed again once done with.
 pub fn reach_unmounted(keys: Option<&KeyMint>) -> Result<Reached> {
+    reach_unmounted_with_metadata_fallback(keys, None)
+}
+
+pub fn reach_unmounted_with_metadata_fallback(keys: Option<&KeyMint>, metadata_fallback: Option<&Entry>) -> Result<Reached> {
     anyhow::ensure!(!mount::is_mount_point(Path::new(MOUNT))? && dm::status(MAPPED)?.is_none(), "the data partition is open");
-    reach(keys, &table()?, None)
+    reach(keys, &table()?, metadata_fallback)
 }
 
 /// Show the owner's shared storage at /sdcard; shown already, it stays.
@@ -343,18 +371,30 @@ pub fn open_with_metadata_fallback(
         true => None,
         false => Some(open(keys, &entries, metadata_fallback, raphael)?),
     };
+    let opened = finish_open(keys, &entries, raphael_retrofit);
+    match opened {
+        Ok(closed) => Ok(Opening { mounted, closed }),
+        Err(error) if mounted.is_some() => match close() {
+            Ok(()) => Err(error),
+            Err(cleanup) => Err(error.context(format!("could not close userdata after opening failed: {cleanup:#}"))),
+        },
+        Err(error) => Err(error),
+    }
+}
+
+fn finish_open(keys: Option<&KeyMint>, entries: &[Entry], raphael_retrofit: bool) -> Result<Vec<Closed>> {
     // A phone whose table has no file of the partition encrypted reads
     // every name and every file as it is: there is no key to let in, and
     // nobody's own files stay closed. The owner's shared storage shows
     // once the system has made it. Plain Raphael retrofit userdata can
     // share files before the first Android start as well.
-    if !encryption::files(&entries) {
-        if raphael_retrofit && encryption::plain_data(&entries)? {
-            prepare_raphael_storage(&entries, false)?;
+    if !encryption::files(entries) {
+        if raphael_retrofit && encryption::plain_data(entries)? {
+            prepare_raphael_storage(entries, false)?;
         } else if Path::new(SHARED_STORAGE).join(OWNER.to_string()).is_dir() {
             show_owner_storage()?;
         }
-        return Ok(Opening { mounted, closed: Vec::new() });
+        return Ok(Vec::new());
     }
     let service = key_service(keys)?;
     open_shared(service)?;
@@ -372,7 +412,7 @@ pub fn open_with_metadata_fallback(
             Some(lock) => closed.push(Closed { user, lock: lock.kind, protector: protector.fingerprint(), made_up: made_up(user, &protector.id), why: None }),
         }
     }
-    Ok(Opening { mounted, closed: open_made_up(service, closed, &owner) })
+    Ok(open_made_up(service, closed, &owner))
 }
 
 /// Open the own files of `user` with what they typed at their screen lock
@@ -727,11 +767,13 @@ mod tests {
 /dev/block/by-name/metadata /metadata f2fs rw wait
 /dev/block/by-name/userdata /data ext4 rw wait
 ");
-        assert_eq!(metadata_entry(&[], Some(&table[0])).unwrap(), &table[0]);
-        assert_eq!(metadata_entry(&table[1..2], Some(&table[0])).unwrap(), &table[1]);
-        assert!(metadata_entry(&table[2..3], Some(&table[0])).is_err());
-        assert!(metadata_entry(&[], Some(&table[3])).is_err());
-        assert!(metadata_entry(&[], None).is_err());
+        assert_eq!(metadata_entry(&[], Some(&table[0]), "ext4").unwrap(), &table[0]);
+        assert_eq!(metadata_entry(&table[1..2], Some(&table[0]), "ext4").unwrap(), &table[1]);
+        assert!(metadata_entry(&table[2..3], Some(&table[0]), "ext4").is_err());
+        assert!(metadata_entry(&[], Some(&table[3]), "ext4").is_err());
+        assert!(metadata_entry(&[], None, "ext4").is_err());
+        let f2fs = skyward_block::fstab::entries("/dev/metadata /metadata f2fs ro wait");
+        assert_eq!(metadata_entry(&f2fs, Some(&table[0]), "f2fs").unwrap(), &f2fs[0]);
     }
 
     #[test]

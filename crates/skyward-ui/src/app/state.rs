@@ -167,6 +167,9 @@ pub struct State {
     /// The folder the file manager shows.
     pub files: Folder,
     pub file_location: FileLocation,
+    pub file_sort: FileSort,
+    pub files_descending: bool,
+    pub file_menu: bool,
     pub(crate) auto_patch_menu: bool,
     /// The folder of internal storage a file to install is chosen in, its
     /// path from the top of the storage.
@@ -329,6 +332,9 @@ impl Default for State {
             held: None,
             files: Folder::new("/"),
             file_location: FileLocation::Root,
+            file_sort: FileSort::Name,
+            files_descending: false,
+            file_menu: false,
             auto_patch_menu: false,
             storage: Folder::new(""),
             usb_drive: None,

@@ -19,8 +19,8 @@ hex = { workspace = true }
 sha2 = "0.10.9"
 skyward-bootimg = { path = "../skyward-bootimg" }
 skyward-config = { path = "../skyward-config" }
-tempfile = "3.27.0"
 toml = { workspace = true }
 
 [dev-dependencies]
 serde_json = "1.0.145"
+tempfile = "3.27.0"

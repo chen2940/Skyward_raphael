@@ -43,6 +43,21 @@ impl App {
         }
         self.stir(now);
         let t = self.theme();
+        if self.state.clock_tools.completed_countdown.is_some() {
+            let button = pages::countdown_done_button(&t);
+            let pressed = matches!(self.drag, Drag::CountdownDone);
+            match ev {
+                Touch::Down(x, y) if button.contains(x, y) => self.drag = Drag::CountdownDone,
+                Touch::Move(x, y) if pressed && !button.contains(x, y) => self.drag = Drag::Idle,
+                Touch::Up if pressed => self.dismiss_countdown(),
+                Touch::Up => return self.aera_browser_touch(ev, &t).unwrap_or_default(),
+                _ => {}
+            }
+            if pressed != matches!(self.drag, Drag::CountdownDone) {
+                self.redraw();
+            }
+            return Vec::new();
+        }
         if let Some(effects) = self.aera_browser_touch(ev, &t) { return effects; }
         let m = t.m;
         let (slop, edge) = (m.dp(8.0), m.dp(20.0));
@@ -179,7 +194,7 @@ impl App {
                             self.dirty = true;
                             Drag::Edge { start: x0, from_left, armed: false, x, cy: y0 - m.dp(CUE_LIFT_DP) }
                         }
-                        _ if dy.abs() > slop && self.state.auto_patch_menu => Drag::Idle,
+                        _ if dy.abs() > slop && (self.state.file_menu || self.state.auto_patch_menu) => Drag::Idle,
                         _ if dy.abs() > slop => {
                             let history = self.frame.as_ref().and_then(|fr| fr.scrollback).filter(|(r, _)| r.contains(x0, y0 + scroll));
                             if let Some((_, pitch)) = history {
@@ -248,7 +263,7 @@ impl App {
                 Drag::Waking => self.drag = Drag::Waking,
                 Drag::Movie(_) | Drag::AudioSeek => self.drag = Drag::Idle,
                 Drag::Held => self.drag = Drag::Held,
-                Drag::Idle => {}
+                Drag::Idle | Drag::CountdownDone => {}
             },
             Touch::Up => match std::mem::replace(&mut self.drag, Drag::Idle) {
                 Drag::Press { action: Some(a), .. } => {
@@ -461,6 +476,15 @@ impl App {
     /// What a button that went down `at` does on its own, `now`: a key
     /// held is timed from when it went down, the screen goes off from now.
     fn key_down(&mut self, key: Key, at: u64, now: u64) -> Vec<Effect> {
+        if self.state.clock_tools.completed_countdown.is_some() && !self.charge_shown()
+            && (key != Key::Power || self.keys)
+        {
+            self.button = Some((key, Press::Spent));
+            if matches!(key, Key::Back | Key::Power) {
+                self.dismiss_countdown();
+            }
+            return Vec::new();
+        }
         match key {
             Key::Back => {
                 self.button = Some((key, Press::Spent));

@@ -95,8 +95,8 @@ mod tests {
             newer,
             build: Some(Build {
                 name: "skyward-raphael-r8-b234.zip".into(),
-                url: "https://api.github.com/repos/chen2940/Skyward_rapheal/releases/assets/42".into(),
-                link: "https://github.com/chen2940/Skyward_rapheal/releases/download/v0.6.1.raphael.r8/skyward-raphael-r8-b234.zip".into(),
+                url: "https://api.github.com/repos/chen2940/Skyward_raphael/releases/assets/42".into(),
+                link: "https://github.com/chen2940/Skyward_raphael/releases/download/v0.6.1.raphael.r8/skyward-raphael-r8-b234.zip".into(),
                 size: 42_739_608,
                 sha256: "62b66f7d13a0eb6c9af3359b5ec6f9c223fd9a86b1f8abab3e9d2646cb2ce534".into(),
             }),

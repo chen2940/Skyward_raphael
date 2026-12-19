@@ -67,6 +67,10 @@ pub enum Icon {
     Battery,
     /// Two phones, the one behind showing round the one in front.
     Systems,
+    /// A check mark indicating a valid state.
+    Check,
+    /// A question mark indicating a state that needs attention.
+    Question,
 }
 
 /// The stock icons' box: every outline here is laid out in it.
@@ -360,6 +364,13 @@ const SYSTEMS: &[Part] = &[
     cut(Shape::Line("M14.4,20.2H18", 1.3)),
 ];
 
+const CHECK: &[Part] = &[add(Shape::Line("M6.5,14.2L11.5,19.2L21.5,8.8", 2.8))];
+
+const QUESTION: &[Part] = &[
+    add(Shape::Line("M9.4,10.6C9.8,7.9 11.6,6.2 14.3,6.2C17.4,6.2 19.3,8.1 19.3,10.6C19.3,13 17.8,14.1 16.1,15.1C14.8,15.9 14.3,16.6 14.3,17", 2.2)),
+    add(Shape::Fill("M13.1,21.3A1.3,1.3 0 1 1 15.7,21.3A1.3,1.3 0 1 1 13.1,21.3Z")),
+];
+
 /// What `icon`'s glyph is drawn from, and at what share of its size.
 fn outline(icon: Icon) -> (&'static [Part], f32) {
     match icon {
@@ -387,6 +398,8 @@ fn outline(icon: Icon) -> (&'static [Part], f32) {
         Icon::Wlan => (WLAN, 1.0),
         Icon::Battery => (BATTERY, 1.0),
         Icon::Systems => (SYSTEMS, 1.0),
+        Icon::Check => (CHECK, 1.0),
+        Icon::Question => (QUESTION, 1.0),
     }
 }
 
@@ -516,7 +529,7 @@ fn path(d: &str) -> tiny_skia::Path {
 mod tests {
     use super::*;
 
-    const ALL: [Icon; 24] = [
+    const ALL: [Icon; 26] = [
         Icon::Install,
         Icon::Backup,
         Icon::Restore,
@@ -541,6 +554,8 @@ mod tests {
         Icon::Wlan,
         Icon::Battery,
         Icon::Systems,
+        Icon::Check,
+        Icon::Question,
     ];
 
     /// Pixels a unit of the box takes in these tests.

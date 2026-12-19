@@ -4,7 +4,7 @@ use anyhow::{bail, ensure, Context, Result};
 use serde::Deserialize;
 use std::num::NonZeroU64;
 
-pub const RAPHAEL_LATEST: &str = "https://api.github.com/repos/chen2940/Skyward_rapheal/releases/latest";
+pub const RAPHAEL_LATEST: &str = "https://api.github.com/repos/chen2940/Skyward_raphael/releases/latest";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Unanswered {
@@ -13,7 +13,7 @@ pub enum Unanswered {
     Failed(String),
 }
 
-const RAPHAEL_ASSET_API: &str = "https://api.github.com/repos/chen2940/Skyward_rapheal/releases/assets/";
+const RAPHAEL_ASSET_API: &str = "https://api.github.com/repos/chen2940/Skyward_raphael/releases/assets/";
 
 /// The version of GitHub's API the answer is read as.
 const API_VERSION: &str = "2022-11-28";
@@ -113,7 +113,7 @@ fn newest_raphael(answer: &str, installed: NonZeroU64) -> Result<Newest> {
     ensure!(a.size > 0 && a.size <= 65 * 1024 * 1024, "invalid Raphael OTA download size");
     ensure!(a.url.strip_prefix(RAPHAEL_ASSET_API).is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())),
         "invalid Raphael OTA asset API URL");
-    ensure!(a.browser_download_url == format!("https://github.com/chen2940/Skyward_rapheal/releases/download/{tag}/{}", a.name),
+    ensure!(a.browser_download_url == format!("https://github.com/chen2940/Skyward_raphael/releases/download/{tag}/{}", a.name),
         "invalid Raphael OTA download URL");
     Ok(Newest { version: format!("R{revision}"), newer: published > installed, build: Some(asset_build(a)?) })
 }
@@ -180,8 +180,9 @@ mod tests {
         use serde_json::json;
         let tag = "v0.6.1.raphael.r8";
         let asset = |name: &str| json!({"name": name, "size": 100,
-            "url": format!("{RAPHAEL_ASSET_API}42"), "digest": format!("sha256:{}", "a".repeat(64)),
-            "browser_download_url": format!("https://github.com/chen2940/Skyward_rapheal/releases/download/{tag}/{name}")});
+            "url": "https://api.github.com/repos/chen2940/Skyward_raphael/releases/assets/42",
+            "digest": format!("sha256:{}", "a".repeat(64)),
+            "browser_download_url": format!("https://github.com/chen2940/Skyward_raphael/releases/download/{tag}/{name}")});
         let legacy = asset("skyward-v0.6.1.raphael.r8-raphael-dual-ota-b999.zip");
         let good = asset("skyward-raphael-r8-b234.zip");
         let answer = json!({"tag_name": tag, "assets": [legacy, good]}).to_string();
@@ -194,6 +195,10 @@ mod tests {
         assert!(newest_raphael(&answer, NonZeroU64::MIN).unwrap().build.is_none());
         let duplicate = json!({"tag_name": tag, "assets": [good, asset("skyward-raphael-r8-b235.zip")]}).to_string();
         assert!(newest_raphael(&duplicate, NonZeroU64::MIN).is_err());
+        let mut foreign = good;
+        foreign["url"] = "https://api.github.com/repos/else/Skyward_raphael/releases/assets/42".into();
+        let answer = json!({"tag_name": tag, "assets": [foreign]}).to_string();
+        assert_eq!(newest_raphael(&answer, NonZeroU64::MIN).unwrap_err().to_string(), "invalid Raphael OTA asset API URL");
     }
 
     /// A server on this computer that answers one request with `answer`,
@@ -201,7 +206,7 @@ mod tests {
     fn server(answer: String) -> (String, std::thread::JoinHandle<String>) {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}/repos/chen2940/Skyward_rapheal/releases/assets/42", listener.local_addr().unwrap());
+        let url = format!("http://{}/repos/chen2940/Skyward_raphael/releases/assets/42", listener.local_addr().unwrap());
         let held = std::thread::spawn(move || {
             let (mut s, _) = listener.accept().unwrap();
             let mut request = Vec::new();

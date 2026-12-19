@@ -140,12 +140,13 @@ mod tests {
     }
 
     #[test]
-    fn the_file_managers_button_opens_the_terminal_in_the_folder_shown() {
+    fn the_file_managers_menu_opens_the_terminal_in_the_folder_shown() {
         let (f, i) = (fonts(), info());
         let mut app = App::new(Screen::Files, W, H, PPD);
         app.set_files("/sdcard/Download".into(), Ok(vec![entry("a.txt", FileKind::File)]), 0);
-        assert_eq!(app.frame(&f, &i).button, Some((widgets::Glyph::Terminal, Action::TerminalHere)));
-        assert_eq!(tap_button(&mut app, &f, &i, 0), vec![Effect::StartShell("/sdcard/Download".into())], "a shell starts there");
+        assert_eq!(app.frame(&f, &i).button, Some((widgets::Glyph::More, Action::FileMenu)));
+        assert!(tap_button(&mut app, &f, &i, 0).is_empty());
+        assert_eq!(tap(&mut app, &f, &i, Action::TerminalHere), vec![Effect::StartShell("/sdcard/Download".into())], "a shell starts there");
         assert_eq!(app.screen(), Screen::Terminal);
         let (rows, cols) = app.term_size(&f);
         app.term_started(rows, cols);
@@ -154,7 +155,8 @@ mod tests {
         app.term_started(rows, cols);
         tap_back(&mut app, &f, &i, 0);
         app.set_files("/data/adb".into(), Ok(Vec::new()), 0);
-        assert_eq!(tap_button(&mut app, &f, &i, 0), vec![Effect::ShellTo("/data/adb".into())], "the shell running goes there");
+        assert!(tap_button(&mut app, &f, &i, 0).is_empty());
+        assert_eq!(tap(&mut app, &f, &i, Action::TerminalHere), vec![Effect::ShellTo("/data/adb".into())], "the shell running goes there");
         assert_eq!(app.screen(), Screen::Terminal);
     }
 
@@ -165,7 +167,7 @@ mod tests {
         app.set_files("/data/adb".into(), Ok(vec![entry("a.txt", FileKind::File)]), LISTED);
         let t = app.theme();
         let (cx, cy, _) = widgets::button_disc(&t);
-        let k = (((cy - t.m.dp(5.0)) as u32 * W + (cx + t.m.dp(5.0)) as u32) * 4) as usize;
+        let k = ((cy as u32 * W + (cx + t.m.dp(6.0)) as u32) * 4) as usize;
         let mut c = Canvas::new(W, H);
         let mut pixel = |app: &mut App, now: u64| {
             app.tick(now);
@@ -176,7 +178,8 @@ mod tests {
         let rest = pixel(&mut app, 0);
         app.touch(Touch::Down(x, y), &f, 100);
         assert_ne!(pixel(&mut app, 100), rest, "held down, its disc darkens");
-        assert_eq!(app.touch(Touch::Up, &f, 150), vec![Effect::StartShell("/data/adb".into())]);
+        assert!(app.touch(Touch::Up, &f, 150).is_empty());
+        assert_eq!(tap_at(&mut app, &f, &i, Action::TerminalHere, 150), vec![Effect::StartShell("/data/adb".into())]);
         for now in (150..1000).step_by(8) {
             pixel(&mut app, now);
         }

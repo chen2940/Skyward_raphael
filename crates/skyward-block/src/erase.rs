@@ -61,14 +61,30 @@ const BLOCK: u64 = 4096;
 /// case, as Android has a data partition made whose shared storage works
 /// so.
 pub fn make(device: &Path, filesystem: &str, extras: &[String], casefold: bool) -> Result<()> {
+    prepare(device, filesystem, extras, casefold)?.make()
+}
+
+pub struct PreparedFormat {
+    tool: tools::Tool,
+    args: Vec<String>,
+}
+
+impl PreparedFormat {
+    pub fn make(self) -> Result<()> {
+        run_tool(&self.tool, &self.args)
+    }
+}
+
+pub fn prepare(device: &Path, filesystem: &str, extras: &[String], casefold: bool) -> Result<PreparedFormat> {
     let (program, mut args) = command(device, filesystem, extras, casefold, page_size())?;
     args.push(tools::path(device)?);
     if let Some(length) = length(extras, || crate::size_bytes(device))? {
         // mke2fs counts it in its blocks, Android's make_f2fs in sectors it
         // takes as just as large.
+        ensure!(length >= BLOCK && length <= crate::size_bytes(device)?, "invalid filesystem length {length}");
         args.push((length / BLOCK).to_string());
     }
-    run_make(program, &args)
+    Ok(PreparedFormat { tool: tools::find(program)?, args })
 }
 
 /// Check the tools and geometry before discarding MIUI userdata.
@@ -130,11 +146,6 @@ fn raphael_ice_ext4_args(device: &Path, bytes: u64) -> Result<Vec<String>> {
     args.push(tools::path(device)?);
     args.push(((bytes - FOOTER) / BLOCK).to_string());
     Ok(args)
-}
-
-fn run_make(program: &str, args: &[String]) -> Result<()> {
-    let tool = tools::find(program)?;
-    run_tool(&tool, args)
 }
 
 fn run_tool(tool: &tools::Tool, args: &[String]) -> Result<()> {

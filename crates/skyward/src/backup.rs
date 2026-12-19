@@ -902,7 +902,7 @@ fn check_retrofit_system(folder: &Path, items: &[&Item], key: Option<&BackupKey>
     skyward_lp::raphael::validate_installed(&metadata, &sizes)
 }
 
-/// The shared-storage path must reach the mounted physical userdata.
+/// The shared-storage path must reach the verified userdata filesystem.
 fn require_internal_backup_storage(device: &str) -> Result<&'static Path> {
     let data = require_writable_userdata(device)?;
     let sdcard = mount::visible(Path::new(SDCARD))?.context("open internal storage first")?;
@@ -922,20 +922,58 @@ fn require_internal_backup_source(device: &str, path: &Path) -> Result<()> {
 /// Check the destination before archive verification and again before writing.
 fn require_writable_userdata(device: &str) -> Result<mount::Visible> {
     let visible = mount::visible(Path::new(DATA))?.context("open userdata first")?;
-    let physical = if device == "raphael" { Some(skyward_block::devnum(partition("userdata"))?) } else { None };
-    check_writable_userdata(&visible, physical)?;
+    let physical = partition("userdata");
+    let raphael = (device == "raphael").then(|| skyward_block::devnum(&physical)).transpose()?;
+    check_writable_userdata(&visible, raphael, |mounted, raw| mapped_userdata(mounted, raw, &physical))?;
     Ok(visible)
 }
 
-fn check_writable_userdata(visible: &mount::Visible, physical: Option<(u32, u32)>) -> Result<()> {
+fn check_writable_userdata(
+    visible: &mount::Visible,
+    physical: Option<(u32, u32)>,
+    mapped: impl FnOnce((u32, u32), (u32, u32)) -> Result<bool>,
+) -> Result<()> {
     ensure!(!visible.read_only && visible.root == Path::new("/"),
         "userdata must be mounted writable from its filesystem root");
     if let Some(physical) = physical {
-        ensure!(visible.device == physical, "userdata is not mounted from the current physical partition");
         ensure!(matches!(visible.filesystem.as_str(), "ext4" | "f2fs"),
             "unsupported userdata filesystem: {} (expected ext4 or f2fs)", visible.filesystem);
+        ensure!(visible.device == physical || mapped(visible.device, physical)?,
+            "userdata is not mounted from the current physical partition or its verified encryption mapping");
     }
     Ok(())
+}
+
+/// Metadata-encrypted userdata is mounted from the default-key target that
+/// Recovery created. Don't accept a legacy migration view, a snapshot, or a
+/// same-name mapper for a different partition. Only ask for live status (no
+/// key parameters), and verify the one backing device through sysfs.
+fn mapped_userdata(mounted: (u32, u32), raw: (u32, u32), physical: &Path) -> Result<bool> {
+    use skyward_block::dm;
+    let name = skyward_crypto::data::MAPPED;
+    if dm::status(name)? != Some(mounted) || dm::readonly(name)? {
+        return Ok(false);
+    }
+    let sys = PathBuf::from(format!("/sys/dev/block/{}:{}", mounted.0, mounted.1));
+    let mut slaves = fs::read_dir(sys.join("slaves")).context("read userdata mapping's backing devices")?;
+    let Some(slave) = slaves.next().transpose()? else { return Ok(false) };
+    if slaves.next().transpose()?.is_some() {
+        return Ok(false);
+    }
+    let dev = fs::read_to_string(slave.path().join("dev")).context("read userdata backing device number")?;
+    if dev.trim() != format!("{}:{}", raw.0, raw.1) {
+        return Ok(false);
+    }
+    let bytes = skyward_block::size_bytes(physical)?;
+    let targets = dm::table_status(name)?;
+    Ok(full_default_key(&targets, bytes) && dm::status(name)? == Some(mounted))
+}
+
+fn full_default_key(targets: &[skyward_block::dm::Line], bytes: u64) -> bool {
+    // A target of this length fits on the equally sized backing device only
+    // at offset zero; the kernel checks the extent when loading the table.
+    bytes != 0 && bytes.is_multiple_of(512) && matches!(targets, [target]
+        if target.kind == "default-key" && target.start == 0 && target.sectors == bytes / 512)
 }
 
 /// The Android a release names, by its number: 17 for "17", 8 for "8.1.0".
@@ -1062,23 +1100,73 @@ mod tests {
     use skyward_crypto::fscrypt::{self, NAME_BYTES};
 
     #[test]
-    fn raphael_backup_and_restore_require_writable_physical_ext4_or_f2fs_userdata() -> Result<()> {
-        let physical = Some((259, 15));
+    fn raphael_backup_and_restore_accept_only_writable_userdata_roots() -> Result<()> {
+        let raw = (259, 15);
+        let mapped = (253, 5);
+        let verify = |seen, expected| Ok(seen == mapped && expected == raw);
         let mut visible = mount::Visible {
-            device: (259, 15), filesystem: "f2fs".into(), read_only: false, root: "/".into(),
+            device: raw, filesystem: "f2fs".into(), read_only: false, root: "/".into(),
         };
-        check_writable_userdata(&visible, physical)?;
+        check_writable_userdata(&visible, Some(raw), |_, _| panic!("no mapper for physical userdata"))?;
         visible.filesystem = "ext4".into();
-        check_writable_userdata(&visible, physical)?;
-        visible.filesystem = "erofs".into();
-        assert!(check_writable_userdata(&visible, physical).is_err());
+        check_writable_userdata(&visible, Some(raw), verify)?;
+        visible.device = mapped;
         visible.filesystem = "f2fs".into();
-        assert!(check_writable_userdata(&visible, Some((259, 16))).is_err());
+        check_writable_userdata(&visible, Some(raw), verify)?;
+        assert!(check_writable_userdata(&visible, Some((259, 16)), verify).is_err());
+        assert!(check_writable_userdata(&visible, Some(raw), |_, _| Ok(false)).is_err());
+        visible.filesystem = "erofs".into();
+        assert!(check_writable_userdata(&visible, Some(raw), verify).is_err());
+        visible.filesystem = "f2fs".into();
         visible.root = "/media/0".into();
-        assert!(check_writable_userdata(&visible, physical).is_err());
+        assert!(check_writable_userdata(&visible, Some(raw), verify).is_err());
         visible.root = "/".into();
         visible.read_only = true;
-        assert!(check_writable_userdata(&visible, physical).is_err());
+        assert!(check_writable_userdata(&visible, Some(raw), verify).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn raphael_userdata_mapping_must_cover_exactly_one_full_default_key_target() {
+        let mut target = skyward_block::dm::Line { start: 0, sectors: 128, kind: "default-key".into(), text: String::new() };
+        let len = 128 * 512;
+        assert!(full_default_key(std::slice::from_ref(&target), len));
+        assert!(!full_default_key(std::slice::from_ref(&target), len + 512));
+        assert!(!full_default_key(&[target.clone(), target.clone()], len));
+        target.start = 1;
+        assert!(!full_default_key(std::slice::from_ref(&target), len));
+        target.start = 0;
+        target.kind = "linear".into();
+        assert!(!full_default_key(&[target], len));
+    }
+
+    #[test]
+    #[ignore = "run on Raphael with decrypted internal storage"]
+    fn live_raphael_backup_into_mapped_userdata() -> Result<()> {
+        let image = "vbmeta";
+        let userdata = require_writable_userdata("raphael")?;
+        assert_ne!(userdata.device, skyward_block::devnum(super::partition("userdata"))?);
+        let root = require_internal_backup_storage("raphael")?;
+        let scratch = tempfile::Builder::new().prefix("skyward-backup-test-").tempdir_in(root)?;
+        let (dynamic, _) = crate::standalone::probe_raphael_layout_for_recovery(true)?;
+        let layout = if dynamic { Layout::RaphaelRetrofit } else { Layout::RaphaelStandard };
+        let checking = Cell::new(false);
+        let folder = backup(BackupTask {
+            parts: [false; 5], images: vec![image.into()], layout,
+            into: scratch.path().join(FOLDER), stamp: "test".into(), ownership: Ownership::Kept,
+            compress: true, verify: true, remount: None, password: None, made: 0,
+            device: "raphael".into(), system: None, android: None, skipped: Vec::new(),
+        }, &|event| {
+            if matches!(event, Event::At { checking: true, .. }) {
+                checking.set(true);
+            }
+        }, &AtomicBool::new(false))?;
+        assert!(checking.get());
+        let manifest = Manifest::read(&folder)?;
+        let [item] = manifest.items.as_slice() else { anyhow::bail!("expected one backup item") };
+        assert_eq!(item.name, format!("image-{image}"));
+        assert_eq!(item.stored.size, skyward_block::size_bytes(super::partition(image))?);
+        scratch.close()?;
         Ok(())
     }
 

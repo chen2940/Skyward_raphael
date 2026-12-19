@@ -58,7 +58,7 @@ cargo ndk -t arm64-v8a --platform 30 build --locked --release -p skyward
 
 mkdir -p -- "$(dirname -- "$out")"
 stage=$(mktemp -d "$(dirname -- "$out")/.raphael-release.XXXXXXXX")
-trap 'rm -f -- "$stage/recovery.img" "$stage/VERSION" "$stage/BUILD_NUMBER" "$stage/SHA256SUMS" "$stage/sepolicy" "$stage/raphael-wlan-sepolicy"; rmdir -- "$stage"' EXIT
+trap 'rm -f -- "$stage/recovery.img" "$stage/VERSION" "$stage/BUILD_NUMBER" "$stage/SHA256SUMS" "$stage/SHA256SUMS.release" "$stage/sepolicy" "$stage/raphael-wlan-sepolicy" "$stage"/skyward-raphael-*.zip; rmdir -- "$stage"' EXIT
 packer="$CARGO_TARGET_DIR/release/skyward-pack"
 binary="$CARGO_TARGET_DIR/aarch64-linux-android/release/skyward"
 jail="$browser/skyward-aera-browser-jail"
@@ -88,6 +88,7 @@ fi
 printf '%s\n' "$SKYWARD_BUILD_VERSION" > "$stage/VERSION"
 printf '%s\n' "$build_number" > "$stage/BUILD_NUMBER"
 (cd -- "$stage" && sha256sum recovery.img > SHA256SUMS)
+bash scripts/package-raphael-dynamic.sh "$stage"
 mv -nT -- "$stage" "$out"
 [[ ! -d "$stage" ]] || { echo "Output directory already exists: $out" >&2; exit 1; }
 trap - EXIT

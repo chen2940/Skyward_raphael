@@ -2,10 +2,10 @@ use crate::app::{
     Action, BackupAt, BackupEnd, BackupJob, BOOT_TARGET_FOLDER, CalcKey, ClashChoice, ClockAction, ClockTab, Confirm, Damage, Data, Dock, EraseStop, Field, FileKind, FileLocation,
     FileOp, FileTask, Fold, Folder, Frame, FsAction, FsChoice, FsRow, HeroArt, Hit, Install, JobEnd, Keys, LayoutCapacity, Place, Region, Rows,
     Screen, SkywardCheck, SkywardEnd, SkywardJob, SkywardStage, Slider, Source, State, Switch, Target, UsbDrive, UsbLink, Wipe,
-    ADDABLE, BACKUP_PARTS, DATA_PART, DATA_PARTITION, EFS_PART, FASTBOOT_CHOICES, MEDIA_PART, SCREEN_OFF, SYSTEM_PART, TARGETS, TIME_ZONES, UTC, WIPES, installs, listed,
+    ADDABLE, BACKUP_PARTS, DATA_PART, DATA_PARTITION, EFS_PART, FASTBOOT_CHOICES, MEDIA_PART, SCREEN_OFF, SYSTEM_PART, TARGETS, TIME_ZONES, UTC, installs, listed,
 };
 use crate::canvas::Canvas;
-use crate::app::{ArchiveAction, GPT_CAPACITIES, LineTarget, Popup, SystemKernel};
+use crate::app::{ArchiveAction, FileSort, GPT_CAPACITIES, LineTarget, Popup, SystemKernel};
 use crate::color::{over, Rgba};
 use crate::editor;
 use crate::files;
@@ -74,7 +74,8 @@ pub fn render(screen: Screen, cx: &Ctx) -> Frame {
         Screen::WifiTransfer => wifi_transfer(cx),
         Screen::Reboot => reboot(cx),
         Screen::BootSwitch => boot_switch(cx),
-        Screen::Wipe => wipe(cx),
+        Screen::Wipe | Screen::OtherWipe => wipe(cx, screen),
+        Screen::WipePartition => filesystem(cx, true),
         Screen::Mount => mount(cx),
         Screen::Install => install(cx),
         Screen::Choose(place) => choose(cx, place),
@@ -103,7 +104,7 @@ pub fn render(screen: Screen, cx: &Ctx) -> Frame {
         Screen::Selinux if cx.state.raphael_security => selinux(cx),
         Screen::Relabel if cx.state.offers(Screen::Relabel) => relabel(cx),
         Screen::Filesystems => filesystems(cx),
-        Screen::Filesystem => filesystem(cx),
+        Screen::Filesystem => filesystem(cx, false),
         Screen::PartWork => part_work(cx),
         Screen::Language => language(cx),
         Screen::TimeZone => time_zone(cx),
@@ -117,7 +118,8 @@ pub fn render(screen: Screen, cx: &Ctx) -> Frame {
         Screen::Erase => erase(cx),
         Screen::CantStart => cant_start(cx),
         Screen::Unhandled => unhandled(cx),
-        Screen::Rename => rename(cx),
+        Screen::Rename => entry_name(cx, false),
+        Screen::CreateFolder => entry_name(cx, true),
         Screen::Clash => clash(cx),
         Screen::FileJob => file_job(cx),
         Screen::Wlan => wlan(cx),
@@ -982,7 +984,7 @@ pub fn clock(cx: &Ctx) -> Frame {
     }
     let x = metrics.w as f32 / 2.0;
     let top = metrics.content_top;
-    let face = (top + metrics.dp(110.0)).min(metrics.h as f32 - bar.h as f32 - metrics.dp(240.0));
+    let face = clock_face_y(theme);
     match timers.tab {
         ClockTab::Clock => {
             canvas.text_center(&fonts.display, &fmt::clock(state.now, state.zone()), x, face, metrics.dp(62.0), theme.pal.text);
@@ -1006,8 +1008,7 @@ pub fn clock(cx: &Ctx) -> Frame {
                     }
                 }
             } else {
-                let text = crate::app::duration_text(seconds);
-                canvas.text_center_in(&fonts.display, &text, x, face, metrics.dp(62.0), theme.pal.text, x * 2.0 - metrics.margin * 2.0);
+                timer_readout(&mut canvas, theme, fonts, face, timers.milliseconds(mode));
             }
             let action_top = metrics.h as f32 - bar.h as f32 - metrics.dp(62.0);
             let width = (metrics.w as f32 - metrics.margin * 2.0 - gap) / 2.0;
@@ -1024,6 +1025,53 @@ pub fn clock(cx: &Ctx) -> Frame {
     }
     let dock = Some(Dock { canvas: bar, hits: tab_hits });
     Frame { dock, ..Frame::new(theme, canvas, out, lang.pick(CLOCK_TITLE), top) }
+}
+
+pub(crate) fn clock_face_y(theme: &Theme) -> f32 {
+    let metrics = &theme.m;
+    (metrics.content_top + metrics.dp(110.0)).min(metrics.h as f32 - metrics.dp(82.0).ceil() - metrics.dp(240.0))
+}
+
+fn timer_readout(canvas: &mut Canvas, theme: &Theme, fonts: &Fonts, center_y: f32, milliseconds: u64) {
+    let metrics = &theme.m;
+    let face = &fonts.display;
+    let seconds = crate::app::duration_text(milliseconds / 1000);
+    let fraction = format!(".{:03}", milliseconds % 1000);
+    let main_size = metrics.dp(62.0);
+    let small_size = metrics.dp(29.0);
+    let gap = metrics.dp(5.0);
+    let main_width = canvas.text_width(face, &seconds, main_size);
+    let fraction_width = canvas.text_width(face, &fraction, small_size);
+    let width = main_width + gap + fraction_width;
+    let scale = ((metrics.w as f32 - 2.0 * metrics.margin) / width).min(1.0);
+    let x = (metrics.w as f32 - width * scale) / 2.0;
+    let (ink_top, ink_bottom) = face.ink(main_size * scale);
+    let baseline = center_y - (ink_top + ink_bottom) / 2.0;
+    canvas.text(face, &seconds, x, baseline, main_size * scale, theme.pal.text, None);
+    canvas.text(face, &fraction, x + (main_width + gap) * scale, baseline, small_size * scale, theme.pal.subtitle, None);
+}
+
+pub(crate) fn countdown_done_button(theme: &Theme) -> Rect {
+    let metrics = &theme.m;
+    let width = (metrics.w as f32 - 2.0 * metrics.margin).min(metrics.dp(300.0));
+    Rect::new((metrics.w as f32 - width) / 2.0, metrics.h as f32 - metrics.dp(82.0), width, metrics.dp(48.0))
+}
+
+pub(crate) fn countdown_done(canvas: &mut Canvas, theme: &Theme, fonts: &Fonts, lang: Lang, duration_ms: u64, pressed: bool) {
+    let metrics = &theme.m;
+    let button = countdown_done_button(theme);
+    let center = metrics.w as f32 / 2.0;
+    let width = metrics.w as f32 - 2.0 * metrics.margin;
+    let face = (metrics.content_top + button.y) / 2.0;
+    canvas.clear(theme.pal.bg);
+    canvas.text_center_in(&fonts.heading, lang.pick(crate::texts::ext::COUNTDOWN_DONE), center, face - metrics.dp(93.0), metrics.dp(32.0), theme.pal.text, width);
+    canvas.text_center_in(&fonts.body, lang.pick(crate::texts::ext::COUNTDOWN_TOTAL), center, face - metrics.dp(34.0), metrics.dp(17.0), theme.pal.subtitle, width);
+    timer_readout(canvas, theme, fonts, face + metrics.dp(17.0), duration_ms);
+    let mut button_theme = *theme;
+    if pressed {
+        button_theme.pal.accent = over(theme.pal.button_press, theme.pal.accent);
+    }
+    tool_button(canvas, &button_theme, fonts, button, lang.pick(texts::common::DONE), true);
 }
 
 fn tool_button(canvas: &mut Canvas, theme: &Theme, fonts: &Fonts, rect: Rect, label: &str, selected: bool) {
@@ -2758,13 +2806,6 @@ fn afterwards_of(c: &mut Canvas, cx: &Ctx, y: f32, installed: bool) -> f32 {
     }
 }
 
-/// What the wipe page lists of [`WIPES`] beyond everything, under the
-/// partition each is in.
-const WIPE_GROUPS: [(Text, &[Wipe]); 2] = [
-    (texts::wipe::part::DATA, &[Wipe::AppData, Wipe::Media, Wipe::AppCaches, Wipe::SystemCaches, Wipe::Art, Wipe::Logs, Wipe::Updates]),
-    (texts::wipe::part::CACHE, &[Wipe::Cache]),
-];
-
 /// What a factory reset erases, as the wipe page tells it of its first
 /// choice, and the page that carries one out for the system tells it.
 fn factory_reset(s: &State) -> &'static str {
@@ -2780,54 +2821,78 @@ fn wipe_row(w: Wipe, s: &State) -> (&'static str, String) {
     use texts::wipe::{part, what};
     let l = s.lang;
     let (title, what): (Text, String) = match w {
-        Wipe::All => (texts::wipe::ALL, factory_reset(s).into()),
+        Wipe::All => return (
+            l.among("格式化 Data", "格式化 Data", "Format Data"),
+            l.among("清空应用、设置和内部存储，并重建所需的加密元数据。",
+                "清空應用程式、設定和內部儲存空間，並重建所需的加密中繼資料。",
+                "Erases apps, settings and internal storage, and resets encryption metadata as required.").into(),
+        ),
         Wipe::AppData => (part::APP_DATA, l.pick(what::APP_DATA).into()),
         Wipe::Media => (part::MEDIA, l.pick(what::MEDIA).into()),
         Wipe::AppCaches => (part::APP_CACHES, l.pick(what::APP_CACHES).into()),
         Wipe::SystemCaches => (part::SYSTEM_CACHES, l.pick(what::SYSTEM_CACHES).into()),
-        Wipe::Art => (part::ART, l.pick(what::ART).into()),
+        Wipe::Art => return ("Dalvik / ART", l.pick(what::ART).into()),
         Wipe::Logs => match s.phone_logs {
             0 => (part::LOGS, l.pick(what::LOGS).into()),
             n => (part::LOGS, what::logs_and_own(l, n as u64)),
         },
         Wipe::Updates => (part::UPDATES, l.pick(what::UPDATES).into()),
-        Wipe::Cache => (texts::wipe::EVERYTHING, l.pick(what::CACHE).into()),
+        Wipe::Cache => (part::CACHE, l.pick(what::CACHE).into()),
     };
     (l.pick(title), what)
 }
 
-/// What to erase: everything, as a factory reset does, or parts of it on
-/// their own, the cache partition among them where the phone has one; then
-/// a swipe erases what is chosen.
-pub fn wipe(cx: &Ctx) -> Frame {
+pub fn wipe(cx: &Ctx, screen: Screen) -> Frame {
     let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
-    let chosen = |w: Wipe| s.wipe[WIPES.iter().position(|&x| x == w).expect("every choice is one of WIPES")];
     let mut c = long_page(cx);
     let mut out = Vec::new();
     let top = t.m.content_top;
-    let y = widgets::section_first(&mut c, t, f, top, l.pick(texts::wipe::RESET));
-    let (name, sub) = wipe_row(Wipe::All, s);
-    let all = widgets::list(&mut c, t, f, y, &[Row::new(name).subtitle(&sub).trail(Trail::Check(chosen(Wipe::All)))]);
-    out.extend(hits(&all.rows, &[Action::WipeItem(Wipe::All)]));
-    let mut y = widgets::footnote(&mut c, t, f, all.bottom, l.pick(texts::wipe::STAYS));
-    for (title, items) in WIPE_GROUPS {
-        let shown: Vec<Wipe> = items.iter().copied().filter(|&w| w != Wipe::Cache || s.cache_partition).collect();
-        if shown.is_empty() {
-            continue;
-        }
-        let below = widgets::section(&mut c, t, f, y, l.pick(title));
-        let lines: Vec<(&str, String)> = shown.iter().map(|&w| wipe_row(w, s)).collect();
-        let rows: Vec<Row> =
-            shown.iter().zip(&lines).map(|(&w, (name, sub))| Row::new(name).subtitle(sub).trail(Trail::Check(chosen(w)))).collect();
-        let list = widgets::list(&mut c, t, f, below, &rows);
-        out.extend(hits(&list.rows, &shown.iter().map(|&w| Action::WipeItem(w)).collect::<Vec<_>>()));
-        y = list.bottom;
-    }
-    let y = widgets::footnote(&mut c, t, f, y, l.pick(texts::wipe::NOTE));
-    let (label, danger) = confirm_label(Confirm::Wipe, cx.state);
-    let track = widgets::confirm(&mut c, t, f, y + t.m.dp(24.0), label, danger, s.confirm);
+    let other = screen == Screen::OtherWipe;
+    let other_title = crate::app::other_wipe_title(l);
+    let items: Vec<_> = s.wipe_choices(screen).collect();
+    let labels: Vec<_> = items.iter().map(|&item| wipe_row(item, s)).collect();
+    let rows: Vec<_> = items.iter().zip(&labels).map(|(&item, (name, description))| {
+        Row::new(name).subtitle(description).trail(Trail::Check(s.wipe_selected(item)))
+    }).collect();
+    let choices = widgets::list(&mut c, t, f, top, &rows);
+    out.extend(hits(&choices.rows, &items.iter().copied().map(Action::WipeItem).collect::<Vec<_>>()));
+    let label = if s.wipe_selected(Wipe::All) && !other {
+        l.among("滑动格式化 Data", "滑動格式化 Data", "Swipe to format Data")
+    } else { confirm_label(Confirm::Wipe, s).0 };
+    let bottom = if s.wipe_selected(Wipe::AppData) && !other || s.wipe_selected(Wipe::AppCaches) && other {
+        widgets::footnote(&mut c, t, f, choices.bottom, l.pick(texts::wipe::NOTE))
+    } else {
+        choices.bottom
+    };
+    let track = widgets::confirm(&mut c, t, f, bottom + t.m.card_gap, label, true, s.confirm);
     out.push(Hit { rect: track, action: Action::Confirm(Confirm::Wipe) });
-    Frame::new(t, fit(c, t, track.y + track.h), out, l.pick(texts::page::WIPE), top)
+    let mut bottom = track.y + track.h;
+    if !other {
+        let link = widgets::list(&mut c, t, f, bottom + t.m.card_gap, &[Row::new(other_title)]);
+        out.extend(hits(&link.rows, &[Action::Open(Screen::OtherWipe)]));
+        bottom = link.bottom;
+    } else if let Some(result) = &s.filesystems {
+        match result {
+            Ok(partitions) => {
+                let targets: Vec<_> = partitions.iter().enumerate().filter(|(_, row)| row.can_wipe()).collect();
+                if !targets.is_empty() {
+                    let title = l.among("格式化分区", "格式化分割區", "Format partitions");
+                    let y = widgets::section(&mut c, t, f, bottom, title);
+                    let details: Vec<_> = targets.iter().map(|(_, row)| {
+                        format!("{} · {}", fs_held(l, row, &s.data), fmt::bytes(row.size))
+                    }).collect();
+                    let rows: Vec<_> = targets.iter().zip(&details)
+                        .map(|((_, row), detail)| Row::new(&row.name).subtitle(detail))
+                        .collect();
+                    let list = widgets::list(&mut c, t, f, y, &rows);
+                    out.extend(hits(&list.rows, &targets.iter().map(|(index, _)| Action::OpenFilesystem(*index)).collect::<Vec<_>>()));
+                    bottom = list.bottom;
+                }
+            }
+            Err(error) => bottom = widgets::footnote(&mut c, t, f, bottom, error),
+        }
+    }
+    Frame::new(t, fit(c, t, bottom), out, if other { other_title } else { l.pick(texts::page::WIPE) }, top)
 }
 
 /// A page laid out above the on-screen keyboard: where the keyboard's top
@@ -3491,10 +3556,18 @@ fn gpt_restore(cx: &Ctx) -> Frame {
         "用於恢復被 Mindows、HaikOS 等重新分割占用的 Data 空間。",
         "Recover Data space after repartitioning for Mindows, HaikOS, or similar systems.",
     ));
+    if let Some(Ok(info)) = &s.gpt_restore {
+        let (message, color, icon) = if info.already_stock {
+            (lang.among("分区表无误", "分割區表無誤", "Partition table is correct"), GREEN, Icon::Check)
+        } else {
+            (lang.among("分区表需要还原", "分割區表需要還原", "Partition table needs restoration"), ORANGE, Icon::Question)
+        };
+        bottom = widgets::list(&mut canvas, t, f, bottom + t.m.card_gap, &[
+            Row::new(message).icon(color, icon).trail(Trail::None),
+        ]).bottom;
+    }
     match &s.gpt_restore {
         Some(Ok(info)) if info.already_stock => {
-            let message = lang.among("分区表无误", "分割區表無誤", "Partition table is correct");
-            bottom = widgets::paragraph_card(&mut canvas, t, f, bottom + t.m.card_gap, message);
             let home = widgets::list(&mut canvas, t, f, bottom + t.m.card_gap, &[
                 Row::new(lang.pick(texts::afterwards::BACK_HOME)).trail(Trail::None),
             ]);
@@ -3637,7 +3710,7 @@ fn fs_held(l: Lang, row: &FsRow, data: &Data) -> String {
 
 /// One partition: what it holds, what can be done to it, and a swipe to do
 /// what is chosen.
-pub fn filesystem(cx: &Ctx) -> Frame {
+pub fn filesystem(cx: &Ctx, wipe_only: bool) -> Frame {
     let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
     let mut c = long_page(cx);
     let mut out = Vec::new();
@@ -3658,15 +3731,16 @@ pub fn filesystem(cx: &Ctx) -> Frame {
     }
     let y = widgets::section(&mut c, t, f, y, l.pick(texts::common::ACTIONS));
     let chosen = |action: &FsAction| s.fs_action == *action;
-    let remakes: Vec<String> = row.others.iter().map(|fs| if row.format_only() || row.filesystem.as_ref() == Some(fs) {
+    let remakes: Vec<String> = row.others.iter().map(|fs| if wipe_only || row.format_only() || row.filesystem.as_ref() == Some(fs) {
         format!("{} ({fs})", l.pick(crate::texts::ext::ERASE_AND_FORMAT))
     } else { texts::filesystems::change_to(l, fs) }).collect();
     let made: Vec<String> = row.others.iter().map(|_| remade(row, s)).collect();
     let repair = Row::new(l.pick(texts::filesystems::REPAIR))
         .subtitle(l.pick(texts::filesystems::REPAIR_NOTE))
         .trail(Trail::Check(chosen(&FsAction::Repair)));
-    let mut shown = if row.format_only() { Vec::new() } else { vec![repair] };
-    let mut actions = if row.format_only() { Vec::new() } else { vec![Action::ChooseFs(FsChoice::Repair)] };
+    let format_only = wipe_only || row.format_only();
+    let mut shown = if format_only { Vec::new() } else { vec![repair] };
+    let mut actions = if format_only { Vec::new() } else { vec![Action::ChooseFs(FsChoice::Repair)] };
     for (k, fs) in row.others.iter().enumerate() {
         shown.push(Row::new(&remakes[k]).subtitle(&made[k]).trail(Trail::Check(chosen(&FsAction::Remake(fs.clone())))));
         actions.push(Action::ChooseFs(FsChoice::Remake(k)));
@@ -3683,8 +3757,20 @@ pub fn filesystem(cx: &Ctx) -> Frame {
     if !row.others.is_empty() {
         y = widgets::footnote(&mut c, t, f, y, l.pick(texts::filesystems::CANT_UNDO));
     }
-    if row.format_only() {
+    if format_only {
         y = widgets::footnote(&mut c, t, f, y, l.pick(crate::texts::ext::FS_UNMOUNT_ROM_NOTE));
+    }
+    if wipe_only {
+        y = widgets::footnote(&mut c, t, f, y, l.among(
+            "清除 ROM 分区可能导致系统无法启动。", "清除 ROM 分割區可能導致系統無法啟動。",
+            "Erasing ROM partitions can prevent Android from starting."));
+        if s.fs_action == FsAction::Repair {
+            return Frame::new(t, fit(c, t, y), out, row.name.clone(), top);
+        }
+        let label = l.among("滑动格式化", "滑動格式化", "Swipe to format");
+        let track = widgets::confirm(&mut c, t, f, y + t.m.card_gap, label, true, s.confirm);
+        out.push(Hit { rect: track, action: Action::Confirm(Confirm::Filesystem) });
+        return Frame::new(t, fit(c, t, track.y + track.h), out, row.name.clone(), top);
     }
     let (label, danger) = confirm_label(Confirm::Filesystem, s);
     let track = widgets::confirm(&mut c, t, f, y + t.m.dp(24.0), label, danger, s.confirm);
@@ -4395,7 +4481,8 @@ pub fn files(cx: &Ctx) -> Frame {
         let (canvas, rects) = widgets::dock_bar(t, f, files::overlay(t), &[l.pick(texts::common::CANCEL), go]);
         Dock { canvas, hits: hits(&rects, &[Action::Unpick, Action::Paste]) }
     });
-    let button = available.then_some((widgets::Glyph::Terminal, Action::TerminalHere));
+    let button = available.then_some((widgets::Glyph::More, Action::FileMenu));
+    let popup = (available && s.file_menu).then(|| file_menu(cx));
     let root = if s.file_location == FileLocation::Root { l.pick(texts::files::ROOT) } else { file_location_name(l, s.file_location) };
     let path = if s.file_location == FileLocation::Root { s.files.path.as_str() } else {
         s.files.path.strip_prefix(s.file_location.root()).unwrap_or("").trim_start_matches('/')
@@ -4409,7 +4496,28 @@ pub fn files(cx: &Ctx) -> Frame {
         }
         _ => None,
     };
-    Frame { dock, button, ..listing(cx, &s.files, root, path, absent, l.pick(texts::files::NONE), Action::OpenEntry, l.pick(texts::page::FILES)) }
+    Frame { dock, button, popup, ..listing(cx, &s.files, root, path, absent, l.pick(texts::files::NONE), Action::OpenEntry, l.pick(texts::page::FILES)) }
+}
+
+fn file_menu(cx: &Ctx) -> Popup {
+    let (state, lang) = (cx.state, cx.state.lang);
+    let sorts = [
+        (lang.among("文件名称", "檔案名稱", "File name"), FileSort::Name),
+        (lang.among("文件大小", "檔案大小", "File size"), FileSort::Size),
+        (lang.among("修改时间", "修改時間", "Date modified"), FileSort::Modified),
+        (lang.among("文件类型", "檔案類型", "File type"), FileSort::Type),
+    ].map(|(label, sort)| (label, Some(Action::SortFiles(sort)), state.file_sort == sort));
+    let directions = [
+        (lang.among("正序", "正序", "Ascending"), Some(Action::FileOrder(false)), !state.files_descending),
+        (lang.among("倒序", "倒序", "Descending"), Some(Action::FileOrder(true)), state.files_descending),
+    ];
+    let mut commands = Vec::new();
+    if state.can_create_folder() {
+        commands.push((new_folder_title(lang), Some(Action::NewFolder), false));
+    }
+    commands.push((lang.pick(texts::page::TERMINAL), Some(Action::TerminalHere), false));
+    let groups = [sorts.as_slice(), directions.as_slice(), commands.as_slice()];
+    options_menu(cx, &groups, None, Action::CloseFileMenu)
 }
 
 type MenuItem<'a> = (&'a str, Option<Action>, bool);
@@ -4668,17 +4776,25 @@ pub fn permissions(cx: &Ctx) -> Frame {
     Frame::new(t, fit(c, t, y), out, l.pick(texts::files::CHANGE_PERMISSIONS), top)
 }
 
-/// A new name for the entry the file page shows, typed on the keyboard.
-pub fn rename(cx: &Ctx) -> Frame {
+fn new_folder_title(lang: Lang) -> &'static str {
+    lang.among("新建文件夹", "新增資料夾", "New folder")
+}
+
+fn entry_name(cx: &Ctx, creating: bool) -> Frame {
     let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
     let mut c = page(cx);
     let mut out = Vec::new();
     let top = t.m.content_top;
     let (y, caret, touch) = widgets::line_field(&mut c, t, f, top, &s.new_name);
-    widgets::footnote(&mut c, t, f, y, l.pick(texts::files::RENAME_NOTE));
-    keyboard_hits(&mut c, t, f, s, l.pick(texts::common::DONE), &mut out);
+    let (title, note, done) = if creating {
+        (new_folder_title(l), l.among("输入文件夹名称", "輸入資料夾名稱", "Enter a folder name"), l.among("创建", "建立", "Create"))
+    } else {
+        (l.pick(texts::files::RENAME), l.pick(texts::files::RENAME_NOTE), l.pick(texts::common::DONE))
+    };
+    widgets::footnote(&mut c, t, f, y, note);
+    keyboard_hits(&mut c, t, f, s, done, &mut out);
     Frame { caret: Some(caret), edit_lines: vec![(LineTarget::Rename, touch)],
-        ..Frame::new(t, c, out, l.pick(texts::files::RENAME), top) }
+        ..Frame::new(t, c, out, title, top) }
 }
 
 /// The folder an entry goes to already holds its name: what to do.

@@ -1,8 +1,10 @@
 //! Small offline tools that are useful while the phone is in recovery.
 
-use super::{App, Effect, Screen};
+use super::{App, Drag, Effect, Screen};
 use crate::geom::Rect;
 use crate::theme::Theme;
+
+const TIMER_FACE_UPDATE_MS: u64 = 33;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ClockTab {
@@ -31,6 +33,7 @@ pub struct ClockTools {
     pub preset: [u8; 3],
     remaining: Option<u64>,
     countdown_ends: Option<u64>,
+    pub(super) completed_countdown: Option<u64>,
 }
 
 impl ClockTools {
@@ -51,32 +54,49 @@ impl ClockTools {
         self.countdown_ends.is_none() && self.remaining.is_none()
     }
 
-    pub fn seconds(&self, tab: ClockTab) -> u64 {
+    pub fn milliseconds(&self, tab: ClockTab) -> u64 {
         match tab {
             ClockTab::Clock => 0,
             ClockTab::Stopwatch => {
-                (self.elapsed + self.stopwatch_started.map_or(0, |start| self.uptime.saturating_sub(start))) / 1000
+                self.elapsed + self.stopwatch_started.map_or(0, |start| self.uptime.saturating_sub(start))
             }
             ClockTab::Countdown => self.countdown_ends.map_or_else(
                 || self.remaining.unwrap_or_else(|| self.preset_ms()),
                 |end| end.saturating_sub(self.uptime),
-            ).div_ceil(1000),
+            ),
         }
     }
 
-    pub fn next_update(&self, now: u64, display_on: bool) -> Option<u64> {
-        let stopwatch = self.stopwatch_started.filter(|_| display_on).map(|start| {
-            1000 - (self.elapsed + self.uptime.saturating_sub(start)) % 1000
+    pub fn seconds(&self, tab: ClockTab) -> u64 {
+        let milliseconds = self.milliseconds(tab);
+        if tab == ClockTab::Countdown { milliseconds.div_ceil(1000) } else { milliseconds / 1000 }
+    }
+
+    pub fn next_update(&self, now: u64, display_on: bool, visible_tab: Option<ClockTab>) -> Option<u64> {
+        let stopwatch = self.stopwatch_started.filter(|_| display_on).map(|_| {
+            1000 - self.milliseconds(ClockTab::Stopwatch) % 1000
         });
         let countdown = self.countdown_ends.map(|end| {
             let left = end.saturating_sub(self.uptime);
             if display_on && left > 0 { (left - 1) % 1000 + 1 } else { left }
         });
-        stopwatch.into_iter().chain(countdown).min().map(|delay| now.saturating_add(delay))
+        let face = visible_tab.filter(|&tab| self.running(tab)).map(|_| TIMER_FACE_UPDATE_MS);
+        stopwatch.into_iter().chain(countdown).chain(face).min().map(|delay| now.saturating_add(delay))
     }
 
-    fn apply(&mut self, action: ClockAction, now: u64) {
+    fn advance(&mut self, now: u64) -> bool {
         self.uptime = self.uptime.max(now.saturating_add(self.suspend_offset));
+        if self.countdown_ends.is_some_and(|end| self.uptime >= end) {
+            self.countdown_ends = None;
+            self.remaining = Some(0);
+            self.completed_countdown = Some(self.preset_ms());
+            true
+        } else {
+            false
+        }
+    }
+
+    fn apply(&mut self, action: ClockAction) {
         match action {
             ClockAction::Select(tab) | ClockAction::Open(tab) => self.tab = tab,
             ClockAction::Toggle(ClockTab::Stopwatch) => {
@@ -138,36 +158,62 @@ impl App {
         self.state.clock_tools.suspend_offset = boot.saturating_sub(monotonic);
     }
 
-    pub(super) fn tick_clock(&mut self, now: u64) {
+    pub(super) fn visible_clock_tab(&self) -> Option<ClockTab> {
+        (self.screen() == Screen::Clock && self.display_on && !self.wake_locked
+            && self.charging.is_none() && self.state.clock_tools.completed_countdown.is_none())
+            .then_some(self.state.clock_tools.tab)
+    }
+
+    pub(super) fn tick_clock(&mut self, now: u64) -> Option<Effect> {
+        let visible_tab = self.visible_clock_tab();
         let timers = &mut self.state.clock_tools;
         let before = [timers.seconds(ClockTab::Stopwatch), timers.seconds(ClockTab::Countdown)];
-        timers.uptime = timers.uptime.max(now.saturating_add(timers.suspend_offset));
-        let finished = timers.countdown_ends.is_some_and(|end| timers.uptime >= end);
+        let face_before = visible_tab.map(|tab| timers.milliseconds(tab));
+        let finished = timers.advance(now);
         if finished {
-            timers.countdown_ends = None;
-            timers.remaining = Some(0);
+            self.drop_button();
+            match std::mem::replace(&mut self.drag, Drag::Idle) {
+                Drag::Confirm { which, track, .. } => self.move_knob(which, track, 0.0),
+                Drag::Pattern => self.state.pattern.clear(),
+                _ => {}
+            }
+            self.state.held = None;
+            self.row_press = None;
+            self.row_art = None;
+            self.redraw();
+            return self.state.vibrate.then_some(Effect::Haptic);
         }
         let after = [timers.seconds(ClockTab::Stopwatch), timers.seconds(ClockTab::Countdown)];
-        let changed = |index| before[index] != after[index];
-        let face_changed = match timers.tab {
-            ClockTab::Clock => false,
-            ClockTab::Stopwatch => changed(0),
-            ClockTab::Countdown => changed(1) || finished,
-        };
-        let badges_changed = timers.running(ClockTab::Stopwatch) && changed(0)
-            || timers.running(ClockTab::Countdown) && changed(1) || finished;
-        if self.screen() == Screen::Clock && face_changed {
-            self.refresh();
-        } else if badges_changed && self.display_on {
+        if face_before != visible_tab.map(|tab| timers.milliseconds(tab)) {
+            let theme = self.theme();
+            let center = crate::pages::clock_face_y(&theme);
+            let half = theme.m.dp(40.0);
+            let rows = ((center - half).floor().max(0.0) as u32, (center + half).ceil() as u32);
+            if !self.stale.contains(&rows) {
+                self.refresh_rows(rows.0, rows.1);
+            }
+        }
+        if before != after && self.display_on && self.state.clock_tools.completed_countdown.is_none() {
             self.redraw();
         }
-        if finished {
-            self.say(self.state.lang.pick(crate::texts::ext::COUNTDOWN_DONE), now);
+        None
+    }
+
+    pub(super) fn dismiss_countdown(&mut self) {
+        let timers = &mut self.state.clock_tools;
+        if timers.completed_countdown.take().is_some() {
+            timers.remaining = None;
+            self.drag = Drag::Idle;
+            self.refresh();
         }
     }
 
     pub(super) fn clock_action(&mut self, action: ClockAction, now: u64) -> Vec<Effect> {
-        self.state.clock_tools.apply(action, now);
+        let alert = self.tick_clock(now);
+        if self.state.clock_tools.completed_countdown.is_some() {
+            return alert.into_iter().collect();
+        }
+        self.state.clock_tools.apply(action);
         if matches!(action, ClockAction::Open(_)) && self.screen() != Screen::Clock {
             self.open(Screen::Clock);
             return self.arrive_at(Screen::Clock);
@@ -603,6 +649,7 @@ mod tests {
     #[test]
     fn countdown_and_stopwatch_run_independently_and_count_suspend_time() {
         let mut app = App::new(Screen::Clock, W, H, PPD);
+        app.state.vibrate = false;
         app.act(Action::Clock(ClockAction::Adjust { unit: 2, up: true }), 1000);
         app.act(Action::Clock(ClockAction::Adjust { unit: 2, up: true }), 1000);
         app.act(Action::Clock(ClockAction::Toggle(ClockTab::Countdown)), 1000);
@@ -611,16 +658,76 @@ mod tests {
         app.act(Action::Clock(ClockAction::Toggle(ClockTab::Countdown)), 1600);
         app.tick(2500);
         assert_eq!(app.state.clock_tools.seconds(ClockTab::Countdown), 2);
+        assert_eq!(app.state.clock_tools.milliseconds(ClockTab::Countdown), 1400);
         app.act(Action::Clock(ClockAction::Toggle(ClockTab::Countdown)), 2500);
         app.clock_boottime(2700, 4300);
-        app.tick(2700);
+        assert!(app.tick(2700).is_empty());
         assert!(!app.state.clock_tools.running(ClockTab::Countdown));
         assert_eq!(app.state.clock_tools.seconds(ClockTab::Countdown), 0);
         assert_eq!(app.state.clock_tools.seconds(ClockTab::Stopwatch), 3);
-        assert!(app.toast.is_some());
-        app.act(Action::Clock(ClockAction::Reset(ClockTab::Countdown)), 2800);
+        assert_eq!(app.state.clock_tools.completed_countdown, Some(2000));
+        app.dismiss_countdown();
         assert!(app.state.clock_tools.editable());
         assert_eq!(app.state.clock_tools.seconds(ClockTab::Countdown), 2);
+    }
+
+    #[test]
+    fn stopwatch_renders_milliseconds_to_the_right_at_a_smaller_size() {
+        let (fonts, device) = (fonts(), info());
+        let mut app = App::new(Screen::Clock, W, H, PPD);
+        app.act(Action::Clock(ClockAction::Select(ClockTab::Stopwatch)), 1000);
+        app.act(Action::Clock(ClockAction::Toggle(ClockTab::Stopwatch)), 1000);
+        app.frame(&fonts, &device);
+        app.tick(1123);
+        assert_eq!(app.state.clock_tools.next_update(1123, true, app.visible_clock_tab()), Some(1156));
+        assert_eq!(app.state.clock_tools.next_update(1123, true, None), Some(2000));
+
+        crate::canvas::watch_texts();
+        app.frame(&fonts, &device);
+        let drawn = crate::canvas::take_watched().drawn;
+        let main = drawn.iter().find(|item| item.text == "00:00").unwrap();
+        let fraction = drawn.iter().find(|item| item.text == ".123").unwrap();
+        assert!(fraction.left > main.right);
+        assert_eq!(fraction.bottom, main.bottom);
+        assert!(fraction.top > main.top);
+        app.act(Action::Clock(ClockAction::Toggle(ClockTab::Stopwatch)), 1150);
+        app.tick(1600);
+        assert_eq!(app.state.clock_tools.milliseconds(ClockTab::Stopwatch), 150);
+    }
+
+    #[test]
+    fn countdown_completion_covers_the_current_page_until_acknowledged() {
+        let (fonts, device) = (fonts(), info());
+        let mut app = App::new(Screen::Home, W, H, PPD);
+        app.open(Screen::Clock);
+        app.state.lang = crate::Lang::Hans;
+        app.state.vibrate = true;
+        app.state.clock_tools.preset = [0, 0, 2];
+        app.act(Action::Clock(ClockAction::Toggle(ClockTab::Countdown)), 1000);
+        app.key(Key::Back, 1100);
+        let mut out = crate::Canvas::new(W, H);
+        app.compose(&mut out, &fonts, &device, "12:00", 1500);
+        let (x, y) = spot(&mut app, &fonts, &device, Action::Open(Screen::Install));
+        app.touch(Touch::Down(x, y), &fonts, 2999);
+        assert_eq!(app.tick(3000), vec![Effect::Haptic]);
+        assert!(app.tick(3001).is_empty());
+        assert!(app.touch(Touch::Up, &fonts, 3001).is_empty());
+        assert_eq!(app.screen(), Screen::Home);
+
+        crate::canvas::watch_texts();
+        app.compose(&mut out, &fonts, &device, "12:00", 3100);
+        let drawn = crate::canvas::take_watched().drawn;
+        for label in ["倒计时结束", "计时总时长", "00:02", ".000", "完成"] {
+            assert!(drawn.iter().any(|item| item.text == label), "missing {label}");
+        }
+
+        let button = crate::pages::countdown_done_button(&app.theme());
+        let (x, y) = button.centre();
+        app.touch(Touch::Down(x, y), &fonts, 3200);
+        app.touch(Touch::Up, &fonts, 3200);
+        app.tick(3300);
+        assert!(app.state.clock_tools.completed_countdown.is_none());
+        assert_eq!(app.screen(), Screen::Home);
     }
     #[test]
     fn handles_decimal_clear_backspace_and_divide_by_zero() {

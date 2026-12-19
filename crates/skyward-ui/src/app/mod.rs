@@ -110,6 +110,8 @@ pub enum Screen {
     Reboot,
     BootSwitch,
     Wipe,
+    OtherWipe,
+    WipePartition,
     /// Mounting and unmounting the slot's partitions.
     Mount,
     Install,
@@ -198,6 +200,7 @@ pub enum Screen {
     /// A new name for the entry the file page shows, typed on the screen's
     /// keyboard.
     Rename,
+    CreateFolder,
     /// The folder an entry is copied or moved to already holds that name;
     /// what to do is the user's to choose.
     Clash,
@@ -377,6 +380,11 @@ pub enum Action {
     AudioSkip(bool),
     /// Open the terminal in the folder the file manager shows.
     TerminalHere,
+    FileMenu,
+    CloseFileMenu,
+    SortFiles(FileSort),
+    FileOrder(bool),
+    NewFolder,
     /// Open the entry at this place in a place's folder: a folder to look
     /// in, or the file to install.
     ChooseEntry(usize),
@@ -589,6 +597,7 @@ pub enum Effect {
     /// Give an entry a new name; how it went comes back with
     /// [`App::renamed`].
     Rename { path: String, name: String },
+    CreateFolder { parent: String, name: String },
     /// Give an entry these permission bits; how it went comes back with
     /// [`App::mode_set`].
     SetMode { path: String, mode: u32 },
@@ -694,6 +703,7 @@ enum Drag {
     /// the editor's text, `carry` being the part of a row not yet scrolled.
     History { last: f32, carry: f32, pitch: f32 },
     Pattern,
+    CountdownDone,
     /// A finger that landed just after the panel lit; nothing it does
     /// counts until it lifts.
     Waking,
@@ -1441,7 +1451,7 @@ impl App {
         };
         let blink = self.blink_at(now).filter(|_| self.display_on).map(|(_, next)| next);
         let chord = self.chord.map(|(_, at)| at + CHORD_MS);
-        let clock = self.state.clock_tools.next_update(now, lit);
+        let clock = self.state.clock_tools.next_update(now, lit, self.visible_clock_tab());
         let glow = self.glowing().then(|| self.glow_next.unwrap_or(now));
         [self.toast.as_ref().map(|t| t.1), easing, self.idle_due(), held, repeat, blink, darkens, chord, clock, glow, self.movie_deadline(), self.decrypt_deadline(now)].into_iter().flatten().min()
     }
@@ -1470,7 +1480,7 @@ impl App {
     /// deadline goes away.
     pub fn tick(&mut self, now: u64) -> Vec<Effect> {
         let mut fx = Vec::new();
-        self.tick_clock(now);
+        fx.extend(self.tick_clock(now));
         self.tick_movie(now);
         if self.decrypt_deadline(now).is_some_and(|next| next <= now) {
             self.decrypt_paint_at = now;

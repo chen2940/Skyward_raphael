@@ -4,7 +4,7 @@ English | [简体中文](README.zh-CN.md)
 
 This port of [Skyward Recovery](https://github.com/kirklin/skyward) brings the Rust-based recovery to the **Redmi K20 Pro (`raphael`)**. One image detects both stock static and retrofit dynamic partition layouts. Installing or updating the recovery does not convert the layout.
 
-**[Download from GitHub Releases](https://github.com/chen2940/Skyward_rapheal/releases)** · [User guide (中文)](docs/raphael.md) · [Build and release](docs/build.md)
+**[Download from GitHub Releases](https://github.com/chen2940/Skyward_raphael/releases)** · [User guide (中文)](docs/raphael.md) · [Build and release](docs/build.md)
 
 ![Skyward Recovery](assets/hero.jpg)
 
@@ -27,6 +27,7 @@ Existing Raphael builds with OTA support can update online via **Settings → Sk
 - Local/OTG ROM ZIP, raw image, and ADB Sideload installation, with optional verification and low-battery toggles under **Settings → Security → Install settings**.
 - Partition mounting, layout-aware partition tools, Wi-Fi, Recovery OTA, and optional AERA plugins (**Settings → Security → AERA plugins**).
 - Boot switching for systems already configured on the device, and unified Root management for Magisk and KernelSU / Next / SukiSU (module management, detection, and verified Magisk Boot patching/rollback).
+- File sorting and folder creation, browser-based Wi-Fi file transfer, and a Clock tool with millisecond readings and a global countdown alert. See the [user guide](docs/raphael.md).
 
 Decryption and ROM compatibility vary by ROM and partition layout. Conversion, resizing, and restoring partition sizes are separate operations that can erase Data or leave the system unbootable. Back up to a computer or USB drive before using them.
 

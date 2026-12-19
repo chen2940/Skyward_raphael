@@ -121,6 +121,33 @@ pub fn f2fs_size_from_superblock(sb: &[u8; 3072]) -> Result<Option<u64>> {
     Ok(Some(blocks.checked_mul(4096).context("F2FS filesystem size overflow")?))
 }
 
+/// Identify a single-device Android filesystem from bytes 1024..4096.
+pub fn android_filesystem(sb: &[u8; 3072]) -> Result<Option<(&'static str, u64)>> {
+    let primary: &[u8; 1024] = sb[..1024].try_into()?;
+    let ext4 = primary[0x38..0x3a] == [0x53, 0xef];
+    let erofs = primary[..4] == EROFS_SUPER_MAGIC;
+    let f2fs = sb[..4] == F2FS_SUPER_MAGIC;
+    ensure!(u8::from(ext4) + u8::from(erofs) + u8::from(f2fs) <= 1, "conflicting filesystem signatures");
+    match (ext4, erofs, f2fs) {
+        (true, false, false) => Ok(ext4_size_from_superblock(primary)?.map(|bytes| ("ext4", bytes))),
+        (false, true, false) => Ok(erofs_size_from_superblock(primary)?.map(|bytes| ("erofs", bytes))),
+        (false, false, true) => Ok(f2fs_size_from_superblock(sb)?.map(|bytes| ("f2fs", bytes))),
+        _ => Ok(None),
+    }
+}
+
+/// Read and size-check an Android filesystem from a block device.
+pub fn android_filesystem_on(device: &Path) -> Result<Option<&'static str>> {
+    let mut file = File::open(device).with_context(|| format!("open {}", device.display()))?;
+    let mut superblock = [0; 3072];
+    file.seek(SeekFrom::Start(1024))?;
+    file.read_exact(&mut superblock)
+        .with_context(|| format!("read the superblock on {}", device.display()))?;
+    let Some((filesystem, size)) = android_filesystem(&superblock)? else { return Ok(None) };
+    ensure!(size <= crate::size_bytes(device)?, "{filesystem} is larger than {}", device.display());
+    Ok(Some(filesystem))
+}
+
 /// The filesystem blkid names in a line such as
 /// `/dev/block/dm-8: LABEL="data" UUID="…" TYPE="f2fs"`.
 fn named(said: &str) -> Option<String> {

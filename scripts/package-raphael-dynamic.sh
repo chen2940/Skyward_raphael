@@ -47,6 +47,8 @@ if revision.startswith("test"):
 elif int(number) != release_build:
     raise SystemExit("OTA build number does not match the release baseline")
 name = f"skyward-raphael-{revision}-b{number}" if revision.startswith("r") else f"skyward-raphael-{revision}"
+if any(path.suffix.lower() == ".zip" for path in out.iterdir()) or (out / "SHA256SUMS.release").exists():
+    raise SystemExit("Expected a build directory without existing release packages or checksums")
 asset = out / f"{name}.zip"
 with zipfile.ZipFile(asset, "x", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
     archive.write(image, "recovery.img")
@@ -57,12 +59,8 @@ with zipfile.ZipFile(asset) as archive:
         if hashlib.file_digest(source, "sha256").hexdigest() != digest:
             raise SystemExit("Archived recovery does not match the verified image")
 with asset.open("rb") as source:
-    print(f"{hashlib.file_digest(source, 'sha256').hexdigest()}  {asset}")
-# Only R8 b235 is a migration release. Older clients use this filename to
-# find the image; both names carry the exact same ZIP with the new updater.
-if (revision, number) == ("r8", "235"):
-    import shutil
-    legacy = out / f"skyward-v{version}-raphael-dual-ota-b{number}.zip"
-    with asset.open("rb") as source, legacy.open("xb") as alias:
-        shutil.copyfileobj(source, alias)
+    checksum = f"{hashlib.file_digest(source, 'sha256').hexdigest()}  {asset.name}"
+with (out / "SHA256SUMS.release").open("x", encoding="ascii") as checksums:
+    checksums.write(f"{checksum}\n")
+print(checksum)
 PYTHON

@@ -92,6 +92,9 @@ impl App {
     /// and in a place, until it reaches the place's top.
     pub(super) fn back(&mut self, now: u64) -> Vec<Effect> {
         let (l, mut fx) = (self.state.lang, Vec::new());
+        if self.screen() == Screen::Files && self.state.file_menu {
+            return self.act(Action::CloseFileMenu, now);
+        }
         if self.screen() == Screen::Install && self.state.auto_patch_menu {
             return self.act(Action::CloseAutoPatchMenu, now);
         }
@@ -316,6 +319,7 @@ impl App {
             Screen::Wallpaper if left == Screen::Decrypt => fx.push(Effect::ReadWallpapers),
             Screen::Tools if left != Screen::Aera => fx.extend(self.arrive_at(Screen::Tools)),
             Screen::Filesystem | Screen::Filesystems if left == Screen::PartWork => fx.push(Effect::ReadFilesystems),
+            Screen::OtherWipe if left == Screen::WipePartition => fx.push(Effect::ReadFilesystems),
             _ => {}
         }
         fx
@@ -345,6 +349,16 @@ impl App {
             Screen::Wallpaper => vec![Effect::ReadWallpapers],
             Screen::Mount => vec![Effect::ReadMounts],
             Screen::Filesystems => vec![Effect::ReadFilesystems],
+            Screen::Wipe | Screen::OtherWipe => {
+                self.state.wipe = [false; WIPES.len()];
+                self.state.confirm = 0.0;
+                if s == Screen::OtherWipe {
+                    self.state.filesystems = None;
+                    vec![Effect::ReadFilesystems]
+                } else {
+                    Vec::new()
+                }
+            }
             Screen::Avb => vec![Effect::ReadAvb],
             Screen::Specs => {
                 self.state.system_kernel = SystemKernel::Reading;

@@ -203,6 +203,11 @@ impl App {
                     theme.m.dp(18.0), theme.pal.text, room);
                 out.text_center_in(&f.body, lang.pick(crate::texts::date::SWIPE_TO_UNLOCK), center,
                     height * 0.90 - self.unlock_hint_rise(now), theme.m.dp(16.0), theme.pal.text, room);
+            } else if let Some(duration_ms) = self.state.clock_tools.completed_countdown {
+                let theme = self.theme();
+                let pressed = matches!(self.drag, Drag::CountdownDone);
+                pages::countdown_done(out, &theme, f, self.state.lang, duration_ms, pressed);
+                widgets::status_bar(out, &theme, f, &self.bar(clock, info), theme.pal.status);
             } else if let Some(frame) = self.movie_frame() {
                 frame.fill_video(out);
                 self.draw_movie_controls(out, f);
@@ -1043,6 +1048,7 @@ mod tests {
             Screen::Settings,
             Screen::Reboot,
             Screen::Wipe,
+            Screen::OtherWipe,
             Screen::Mount,
             Screen::Install,
             Screen::Choose(Place::Storage),

@@ -867,23 +867,41 @@ fn write_unmounted<R: Read + io::Seek>(ctx: &Context, file: &mut R, layout: &Lay
         }
         Ok(())
     })();
+    let write_started = readied.is_ok();
     let ended = readied.and_then(|()| write_image(ctx, file, layout, devices, footer));
+    let mut cleanup = Vec::new();
     for device in unmarked {
         if let Err(e) = skyward_block::set_read_only(device, true) {
-            let _ = kmsg(&format!("install: {} is left writable: {e:#}", device.display()));
+            cleanup.push(format!("restore the read-only flag on {}: {e:#}", device.display()));
         }
     }
-    for (device, mounts) in released.iter().filter(|(_, mounts)| !mounts.is_empty()) {
-        match skyward_block::mount::restore(device, mounts) {
-            Ok(()) => {
-                let _ = kmsg(&format!("install: {} is mounted again where it was", device.display()));
+    for (device, mut mounts) in released.into_iter().filter(|(_, mounts)| !mounts.is_empty()) {
+        if write_started && ended.is_err() {
+            cleanup.push(format!("{} was left unmounted after the failed write", device.display()));
+            continue;
+        }
+        let restored = (|| -> Result<()> {
+            if write_started {
+                if let Some(filesystem) = skyward_block::probe::android_filesystem_on(device)? {
+                    for mount in &mut mounts {
+                        mount.replace_filesystem(filesystem);
+                    }
+                }
             }
-            Err(e) => {
-                let _ = kmsg(&format!("install: {} is not mounted again where it was: {e:#}", device.display()));
-            }
+            skyward_block::mount::restore(device, &mounts)
+        })();
+        if let Err(error) = restored {
+            cleanup.push(format!("restore mounts of {}: {error:#}", device.display()));
         }
     }
-    ended
+    if cleanup.is_empty() {
+        return ended;
+    }
+    let cleanup = cleanup.join("\n");
+    match ended {
+        Ok(()) => Err(anyhow!("image was written, but cleanup failed: {cleanup}")),
+        Err(error) => Err(error.context(cleanup)),
+    }
 }
 
 /// Run the install script of the zip being served, `size` bytes, once the
