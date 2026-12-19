@@ -7,10 +7,7 @@ members = [
     "crates/skyward-backup",
     "crates/skyward-browser",
     "crates/skyward-block",
-    "crates/skyward-vab",
     "crates/skyward-modules",
-    "crates/skyward-omapi",
-    "crates/skyward-programs",
     "crates/skyward-ui",
     "crates/skyward-crypto",
     "crates/skyward-files",
@@ -18,13 +15,10 @@ members = [
     "crates/skyward-install",
     "crates/skyward-mtp",
     "crates/skyward-net",
-    "crates/skyward-preview",
     "crates/skyward-pack",
     "crates/skyward-sys",
     "crates/skyward-lp",
     "crates/skyward-bootimg",
-    "crates/skyward-systems",
-    "crates/skyward-system-init",
 ]
 
 [workspace.package]

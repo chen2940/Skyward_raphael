@@ -108,7 +108,7 @@ pub fn open_data_with_keys(retrofit: bool, static_raphael: bool) -> Result<Openi
         Ok(crate::retrofit::physical_entries("metadata")?.into_iter()
             .find(|entry| entry.filesystem == "ext4"))
     })().map_err(|error| format!("Raphael metadata: {error:#}"))?;
-    with_data_keys(|keys| data::open_with_metadata_fallback(keys, retrofit, metadata.as_ref()))
+    with_data_keys(|keys| data::open_with_metadata_fallback(keys, retrofit, metadata.as_ref(), static_raphael || retrofit))
 }
 
 pub fn open_data(allow_old_userdata: bool, raphael_retrofit: bool, raphael_dual_layout: bool) -> Result<Opening, String> {

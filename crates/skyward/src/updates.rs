@@ -1,21 +1,11 @@
-//! Asking the phone maker's update server for the newest system and
-//! downloading its full package; and asking GitHub for Skyward's newest
-//! release, downloading its build for the phone and writing it into the
-//! recovery partitions: on a thread of their own that tells the screen how
-//! far they have come.
+//! Download and apply Skyward Recovery updates for Raphael.
 
 use anyhow::Result;
-#[cfg(feature = "ab")]
-use anyhow::Context;
 use skyward_install::upgrade::{self, Profile};
 use skyward_net::download::{self, Damaged, Failure, NoRoom, Progress, Refused, Sum};
-use skyward_net::github::{self, Build, Newest};
+use skyward_net::github::{self, Build, Newest, Unanswered};
 use skyward_net::http::{self, Servers};
 use skyward_net::reach::{self, Reach};
-#[cfg(feature = "ab")]
-use skyward_net::release::{self, Installed, Release};
-use skyward_net::release::Unanswered;
-use skyward_vab::Slot;
 use std::num::NonZeroU64;
 use std::os::fd::RawFd;
 use std::path::{Path, PathBuf};
@@ -36,29 +26,15 @@ const TRIES: u32 = 5;
 const BETWEEN: Duration = Duration::from_secs(3);
 
 pub enum Task {
-    /// Ask `server` for the newest system for `installed`. Where that
-    /// fails, `probe`, the page that tells whether the network joined
-    /// reaches the internet, says whether the network is why.
-    #[cfg(feature = "ab")]
-    Check { server: String, probe: String, installed: Installed },
-    /// Download `release`'s full package to `path`; `server` is asked again
-    /// for where it is when the addresses it gave have run out.
-    #[cfg(feature = "ab")]
-    Download { server: String, installed: Installed, release: Release, path: PathBuf },
     /// Ask GitHub for Skyward's newest release and its zip for the phone
     /// `codename` names; where that fails, `probe` says whether the network
     /// is why.
     CheckSkyward { probe: String, codename: String, profile: Profile, installed_build: Option<NonZeroU64> },
-    /// Download `build` to `path`, check that its image is Skyward for the
-    /// phone `codename` names, and write the image into the recovery
-    /// partitions of the slot that starts next and of any other slot that
-    /// holds Skyward.
+    /// Download and validate the Raphael release, then write its recovery image.
     UpdateSkyward { build: Build, codename: String, path: PathBuf, profile: Profile, installed_build: Option<NonZeroU64> },
 }
 
 pub enum Event {
-    #[cfg(feature = "ab")]
-    Checked(Result<Option<Release>, Unanswered>),
     /// What GitHub answered of Skyward's newest release.
     SkywardChecked(Result<Newest, Unanswered>),
     /// How far the download has come, and how fast it goes, in bytes a
@@ -72,16 +48,13 @@ pub enum Event {
 
 pub enum End {
     Downloaded,
-    /// Skyward's build is in the recovery partitions of these slots.
-    Updated(Vec<Slot>),
+    Updated,
     Stopped,
     Failed(Failure),
     /// Skyward's build could not go in, or where it goes could not be told:
     /// why. Nothing was written.
     NotWritten(String),
-    /// Writing Skyward's build into the recovery partitions of these slots
-    /// failed, after some of it was written: why.
-    WriteFailed(Vec<Slot>, String),
+    WriteFailed(String),
 }
 
 pub struct Worker {
@@ -106,56 +79,17 @@ impl Worker {
                 // The package's exact length is asked of where it is
                 // downloaded from: the server gives it rounded, in units
                 // of 1024. Without it the rounded one shows.
-                #[cfg(feature = "ab")]
-                Task::Check { server, probe, installed } => {
-                    let a = http::agent(servers.clone());
-                    *using.lock().expect("the agent is not held by a thread that panicked") = Some(a.clone());
-                    let mut answer = release::ask(&a, &server, &installed).map_err(|e| unanswered(&e, &server, &probe, &servers));
-                    if let Ok(Some(r)) = &mut answer {
-                        match release::length(&a, &r.urls[0]) {
-                            Ok(length) => r.length = Some(length),
-                            Err(e) => {
-                                let _ = skyward_sys::kmsg(&format!("how long {} is: {e:#}", r.name));
-                            }
-                        }
-                    }
-                    tell(Event::Checked(answer));
-                }
                 // A signed address runs out a day after the server gave
                 // it: once one is turned down, the server is asked again
                 // for where the package is.
-                #[cfg(feature = "ab")]
-                Task::Download { server, installed, release, path } => {
-                    let mut asked_again = false;
-                    let mut refused = |a: &ureq::Agent| {
-                        if asked_again {
-                            return Again::Retry;
-                        }
-                        asked_again = true;
-                        match release::ask(a, &server, &installed) {
-                            Ok(Some(fresh)) if fresh.md5 == release.md5 => Again::From(fresh.urls),
-                            Ok(_) => Again::End(End::Failed(Failure::Changed)),
-                            Err(again) => {
-                                let _ = skyward_sys::kmsg(&format!("asking where {} is: {again:#}", release.name));
-                                Again::Retry
-                            }
-                        }
-                    };
-                    let sum = Sum::Md5(release.md5.clone());
-                    let open = |a: &_, url: &str, progress: &mut dyn FnMut(Progress)| download::fetch(a, url, &path, &sum, &stopping, progress);
-                    let end = fetch(&servers, release.urls.clone(), &release.name, &stopping, &using, &tell, &open, &mut refused);
-                    tell(Event::Ended(end));
-                }
                 Task::CheckSkyward { probe, codename, profile, installed_build } => {
                     let a = http::agent(servers.clone());
                     *using.lock().expect("the agent is not held by a thread that panicked") = Some(a.clone());
-                    let latest = if profile.is_raphael() { github::RAPHAEL_LATEST } else { github::LATEST };
-                    let answer = if profile.is_raphael() {
-                        installed_build.ok_or_else(|| anyhow::anyhow!("install a numbered Raphael release manually first"))
-                            .and_then(|build| github::ask_raphael(&a, skyward_info::VERSION, build))
-                    } else {
-                        github::ask(&a, &codename, skyward_info::VERSION)
-                    }.map_err(|e| unanswered(&e, latest, &probe, &servers));
+                    let answer = (|| {
+                        anyhow::ensure!(codename == "raphael" && profile.is_raphael(), "updating requires the unified Raphael recovery profile");
+                        let build = installed_build.ok_or_else(|| anyhow::anyhow!("install a numbered Raphael release manually first"))?;
+                        github::ask_raphael(&a, skyward_info::VERSION, build)
+                    })().map_err(|e| unanswered(&e, github::RAPHAEL_LATEST, &probe, &servers));
                     tell(Event::SkywardChecked(answer));
                 }
                 // GitHub's API hands the zip out at a short-lived address
@@ -250,8 +184,6 @@ enum Again {
     From(Vec<String>),
     /// Try again, as after any other failure.
     Retry,
-    #[cfg(feature = "ab")]
-    End(End),
 }
 
 /// Download the package `name`, whose digest is `sum`, to `path`, from
@@ -330,8 +262,6 @@ fn fetch(
                     url = 0;
                     continue;
                 }
-                #[cfg(feature = "ab")]
-                Again::End(end) => return end,
                 Again::Retry => {}
             }
         }
@@ -350,33 +280,20 @@ fn fetch(
     }
 }
 
-/// Write the image in the zip at `path`, once it is Skyward for the phone
-/// `codename` names, into the recovery partitions of the slot that starts
-/// next and of any other slot that holds Skyward, telling how far that has
-/// come.
+/// Validate and write the image in the zip at `path` to Raphael's recovery partition.
 fn write(path: &Path, codename: &str, profile: Profile, advertised: Option<NonZeroU64>, installed: Option<NonZeroU64>, tell: &dyn Fn(Event)) -> End {
     let dir = Path::new(skyward_block::BY_NAME);
-    let ready = || -> Result<(Vec<u8>, Vec<Slot>)> {
-        if profile.is_raphael() {
-            let installed = installed.ok_or_else(|| anyhow::anyhow!("install a numbered Raphael release manually first"))?;
-            let image = upgrade::unzip_raphael(path)?;
-            let embedded = upgrade::check_raphael(&image)?;
-            anyhow::ensure!(Some(embedded) == advertised, "the Raphael OTA build number does not match the downloaded image");
-            anyhow::ensure!(embedded > installed, "the Raphael OTA build is not newer than this recovery");
-            return Ok((image, Vec::new()));
-        }
-        #[cfg(feature = "ab")]
-        {
-            let image = upgrade::unzip(path)?;
-            upgrade::check(&image, codename)?;
-            let next = skyward_vab::boot::next_slot().context("ask which slot starts next")?;
-            Ok((image, upgrade::slots(dir, next)?))
-        }
-        #[cfg(not(feature = "ab"))]
-        anyhow::bail!("this build cannot update {codename} with an A/B recovery image");
+    let ready = || -> Result<Vec<u8>> {
+        anyhow::ensure!(codename == "raphael" && profile.is_raphael(), "updating requires the unified Raphael recovery profile");
+        let installed = installed.ok_or_else(|| anyhow::anyhow!("install a numbered Raphael release manually first"))?;
+        let image = upgrade::unzip_raphael(path)?;
+        let embedded = upgrade::check_raphael(&image)?;
+        anyhow::ensure!(Some(embedded) == advertised, "the Raphael OTA build number does not match the downloaded image");
+        anyhow::ensure!(embedded > installed, "the Raphael OTA build is not newer than this recovery");
+        Ok(image)
     };
-    let (image, slots) = match ready() {
-        Ok(ready) => ready,
+    let image = match ready() {
+        Ok(image) => image,
         Err(e) => return End::NotWritten(format!("{e:#}")),
     };
     let mut told: Option<Instant> = None;
@@ -386,21 +303,14 @@ fn write(path: &Path, codename: &str, profile: Profile, advertised: Option<NonZe
             told = Some(Instant::now());
         }
     };
-    let written = if profile.is_raphael() {
-        upgrade::write_raphael(dir, &image, &mut progress)
-    } else {
-        #[cfg(feature = "ab")]
-        { upgrade::write(dir, &image, &slots, &mut progress) }
-        #[cfg(not(feature = "ab"))]
-        Err(anyhow::anyhow!("this build cannot write an A/B recovery image"))
-    };
-    let _ = skyward_sys::kmsg(&format!("Skyward's build written (profile={profile:?}, slots={slots:?}): {written:?}"));
+    let written = upgrade::write_raphael(dir, &image, &mut progress);
+    let _ = skyward_sys::kmsg(&format!("Skyward's build written: {written:?}"));
     match written {
-        Ok(()) => End::Updated(slots),
+        Ok(()) => End::Updated,
         // The first part written is told at once, so nothing told is
         // nothing written.
         Err(e) if told.is_none() => End::NotWritten(format!("{e:#}")),
-        Err(e) => End::WriteFailed(slots, format!("{e:#}")),
+        Err(e) => End::WriteFailed(format!("{e:#}")),
     }
 }
 

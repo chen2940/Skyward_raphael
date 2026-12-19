@@ -26,14 +26,13 @@ use crate::texts;
 use crate::theme::Theme;
 use crate::widgets::{self, Bar, Bolt, Cap, Layer, WlanMark};
 use skyward_info::DeviceInfo;
-use skyward_install::{Event, ImageKind, Outcome, Place as FlashPlace, Reflash, Refusal, Stage, Target as FlashTarget};
+#[cfg(test)]
+use skyward_install::Place as FlashPlace;
+use skyward_install::{Event, ImageKind, Outcome, Refusal, Stage, Target as FlashTarget};
 use skyward_net::download::{Failure, Progress};
-use skyward_net::github::{Build, Newest};
-use skyward_net::release::{Release, Unanswered};
+use skyward_net::github::{Build, Newest, Unanswered};
 use skyward_net::supplicant::Security;
 use skyward_net::wlan::{Joined, Network, Power, Stage as Joining, Traffic, Wlan};
-use skyward_systems::{Overview, Who};
-use skyward_vab::{BootSlots, Hold, Slot, SnapshotState, Standing};
 
 mod act;
 mod backup;
@@ -68,12 +67,10 @@ mod relabel;
 mod scroll;
 mod skyward;
 mod state;
-mod systems;
 mod terminal;
 mod tools;
 #[cfg(test)]
 mod testing;
-mod update;
 mod wipe;
 mod wlan;
 
@@ -91,10 +88,8 @@ pub use root::*;
 pub use relabel::*;
 pub use skyward::*;
 pub use state::*;
-pub use systems::*;
 pub use terminal::*;
 pub use tools::*;
-pub use update::*;
 pub use wipe::*;
 pub use wlan::*;
 
@@ -179,9 +174,6 @@ pub enum Screen {
     TimeZones(Region),
     /// Saving the logs, as a bug report asks for them.
     Logs,
-    /// Where an update the system installed stands, and merging it into
-    /// the slot it went to.
-    Update,
     /// Skyward's newest release, and updating to it: its build for the
     /// phone downloaded and written into the recovery partitions.
     SkywardUpdate,
@@ -189,11 +181,6 @@ pub enum Screen {
     License,
     /// The interface typeface and the terms it is used under.
     FontLicense,
-    /// Which slot the phone starts from next.
-    Slot,
-    /// The installed system and the one Skyward installed beside it: which
-    /// of them starts, switching between them, and taking the other away.
-    Systems,
     /// The phone's own fastbootd serving the computer's fastboot, and where
     /// to go from it. Its only page, worked with the keys: the partitions
     /// the touchscreen runs from are left out while fastbootd rewrites
@@ -248,8 +235,6 @@ pub enum Confirm {
     Flash,
     Backup,
     Restore,
-    /// Start next from the slot chosen on the slot page.
-    Slot,
     /// Erase all user data, as the system offered when it could not start.
     FactoryReset,
     PostInstallWipe,
@@ -257,26 +242,13 @@ pub enum Confirm {
     DeleteEntry,
     /// Delete the backup the restore page shows.
     DeleteBackup,
-    /// Install the update that waits to be agreed to.
-    Install,
-    /// Install an update that erases all user data after it.
-    InstallWipe,
     /// Run the install script of the zip that waits to be agreed to.
     RunScript,
-    /// Merge the update that waits in the slot the phone runs from.
-    Merge,
     /// Give the data partition's files the SELinux labels the installed
     /// system's rules give them.
     Relabel,
     /// Do to the partition the filesystem page shows what it chose.
     Filesystem,
-    /// Switch to the system picked on the systems page, and restart into
-    /// it.
-    SwitchSystem,
-    /// Take the other system away.
-    RemoveSystem,
-    /// Install the system the installer holds with the room chosen.
-    InstallSystem,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -352,8 +324,6 @@ pub enum Action {
     Sideload,
     /// Send the image to one of the partitions it fits.
     FlashPartition(usize),
-    /// Send the image to these slots.
-    FlashSlots(Pick),
     /// Leave the recovery for this target at once.
     RebootTo(Target),
     /// Stop fastboot and bring the recovery's own pages up, without
@@ -388,13 +358,6 @@ pub enum Action {
     LogsTo(usize),
     /// Save the logs ticked where they are to go.
     ExportLogs,
-    /// Pick this slot to start next; a swipe then switches to it.
-    PickSlot(Slot),
-    /// Pick this system to start next; a swipe then switches to it.
-    PickSystem(Who),
-    /// Give the root of the system being installed the size at this place
-    /// in those offered.
-    SystemSize(usize),
     /// A key of the on-screen keyboard.
     Type(Cap),
     /// A key of the row above the keyboard, the terminal's or the editor's.
@@ -477,14 +440,6 @@ pub enum Action {
     PickSecurity(Security),
     /// Close the list open over the page, choosing nothing.
     CloseChoices,
-    /// Ask the update server for the newest system.
-    CheckUpdate,
-    /// Download the newest system's full package, or carry on downloading
-    /// it.
-    Download,
-    StopDownload,
-    /// Install the full package downloaded.
-    InstallDownloaded,
     /// Ask GitHub for Skyward's newest release.
     CheckSkyward,
     /// Download the newest release's build for the phone and write it into
@@ -574,30 +529,12 @@ pub enum Effect {
     InstallPath(String),
     /// Write the image the installer holds to `partition`, which lies in
     /// `place`, in the slots `pick` means there.
-    Flash { partition: String, place: FlashPlace, pick: Pick },
+    Flash { partition: String },
     /// Stop waiting for the computer, for where an image goes, or for an
     /// update to be agreed to.
     Cancel,
     /// Read the slot's partitions for the mount page, which has just opened.
     ReadMounts,
-    /// Read what the boot control holds of the slots, telling it with
-    /// [`App::set_boot_slots`].
-    ReadSlots,
-    /// Have the bootloader start this slot next, telling how it went with
-    /// [`App::slot_switched`].
-    SetSlot(Slot),
-    /// Read the systems for the systems page, telling them with
-    /// [`App::set_systems`].
-    ReadSystems,
-    /// Write this system's boot set into the boot partitions and restart
-    /// into it, telling of a switch that did not go with
-    /// [`App::systems_work_failed`].
-    SwitchSystem(Who),
-    /// Take the other system away, telling how it went with
-    /// [`App::set_systems`] or [`App::systems_work_failed`].
-    RemoveSystem,
-    /// Install the system the installer holds with a root of `size` bytes.
-    InstallSystem { size: u64 },
     /// Mount the slot's partition with this base name, such as `system`.
     Mount(String),
     /// Unmount the slot's partition with this base name.
@@ -712,8 +649,6 @@ pub enum Effect {
     DeleteBackup { place: Place, name: String },
     /// Stop the backup under way, or the check before a restore.
     StopBackup,
-    /// Read where the update stands, telling it with [`App::set_update`].
-    ReadUpdate,
     /// Turn the WLAN on or off; how it stands comes back with
     /// [`App::set_wlan`].
     Wlan(bool),
@@ -722,13 +657,6 @@ pub enum Effect {
     JoinSavedWlan { saved: SavedNetwork, security: Security },
     SetWlanSaved { network: SavedNetwork, save: bool, disconnect: bool },
     LeaveWlan,
-    /// Ask the update server for the newest system, telling what it
-    /// answered with [`App::update_checked`].
-    CheckUpdate,
-    /// Download `release`'s full package into [`DOWNLOADS`], telling how it
-    /// goes with [`App::download_progress`] and [`App::download_ended`].
-    Download(Release),
-    StopDownload,
     /// Ask GitHub for Skyward's newest release, telling what it answered
     /// with [`App::skyward_checked`].
     CheckSkyward,
@@ -737,9 +665,6 @@ pub enum Effect {
     /// [`App::skyward_ended`].
     UpdateSkyward(Build),
     StopSkywardUpdate,
-    /// Merge the update that waits in the slot the phone runs from,
-    /// telling how it goes with [`App::set_update`].
-    Merge,
 }
 
 enum Drag {

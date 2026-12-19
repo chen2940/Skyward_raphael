@@ -67,8 +67,6 @@ pub struct Erase {
 /// Why erasing did not start, or stopped short.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EraseStop {
-    /// An update has to be finished by the system first.
-    Update(Hold),
     /// The system does not make an emptied data partition afresh as it
     /// starts, so it is not erased this way.
     NotRebuilt,

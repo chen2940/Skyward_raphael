@@ -37,8 +37,8 @@ pub enum SkywardStage {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SkywardEnd {
-    /// The build is in the recovery partitions of these slots.
-    Updated(Vec<Slot>),
+    /// The build is in the recovery partition.
+    Updated,
     /// The download was stopped; what it downloaded is kept to go on from.
     Stopped,
     /// The download did not end with the build whole.
@@ -46,9 +46,8 @@ pub enum SkywardEnd {
     /// The build could not go in, or where it goes could not be told: why.
     /// Nothing was written.
     NotWritten(String),
-    /// Writing it into the recovery partitions of these slots failed, after
-    /// some of it was written: why.
-    WriteFailed(Vec<Slot>, String),
+    /// Writing the recovery partition failed after some bytes were written.
+    WriteFailed(String),
 }
 
 impl App {
@@ -92,12 +91,12 @@ mod tests {
 
     fn skyward_newest(newer: bool) -> Newest {
         Newest {
-            version: "0.1.4".into(),
+            version: "R8".into(),
             newer,
             build: Some(Build {
-                name: "skyward-v0.1.4-ishtar-OS3.0.308.0.WMACNXM.zip".into(),
-                url: "https://api.github.com/repos/kirklin/skyward/releases/assets/719751598".into(),
-                link: "https://github.com/kirklin/skyward/releases/download/v0.1.4/skyward-v0.1.4-ishtar-OS3.0.308.0.WMACNXM.zip".into(),
+                name: "skyward-raphael-r8-b234.zip".into(),
+                url: "https://api.github.com/repos/chen2940/Skyward_rapheal/releases/assets/42".into(),
+                link: "https://github.com/chen2940/Skyward_rapheal/releases/download/v0.6.1.raphael.r8/skyward-raphael-r8-b234.zip".into(),
                 size: 42_739_608,
                 sha256: "62b66f7d13a0eb6c9af3359b5ec6f9c223fd9a86b1f8abab3e9d2646cb2ce534".into(),
             }),
@@ -114,7 +113,7 @@ mod tests {
         app.state.wlan = Some(Wlan::default());
         app.refresh();
         assert!(!offered(&mut app), "a phone that keeps no recovery partition in each slot");
-        app.state.recovery_partitions = true;
+        app.state.raphael_layout = Some(false);
         app.refresh();
         assert!(tap(&mut app, &f, &i, Action::Open(Screen::SkywardUpdate)).is_empty(), "nothing is asked without a network");
         assert!(tap(&mut app, &f, &i, Action::CheckSkyward).is_empty());
@@ -141,7 +140,7 @@ mod tests {
         assert!(!app.frame(&f, &i).hits.iter().any(|h| h.action == Action::StopSkywardUpdate), "writing goes on to its end");
         app.key(Key::Back, 2100);
         assert_eq!(app.screen(), Screen::SkywardUpdate, "nor is the page left while the build is written");
-        app.skyward_ended(SkywardEnd::Updated(vec![Slot::A, Slot::B]), 3000);
+        app.skyward_ended(SkywardEnd::Updated, 3000);
         assert_eq!(tap_at(&mut app, &f, &i, Action::RebootTo(Target::Recovery), 5000), vec![Effect::Reboot(Target::Recovery)]);
         app.key(Key::Back, 5100);
         assert_eq!(app.screen(), Screen::Settings);
@@ -152,7 +151,7 @@ mod tests {
         let (f, i) = (fonts(), info());
         let mut app = App::new(Screen::Settings, W, H, PPD);
         app.state.wlan = Some(connected("Skyward"));
-        app.state.recovery_partitions = true;
+        app.state.raphael_layout = Some(false);
         app.refresh();
         assert_eq!(tap(&mut app, &f, &i, Action::Open(Screen::SkywardUpdate)), vec![Effect::CheckSkyward]);
         app.skyward_checked(Err(Unanswered::Failed("GitHub answered 403 Forbidden: API rate limit exceeded".into())));

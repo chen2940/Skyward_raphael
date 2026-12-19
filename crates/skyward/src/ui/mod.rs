@@ -22,18 +22,12 @@ use crate::filework;
 use crate::haptics::Haptics;
 use crate::relabel;
 use crate::input::{boottime_ms, monotonic_ms, Event, Inputs};
-#[cfg(feature = "ab")]
-use crate::merge;
 use crate::partwork;
 use crate::pty;
 use crate::readings::{Reading, Readings};
 use crate::secure;
 use crate::remembered::{self, Credential, Credentials};
-#[cfg(feature = "ab")]
-use crate::services;
 use crate::settings;
-#[cfg(feature = "ab")]
-use crate::systems;
 use crate::updates;
 use crate::wipe::{self, Eraser, Step};
 use crate::wlan;
@@ -47,21 +41,11 @@ use skyward_install::asked::{self, Needs};
 use skyward_install::{Detach, Installer, Options};
 use skyward_sys::bcb::{self, Work, REFORMATS};
 use skyward_sys::control::{Control, Request};
-#[cfg(feature = "ab")]
-use skyward_sys::Power;
-#[cfg(feature = "ab")]
-use skyward_net::download::{self, Failure};
 use skyward_net::http::Servers;
 use skyward_net::supplicant::Security;
-#[cfg(feature = "ab")]
-use skyward_net::release::{Installed, Release, Unanswered};
 use skyward_net::wlan::{Power as WlanPower, Stage as Joining, Wlan};
 use skyward_sys::sleep::{Sleeper, Slept};
 use skyward_sys::uevent;
-#[cfg(feature = "ab")]
-use skyward_systems::Who;
-#[cfg(feature = "ab")]
-use skyward_ui::app::{DownloadEnd, Have, DOWNLOADS};
 use skyward_ui::app::{
     App, Asked, BackupAt, ClashChoice, Data, Effect, EraseStop, FileOp, FileTask, FsAction, GptRestoreInfo, GPT_CAPACITIES,
     ItemEnd, ItemState, JobEnd, Keys, MountFailure, Part, PartKind, PartStop, Place,
@@ -71,8 +55,6 @@ use skyward_ui::app::{
 use skyward_ui::settings::Keeper;
 use skyward_ui::surface::kms::KmsSurface;
 use skyward_ui::{Canvas, Fonts, Lang, Surface};
-#[cfg(feature = "ab")]
-use skyward_vab::{Merge, Standing};
 use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -172,7 +154,6 @@ fn step(choice: Wipe) -> Step {
 /// How erasing stopped, as its page tells it.
 fn erase_stop(stop: wipe::Stop) -> EraseStop {
     match stop {
-        wipe::Stop::Refused(wipe::Refusal::Update(hold)) => EraseStop::Update(hold),
         wipe::Stop::Refused(wipe::Refusal::NotRebuilt) => EraseStop::NotRebuilt,
         wipe::Stop::Refused(wipe::Refusal::NoCache) => EraseStop::NoCache,
         wipe::Stop::Closed(why) => EraseStop::Closed(why),
@@ -188,7 +169,7 @@ fn erase_stop(stop: wipe::Stop) -> EraseStop {
 fn reset_layout(cfg: &DeviceConfig) -> wipe::ResetLayout {
     if cfg.raphael_retrofit {
         wipe::ResetLayout::RaphaelDynamic
-    } else if cfg.raphael_image() || (cfg.standalone_vendor && cfg.device.codename == "raphael" && !cfg.device.ab) {
+    } else if cfg.raphael_image() || (cfg.standalone_vendor && cfg.device.codename == "raphael") {
         wipe::ResetLayout::RaphaelStandard
     } else {
         wipe::ResetLayout::Generic
@@ -314,12 +295,6 @@ fn rescue_target(target: &str) -> (Target, bool) {
 /// How a partition's work ended, as its page tells it.
 fn item_end(item: partwork::Item) -> ItemEnd {
     match item {
-        #[cfg(feature = "ab")]
-        partwork::Item::Erased => ItemEnd::Erased,
-        #[cfg(feature = "ab")]
-        partwork::Item::Unshared => ItemEnd::Unshared,
-        #[cfg(feature = "ab")]
-        partwork::Item::NotShared(filesystem) => ItemEnd::NotShared(filesystem),
         partwork::Item::Fixed(Fixed::Clean) => ItemEnd::Clean,
         partwork::Item::Fixed(Fixed::Fixed) => ItemEnd::Fixed,
         partwork::Item::Made => ItemEnd::Made,
@@ -332,10 +307,6 @@ fn item_end(item: partwork::Item) -> ItemEnd {
 /// Why work on whole partitions stopped, as its page tells it.
 fn part_stop(stop: partwork::Stop) -> PartStop {
     match stop {
-        #[cfg(feature = "ab")]
-        partwork::Stop::Refused(refusal) => PartStop::Refused(refusal),
-        #[cfg(feature = "ab")]
-        partwork::Stop::Unmounted(base) => PartStop::Unmounted(base),
         partwork::Stop::Failed(why) => PartStop::Failed(why),
     }
 }
@@ -441,52 +412,9 @@ fn show_closed(app: &mut App, closed: &[Closed]) -> Result<()> {
     Ok(())
 }
 
-/// What the phone's boot control holds of the slots, or why it cannot be
-/// asked.
-#[cfg(feature = "ab")]
-fn read_slots() -> Result<skyward_vab::BootSlots, String> {
-    let read = || -> Result<skyward_vab::BootSlots> {
-        let (binder, hardware) = (skyward_binder::driver::Binder::open()?, skyward_binder::driver::Binder::hardware()?);
-        let control = skyward_vab::boot::BootControl::open(&binder, &hardware)?;
-        control.slots()
-    };
-    read().map_err(|e| format!("{e:#}"))
-}
 
-/// Have the bootloader start `slot` next and give what the boot control
-/// holds of the slots then, unless an update is in flight: it set the
-/// slot it needs itself.
-#[cfg(feature = "ab")]
-fn set_slot(slot: skyward_vab::Slot) -> Result<skyward_vab::BootSlots, String> {
-    let set = || -> Result<skyward_vab::BootSlots> {
-        let state = skyward_vab::snapshot_state()?;
-        ensure!(state == skyward_vab::SnapshotState::None, "an update is in flight ({state:?}), and it set the slot it needs");
-        // The second system starts only from the slot its boot set was put
-        // in, and the installed system's goes back there first.
-        skyward_systems::install::ensure_installed()?;
-        let (binder, hardware) = (skyward_binder::driver::Binder::open()?, skyward_binder::driver::Binder::hardware()?);
-        let control = skyward_vab::boot::BootControl::open(&binder, &hardware)?;
-        control.set_active(slot)?;
-        skyward_sys::kmsg(&format!("slot {} starts next", slot.letter()))?;
-        control.slots()
-    };
-    set().map_err(|e| format!("{e:#}"))
-}
 
-/// What has to happen before an update writes over the installed system's
-/// partitions: the files the phone's own programs run from stay in memory,
-/// and the booted slot's partitions come off.
-#[cfg(feature = "ab")]
-fn detach(services: Vec<Service>) -> Detach {
-    Box::new(move || {
-        let slot = skyward_vab::current_slot()?.context("not an A/B phone")?;
-        let mounted = skyward_vab::mounted_partitions(slot)?;
-        let busy = services::pin(&services, &mounted)?;
-        skyward_vab::release_partitions(slot, &busy)
-    })
-}
 
-#[cfg(not(feature = "ab"))]
 fn detach(_services: Vec<Service>) -> Detach {
     Box::new(|| anyhow::bail!("no Raphael logical partition detach handler"))
 }
@@ -497,7 +425,6 @@ fn detach(_services: Vec<Service>) -> Detach {
 /// install script runs.
 fn install_options(app: &App, raphael: bool) -> Options {
     Options {
-        keep: app.state.keep_recovery && app.state.recovery_partitions,
         check_signature: app.state.check_signature,
         verify_install: app.state.verify_install,
         allow_low_battery: app.state.allow_low_battery,
@@ -513,48 +440,8 @@ fn wlan_worker(w: &Option<wlan::Worker>) -> Result<&wlan::Worker> {
     w.as_ref().context("the phone's WLAN is not brought up")
 }
 
-/// The installed system, as the update server is told of it.
-#[cfg(feature = "ab")]
-fn installed(cfg: &DeviceConfig, info: &skyward_info::DeviceInfo) -> Result<Installed> {
-    let slot = info.slot.context("only an A/B phone is updated")?;
-    let props = skyward_info::installed_props(slot)?;
-    let prop = |name: &str| props.get(name).cloned().with_context(|| format!("the installed system says no {name}"));
-    Ok(Installed {
-        device: prop("ro.product.mod_device")?,
-        version: prop(&cfg.device.os_version_prop)?,
-        android: prop("ro.build.version.release")?,
-        unlocked: skyward_block::boot_param("androidboot.flash.locked")?.as_deref() == Some("0"),
-    })
-}
 
-/// Where `release`'s full package is downloaded to.
-#[cfg(feature = "ab")]
-fn downloaded(release: &Release) -> PathBuf {
-    Path::new(skyward_crypto::data::SDCARD).join(DOWNLOADS).join(&release.name)
-}
 
-/// What internal storage holds of `release`'s full package; nothing while it
-/// cannot be read.
-#[cfg(feature = "ab")]
-fn have(app: &App, release: &Release) -> Have {
-    if !app.state.data.storage_open() {
-        return Have::Nothing;
-    }
-    let path = downloaded(release);
-    let size = |p: &Path| match fs::metadata(p) {
-        Ok(m) => Some(m.len()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => {
-            let _ = skyward_sys::kmsg(&format!("read {}: {e}", p.display()));
-            None
-        }
-    };
-    match (size(&path), size(&download::partial(&path))) {
-        (Some(whole), _) => Have::Whole(whole),
-        (None, Some(part)) => Have::Part(part),
-        (None, None) => Have::Nothing,
-    }
-}
 
 /// Wait until a device, the installer or the recovery socket has something,
 /// or `timeout_ms` passes.
@@ -742,21 +629,6 @@ struct Pages<'a> {
     /// Backing up or restoring under way.
     backuper: Option<backup::Worker>,
     restore_remaps_system: bool,
-    /// An update's merge followed: one the recovery found under way, which
-    /// the kernel took up again as the snapshots were mapped, or one started
-    /// on the update page.
-    #[cfg(feature = "ab")]
-    merger: Option<merge::Merger>,
-    /// The second system's work, on a phone that can hold one.
-    #[cfg(feature = "ab")]
-    systems_worker: Option<systems::Worker>,
-    /// A switch the system asked for, under way; then the phone starts the
-    /// system switched to.
-    #[cfg(feature = "ab")]
-    switch_asked: bool,
-    /// A switch went through and the phone is restarting into the system.
-    #[cfg(feature = "ab")]
-    switched: bool,
     /// The DNS servers the network joined gave, for looking names up.
     servers: Servers,
     /// The WLAN, on a phone whose driver the recovery brings up.
@@ -766,11 +638,6 @@ struct Pages<'a> {
     wlan_attempt: Option<WlanAttempt>,
     wlan_attempt_id: u64,
     scanned_at: Instant,
-    /// Asking the update server, and downloading the full package.
-    #[cfg(feature = "ab")]
-    checker: Option<updates::Worker>,
-    #[cfg(feature = "ab")]
-    downloader: Option<updates::Worker>,
     /// Asking GitHub for Skyward's newest release, and updating to it.
     skyward_checker: Option<updates::Worker>,
     skyward_updater: Option<updates::Worker>,
@@ -885,7 +752,7 @@ impl<'a> Pages<'a> {
             app.enable_wake_lock();
         }
         app.state.raphael_layout = cfg.raphael_dual_layout.then_some(cfg.raphael_retrofit);
-        app.state.raphael_security = raphael && !cfg.device.ab;
+        app.state.raphael_security = raphael;
         app.state.raphael_boot_switch = crate::raphael_boot::supported(cfg);
         if cfg.raphael_dual_layout {
             match crate::raphael_resize::choices() {
@@ -924,7 +791,6 @@ impl<'a> Pages<'a> {
                 app.set_system_backup_available(!cfg.raphael_waiting_for_rom);
             }
             backup::Layout::Static => app.enable_stock_backup(),
-            backup::Layout::Slotted => {}
         }
         if app.state.only_a_internal_backup {
             match crate::raphael_parts::backup_choices(cfg.raphael_retrofit, cfg.raphael_waiting_for_rom) {
@@ -949,10 +815,6 @@ impl<'a> Pages<'a> {
         app.set_now(unix_now()?);
         // The home page tells of a restart into the slot the system does not
         // run from now: an update or a switch left for the next boot.
-        #[cfg(feature = "ab")]
-        if info.slot.is_some() {
-            app.set_boot_slots(read_slots());
-        }
         app.set_asked(asked(&request));
         // A page sliding over another draws on three screens' worth of canvas
         // besides the panel's: made ready now, the first slide finds them so.
@@ -980,44 +842,10 @@ impl<'a> Pages<'a> {
             }
         };
         app.state.phone_logs = cfg.wipe.logs.len();
-        // Skyward lives in a recovery partition of each slot where the phone
-        // has them, and the install page then offers to keep it there. Such a
-        // phone holds a second system where it also has boot and init_boot
-        // partitions in both slots, which a switch writes.
-        #[cfg(feature = "ab")]
-        let devices = Path::new(skyward_block::BY_NAME);
-        #[cfg(feature = "ab")]
-        let both = |base: &str| -> Result<bool> { Ok(devices.join(format!("{base}_a")).try_exists()? && devices.join(format!("{base}_b")).try_exists()?) };
-        #[cfg(feature = "ab")]
-        {
-            app.state.recovery_partitions = cfg.device.ab && both("recovery")?;
-            app.state.dual_boot = app.state.recovery_partitions && both("boot")? && both("init_boot")?;
-        }
-        // The second system's work; the systems are read at once, for the home
-        // page to name the one that starts, once a switch cut off before is
-        // finished.
-        #[cfg(feature = "ab")]
-        let systems_worker = match app.state.dual_boot {
-            true => Some(systems::Worker::start(cfg.device.os_version_prop.clone())?),
-            false => None,
-        };
         // fastbootd may write the boot partitions, which the installed system's
         // boot set goes back into first, and finds /metadata as it was; why the
         // boot set could not go back is shown, and fastboot goes on, as the way
         // left to repair the phone.
-        #[cfg(feature = "ab")]
-        if fastboot && app.state.dual_boot {
-            let metadata = Path::new("/metadata");
-            let mounted = mount::is_mount_point(metadata)?;
-            let put_back = skyward_systems::install::ensure_installed();
-            if !mounted && mount::is_mount_point(metadata)? {
-                mount::umount(metadata)?;
-            }
-            if let Err(e) = put_back {
-                skyward_sys::kmsg(&format!("the installed system's boot set did not go back before fastboot: {e:#}"))?;
-                app.report(&format!("{e:#}"), monotonic_ms());
-            }
-        }
         Ok(Pages {
             cfg,
             raphael_waiting_for_rom: cfg.raphael_waiting_for_rom,
@@ -1094,14 +922,6 @@ impl<'a> Pages<'a> {
             relabeler: None,
             backuper: None,
             restore_remaps_system: false,
-            #[cfg(feature = "ab")]
-            merger: None,
-            #[cfg(feature = "ab")]
-            systems_worker,
-            #[cfg(feature = "ab")]
-            switch_asked: false,
-            #[cfg(feature = "ab")]
-            switched: false,
             servers: Arc::new(Mutex::new(Vec::new())),
             wlan: None,
             saved_wlan: None,
@@ -1109,10 +929,6 @@ impl<'a> Pages<'a> {
             wlan_attempt: None,
             wlan_attempt_id: 0,
             scanned_at: Instant::now(),
-            #[cfg(feature = "ab")]
-            checker: None,
-            #[cfg(feature = "ab")]
-            downloader: None,
             skyward_checker: None,
             skyward_updater: None,
             shell: None,
@@ -1187,67 +1003,18 @@ impl<'a> Pages<'a> {
                     }
                 }
             }
-            #[cfg(feature = "ab")]
-            Work::WipeAb { package_size } => {
-                self.app.part_work_started(PartKind::Disable, true);
-                self.part_worker = Some(partwork::Worker::start(partwork::Task::Disable { package_size: *package_size })?);
-            }
-            #[cfg(feature = "ab")]
-            Work::UnshareBlocks => {
-                let slot = skyward_vab::current_slot()?.context("not an A/B phone")?;
-                self.app.part_work_started(PartKind::Unshare, true);
-                self.part_worker = Some(partwork::Worker::start(partwork::Task::Unshare { slot })?);
-            }
             // The installed system is asked for by a word, and the second by
             // its id.
-            #[cfg(feature = "ab")]
-            Work::SwitchSystem { to } => match self.systems_worker.as_mut() {
-                Some(worker) => {
-                    self.app.switch_asked(if to == "installed" { Who::Installed } else { Who::Other });
-                    worker.send(systems::Task::SwitchNamed(to.clone()));
-                    self.switch_asked = true;
-                }
-                // A phone that cannot hold a second system has none to switch
-                // to, and the request is done with.
-                None => {
-                    skyward_sys::kmsg(&format!("asked to switch to the system {to:?}, which this phone cannot hold"))?;
-                    bcb::clear(&self.misc)?;
-                    self.kept = false;
-                }
-            },
             // The second system's start stopped and brought the recovery up to
             // say why; it still starts next, unless the user switches.
-            #[cfg(feature = "ab")]
-            Work::SystemStopped => {
-                let why = self.request.reason.clone().unwrap_or_default();
-                skyward_sys::kmsg(&format!("the second system's start stopped: {why}"))?;
-                if self.app.state.dual_boot {
-                    self.app.system_stopped(why);
-                }
-            }
             Work::Menu | Work::Exit | Work::Fastboot | Work::PromptWipeData | Work::Unsupported(_) => {}
-            #[cfg(not(feature = "ab"))]
             Work::WipeAb { .. } | Work::UnshareBlocks | Work::SwitchSystem { .. } | Work::SystemStopped => {
                 anyhow::bail!("unsupported request for an unslotted recovery")
             }
         }
         // A switch asked for finishes one cut off before itself; fastboot leaves
         // /metadata to fastbootd until the recovery's pages come up.
-        #[cfg(feature = "ab")]
-        if let (Some(worker), false, false) = (self.systems_worker.as_mut(), self.switch_asked, self.fastboot) {
-            worker.send(systems::Task::Resume);
-        }
-        #[cfg(feature = "ab")]
-        if let Some(slot) = self.info.slot {
-            let standing = skyward_vab::standing(slot)?;
-            if matches!(standing, Standing::Merging(_)) && skyward_vab::snapshots_mapped(slot)? {
-                skyward_sys::kmsg("the update's merge goes on")?;
-                self.merger = Some(merge::Merger::start(slot, false)?);
-            }
-            self.app.set_update(standing);
-        }
         self.scanned_at = Instant::now();
-        self.app.state.update_server = cfg!(feature = "ab") && cfg.update.is_some();
         self.drive_at = Instant::now();
         Ok(())
     }
@@ -1371,14 +1138,8 @@ impl<'a> Pages<'a> {
         self.relabel_told(now);
         self.parts_told(now)?;
         self.backup_told(now);
-        #[cfg(feature = "ab")]
-        self.merge_told(now)?;
-        #[cfg(feature = "ab")]
-        self.systems_told(now)?;
         self.wlan_told(now)?;
         self.keep_settings(now)?;
-        #[cfg(feature = "ab")]
-        self.updates_told(now)?;
         self.skyward_told(now)?;
         self.decrypt_told(now)?;
         self.media_told(now);
@@ -1658,10 +1419,6 @@ impl<'a> Pages<'a> {
         if let Some(b) = &self.backuper {
             fds.push(b.fd());
         }
-        #[cfg(feature = "ab")]
-        if let Some(m) = &self.merger {
-            fds.push(m.fd());
-        }
         if let Some(d) = &self.decryptor {
             fds.push(d.fd());
         }
@@ -1682,23 +1439,11 @@ impl<'a> Pages<'a> {
         if let Some(w) = &self.wlan {
             fds.push(w.fd());
         }
-        #[cfg(feature = "ab")]
-        if let Some(c) = &self.checker {
-            fds.push(c.fd());
-        }
-        #[cfg(feature = "ab")]
-        if let Some(d) = &self.downloader {
-            fds.push(d.fd());
-        }
         if let Some(c) = &self.skyward_checker {
             fds.push(c.fd());
         }
         if let Some(u) = &self.skyward_updater {
             fds.push(u.fd());
-        }
-        #[cfg(feature = "ab")]
-        if let Some(s) = &self.systems_worker {
-            fds.push(s.fd());
         }
         fds.push(self.readings.fd());
         let waiting = wait(&fds, timeout);
@@ -1755,10 +1500,6 @@ impl<'a> Pages<'a> {
     }
 
     fn ab_busy(&self) -> bool {
-        #[cfg(feature = "ab")]
-        return self.merger.is_some() || self.checker.is_some() || self.downloader.is_some()
-            || self.systems_worker.as_ref().is_some_and(systems::Worker::busy);
-        #[cfg(not(feature = "ab"))]
         false
     }
 
@@ -1789,14 +1530,8 @@ impl Pages<'_> {
         let told = self.installer.as_ref().map(Installer::events).unwrap_or_default();
         for ev in told {
             let finished = matches!(ev, Told::Finished(_));
-            let installed = matches!(ev, Told::Finished(Outcome::Installed { .. } | Outcome::Ran { .. }));
-            let wipe_after = matches!(ev, Told::Finished(Outcome::Installed { wipe: true, .. }));
+            let installed = matches!(ev, Told::Finished(Outcome::Ran { .. }));
             let script_cache = matches!(ev, Told::Finished(Outcome::Ran { wipe_cache: true, .. }));
-            // A second system installed is read for the pages to show.
-            if matches!(ev, Told::Done(Outcome::SystemInstalled { .. }) | Told::Finished(Outcome::SystemInstalled { .. })) {
-                #[cfg(feature = "ab")]
-                self.systems_worker.as_mut().context("a second system went in on a phone that cannot hold one")?.send(systems::Task::Read);
-            }
             eprintln!("install {ev:?}");
             match &ev {
                 // Rescue's own erasing tells rescue how it went once it
@@ -1895,7 +1630,7 @@ impl Pages<'_> {
                 if let Some((baseline, outcome)) = patch_outcome {
                     // A script that needs a subsequent wipe must finish that work normally.
                     // Do not store a Boot rollback on a volume about to be erased.
-                    if !leaves && !wipe_after && !(cache_after && self.app.state.cache_partition) {
+                    if !leaves && !(cache_after && self.app.state.cache_partition) {
                         self.start_post_install_patch(baseline, outcome, now);
                     } else {
                         self.app.state.root.post_install_message = Some(self.app.state.lang.among(
@@ -1906,12 +1641,7 @@ impl Pages<'_> {
                         self.app.install(Told::Finished(outcome), now);
                     }
                 }
-                if wipe_after {
-                    ensure!(self.eraser.is_none(), "erasing is under way already");
-                    let interlock = self.wlan.as_ref().and_then(wlan::Worker::interlock);
-                    self.eraser = Some(factory_reset(&mut self.app, &self.cfg, false, false, None, interlock)?);
-                    self.erase_leaves = leaves;
-                } else if cache_after && self.app.state.cache_partition {
+                if cache_after && self.app.state.cache_partition {
                     ensure!(self.eraser.is_none(), "erasing is under way already");
                     self.eraser = Some(parts_wipe(
                         &mut self.app, self.cfg, vec![Step::Cache], false, None, None,
@@ -2077,6 +1807,11 @@ impl Pages<'_> {
                         self.app.data_unmounted();
                     }
                 }
+                partwork::Event::GptAlreadyStock => {
+                    self.layout_restart_required = false;
+                    self.app.gpt_already_stock(now);
+                    self.part_worker = None;
+                }
                 partwork::Event::BootSwitchBlocked => self.app.state.boot_switch_recovery_only = true,
                 partwork::Event::Ended(index, item, said) => {
                     skyward_sys::kmsg(&format!("partition work: item {index} ended as {item:?}"))?;
@@ -2090,6 +1825,7 @@ impl Pages<'_> {
                     let asked = work.asked;
                     let switching = matches!(work.kind, PartKind::SwitchLayout);
                     let boot_switch = matches!(work.kind, PartKind::BootSwitch(_));
+                    let boot_already_current = boot_switch && work.layout_stage == 0;
                     // What the system asked for is done with either way,
                     // and the phone leaves on its own once it went
                     // through every partition.
@@ -2111,7 +1847,7 @@ impl Pages<'_> {
                     }
                     if boot_switch && whole {
                         self.leave = Target::System;
-                        self.leave_at = Some(now + LEAVE_AFTER_MS);
+                        self.leave_at = Some(if boot_already_current { now } else { now + LEAVE_AFTER_MS });
                     }
                     if boot_switch && !whole && !self.app.state.boot_switch_recovery_only {
                         self.layout_restart_required = false;
@@ -2164,85 +1900,7 @@ impl Pages<'_> {
         }
     }
 
-    /// What the merge followed told.
-    #[cfg(feature = "ab")]
-    fn merge_told(&mut self, now: u64) -> Result<()> {
-        let Some(m) = &self.merger else { return Ok(()) };
-        let slot = self.info.slot.context("only an A/B phone merges an update")?;
-        for ev in m.events() {
-            match ev {
-                merge::Event::Looked(look) => {
-                    eprintln!("merge {look:?}");
-                    self.app.set_update(match look {
-                        Merge::Going(done) => Standing::Merging(done),
-                        Merge::Done | Merge::NeedsReboot => Standing::Merged,
-                        Merge::Failed(code) => Standing::Failed(code),
-                        Merge::Cancelled | Merge::Idle(_) => skyward_vab::standing(slot)?,
-                    });
-                }
-                merge::Event::Failed(why) => {
-                    skyward_sys::kmsg(&format!("the update did not merge: {why}"))?;
-                    self.app.report(&skyward_ui::fmt::merge_failed(self.app.state.lang, &why), now);
-                    self.app.set_update(skyward_vab::standing(slot)?);
-                }
-            }
-        }
-        // Merged or not, the phone's readings say where the update
-        // stands now.
-        if m.ended() {
-            self.merger = None;
-            self.read_at = Instant::now();
-            read_details(self.cfg, &mut self.info, &mut self.unread.details)?;
-            self.app.refresh();
-        }
-        Ok(())
-    }
 
-    /// What the work on the two systems told.
-    #[cfg(feature = "ab")]
-    fn systems_told(&mut self, now: u64) -> Result<()> {
-        let Some(worker) = &mut self.systems_worker else { return Ok(()) };
-        for ev in worker.events() {
-            let lang = self.app.state.lang;
-            match ev {
-                systems::Event::Resumed(to) => {
-                    skyward_sys::kmsg(&format!("a switch cut off before is finished, and the {to:?} system starts next"))?;
-                    self.app.report(skyward_ui::fmt::switch_resumed(lang), now);
-                }
-                systems::Event::NotResumed(why) => {
-                    skyward_sys::kmsg(&format!("a switch cut off before is not finished: {why}"))?;
-                    self.app.report(&skyward_ui::fmt::switch_unfinished(lang, &why), now);
-                }
-                systems::Event::Switched(to) => {
-                    skyward_sys::kmsg(&format!("the {to:?} system starts next"))?;
-                    // A switch the system asked for is done with.
-                    if self.switch_asked {
-                        self.done_with_request()?;
-                    }
-                    self.switch_asked = false;
-                    if self.can_leave_for(Target::System, now)? {
-                        self.switched = true;
-                        skyward_sys::power(Power::System)?;
-                    }
-                }
-                systems::Event::Failed(why) => {
-                    skyward_sys::kmsg(&format!("work on the systems failed: {why}"))?;
-                    if self.switch_asked {
-                        self.done_with_request()?;
-                    }
-                    self.switch_asked = false;
-                    self.app.systems_work_failed(&why, now);
-                }
-                // The page stays as it is while the phone restarts.
-                systems::Event::Read(read) => {
-                    if !self.switched {
-                        self.app.set_systems(read);
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
 
     /// What the WLAN told; its page scans again now and then while it
     /// shows, as the stock settings do. A system clock set to the time a
@@ -2424,54 +2082,6 @@ impl Pages<'_> {
         Ok(())
     }
 
-    /// What asking the update server, and downloading the system's full
-    /// package, told.
-    #[cfg(feature = "ab")]
-    fn updates_told(&mut self, now: u64) -> Result<()> {
-        let told = self.checker.as_ref().map(updates::Worker::events).unwrap_or_default();
-        let mut checked = false;
-        for ev in told {
-            let updates::Event::Checked(answer) = ev else { unreachable!("asking the server downloads nothing") };
-            let have = match &answer {
-                Ok(Some(release)) => have(&self.app, release),
-                _ => Have::Nothing,
-            };
-            self.app.update_checked(answer, have);
-            checked = true;
-        }
-        if checked {
-            self.checker = None;
-        }
-        let told = self.downloader.as_ref().map(updates::Worker::events).unwrap_or_default();
-        let mut fetched = false;
-        for ev in told {
-            match ev {
-                updates::Event::Progress(progress, rate) => self.app.download_progress(progress, rate),
-                updates::Event::Ended(end) => {
-                    let release = self.app.state.newest().context("a download is of the newest system")?.clone();
-                    let end = match end {
-                        updates::End::Downloaded => DownloadEnd::Downloaded,
-                        updates::End::Stopped => DownloadEnd::Stopped,
-                        updates::End::Failed(why) => DownloadEnd::Failed(why),
-                        updates::End::Updated(_) | updates::End::NotWritten(_) | updates::End::WriteFailed(..) => {
-                            unreachable!("a system's full package is only downloaded")
-                        }
-                    };
-                    skyward_sys::kmsg(&format!("downloading {} ended: {end:?}", release.name))?;
-                    let have = have(&self.app, &release);
-                    self.app.download_ended(end, have, now);
-                    fetched = true;
-                }
-                updates::Event::Checked(_) | updates::Event::SkywardChecked(_) | updates::Event::Writing { .. } => {
-                    unreachable!("a download asks nothing of its own, and writes nothing")
-                }
-            }
-        }
-        if fetched {
-            self.downloader = None;
-        }
-        Ok(())
-    }
 
     /// What asking GitHub for Skyward's newest release, and updating to it,
     /// told.
@@ -2495,19 +2105,17 @@ impl Pages<'_> {
                 updates::Event::Writing { done, total } => self.app.skyward_progress(SkywardStage::Write { done, total }, 0),
                 updates::Event::Ended(end) => {
                     let end = match end {
-                        updates::End::Updated(slots) => SkywardEnd::Updated(slots),
+                        updates::End::Updated => SkywardEnd::Updated,
                         updates::End::Stopped => SkywardEnd::Stopped,
                         updates::End::Failed(why) => SkywardEnd::Download(why),
                         updates::End::NotWritten(why) => SkywardEnd::NotWritten(why),
-                        updates::End::WriteFailed(slots, why) => SkywardEnd::WriteFailed(slots, why),
+                        updates::End::WriteFailed(why) => SkywardEnd::WriteFailed(why),
                         updates::End::Downloaded => unreachable!("Skyward's build is written once it is downloaded"),
                     };
                     skyward_sys::kmsg(&format!("updating Skyward ended: {end:?}"))?;
                     self.app.skyward_ended(end, now);
                     updated = true;
                 }
-                #[cfg(feature = "ab")]
-                updates::Event::Checked(_) => unreachable!("an update asks nothing of its own"),
                 updates::Event::SkywardChecked(_) => unreachable!("an update asks nothing of its own"),
             }
         }
@@ -3241,10 +2849,11 @@ impl Pages<'_> {
                 }
             }
             Effect::ReadGptRestore => {
-                let result = crate::raphael_resize::restore_capacity().map(|bytes| GptRestoreInfo {
+                let result = crate::raphael_resize::stock_restore_status().map(|(bytes, already_stock)| GptRestoreInfo {
                     bytes,
                     detected: crate::raphael_gpt::stock_capacity(bytes),
                     compatible: GPT_CAPACITIES.map(|capacity| crate::raphael_gpt::stock_capacity_matches(bytes, capacity)),
+                    already_stock,
                 });
                 self.app.state.gpt_restore = Some(result.map_err(|err| format!("{err:#}")));
                 self.app.refresh();
@@ -3308,50 +2917,11 @@ impl Pages<'_> {
                     self.installer = Some(Installer::open(PathBuf::from(path), detach, options)?);
                 }
             }
-            Effect::Flash { partition, place, pick: _pick } => {
-                let slots = if matches!(place, skyward_install::image::Place::Single | skyward_install::image::Place::RetrofitLogical) {
-                    Vec::new()
-                } else {
-                    #[cfg(not(feature = "ab"))]
-                    anyhow::bail!("Raphael does not flash boot slots");
-                    #[cfg(feature = "ab")]
-                    {
-                        let slot = skyward_vab::current_slot()?.context("not an A/B phone")?;
-                        _pick.slots(place, slot)
-                    }
-                };
-                self.installer.as_ref().context("no installer holds an image")?.flash(partition, slots);
-            }
+            Effect::Flash { partition } => self.installer.as_ref().context("no installer holds an image")?.flash(partition),
             Effect::Cancel => self.cancel_install(now)?,
             Effect::ReadMounts => self.app.set_mounts(self.mounts()),
-            #[cfg(feature = "ab")]
-            Effect::ReadSlots => self.app.set_boot_slots(read_slots()),
-            #[cfg(feature = "ab")]
-            Effect::SetSlot(slot) => self.app.slot_switched(set_slot(slot), now),
-            #[cfg(feature = "ab")]
-            Effect::ReadSystems => self.systems()?.send(systems::Task::Read),
             // An install still under way may yet write the boot
             // partitions; a switch waits for it.
-            #[cfg(feature = "ab")]
-            Effect::SwitchSystem(to) => {
-                if self.installer.is_some() {
-                    self.app.systems_work_failed(self.app.state.lang.pick(INSTALL_UNFINISHED), now);
-                } else {
-                    skyward_sys::kmsg(&format!("switching to the {to:?} system, as the systems page asked"))?;
-                    self.systems()?.send(systems::Task::Switch(to));
-                }
-            }
-            #[cfg(feature = "ab")]
-            Effect::RemoveSystem => {
-                if self.installer.is_some() {
-                    self.app.systems_work_failed(self.app.state.lang.pick(INSTALL_UNFINISHED), now);
-                } else {
-                    skyward_sys::kmsg("removing the second system, as the systems page asked")?;
-                    self.systems()?.send(systems::Task::Remove);
-                }
-            }
-            #[cfg(feature = "ab")]
-            Effect::InstallSystem { size } => self.installer.as_ref().context("no installer holds a system")?.install_system(size),
             // The decrypt page shows meanwhile that the work is
             // under way, and takes nothing more until it is done.
             Effect::OpenData => {
@@ -3456,30 +3026,6 @@ impl Pages<'_> {
                 return Ok(self.app.backup_deleted(deleted, now));
             }
             Effect::StopBackup => self.backuper.as_ref().context("there is no backup or restore to stop")?.stop(),
-            Effect::ReadUpdate => {
-                #[cfg(feature = "ab")]
-                // The update page can also open on a single-slot phone.
-                if let Some(slot) = self.info.slot {
-                    // A merge in progress reports its own status.
-                    if self.merger.is_none() {
-                        let standing = skyward_vab::standing(slot).unwrap_or_else(|error| {
-                            let _ = skyward_sys::kmsg(&format!("read update status: {error:#}"));
-                            Standing::Unknown
-                        });
-                        self.app.set_update(standing);
-                    }
-                    // An update in the other slot starts with that slot,
-                    // which a system's updater may not have set yet.
-                    self.app.set_boot_slots(read_slots());
-                }
-            }
-            #[cfg(feature = "ab")]
-            Effect::Merge => {
-                ensure!(self.merger.is_none(), "the update is being merged already");
-                let slot = self.info.slot.context("only an A/B phone merges an update")?;
-                skyward_sys::kmsg("merging the update, as the update page asked")?;
-                self.merger = Some(merge::Merger::start(slot, true)?);
-            }
             Effect::Wlan(true) if self.raphael_rom_mounts() && (self.installer.is_some() || self.pending.is_some()) => {
                 self.app.set_wlan(Wlan::default());
                 self.app.report(self.app.state.lang.pick(INSTALL_UNFINISHED), now);
@@ -3505,18 +3051,6 @@ impl Pages<'_> {
             Effect::LeaveWlan => {
                 self.wlan_attempt = None;
                 wlan_worker(&self.wlan)?.send(wlan::Command::Leave);
-            }
-            #[cfg(feature = "ab")]
-            Effect::CheckUpdate => self.check_update()?,
-            #[cfg(feature = "ab")]
-            Effect::Download(release) => self.download(release, now)?,
-            #[cfg(feature = "ab")]
-            Effect::StopDownload => self.downloader.as_ref().context("there is no download to stop")?.stop(),
-            #[cfg(not(feature = "ab"))]
-            Effect::ReadSlots | Effect::SetSlot(_) | Effect::ReadSystems | Effect::SwitchSystem(_) | Effect::RemoveSystem
-            | Effect::InstallSystem { .. } | Effect::Merge
-            | Effect::CheckUpdate | Effect::Download(_) | Effect::StopDownload => {
-                anyhow::bail!("this feature requires an A/B build")
             }
             Effect::CheckSkyward => {
                 ensure!(self.skyward_checker.is_none(), "GitHub is being asked already");
@@ -3622,12 +3156,6 @@ impl Pages<'_> {
         Ok(Vec::new())
     }
 
-    /// The second system's work, which only a phone that can hold a second
-    /// system has.
-    #[cfg(feature = "ab")]
-    fn systems(&mut self) -> Result<&mut systems::Worker> {
-        self.systems_worker.as_mut().context("this phone holds no second system")
-    }
 
     fn old_userdata_mapped(&self) -> Result<bool> {
         Ok(self.cfg.device.codename == "raphael"
@@ -3637,7 +3165,7 @@ impl Pages<'_> {
     fn close_data(&mut self, now: u64) -> Result<()> {
         use skyward_crypto::data::{MOUNT, SDCARD};
         if self.settings_busy() || self.decryptor.is_some() || self.worker.is_some()
-            || self.app.state.downloading() || self.skyward_updater.is_some()
+            || self.skyward_updater.is_some()
         {
             self.app.report(self.raphael_partition_notice(), now);
             return Ok(());
@@ -3915,12 +3443,6 @@ impl Pages<'_> {
             }
             relabel::raphael_rule_files(self.cfg.raphael_retrofit)
         } else {
-            #[cfg(feature = "ab")]
-            {
-                let slot = skyward_vab::current_slot()?.context("not an A/B phone")?;
-                relabel::rule_files(slot)
-            }
-            #[cfg(not(feature = "ab"))]
             anyhow::bail!("SELinux relabeling is unavailable on this device");
         };
         match rules {
@@ -4046,7 +3568,6 @@ impl Pages<'_> {
             device: self.cfg.device.codename.clone(),
             system: self.info.os_version.clone(),
             android: self.info.android.clone(),
-            efs: self.cfg.backup.efs.clone(),
             skipped: self.cfg.backup.data_skipped.clone(),
         };
         self.backuper = Some(backup::Worker::start(backup::Task::Backup(task))?);
@@ -4061,7 +3582,7 @@ impl Pages<'_> {
         let layout = backup::Layout::for_device(self.cfg);
         let old_data_overlap = parts[1] || parts[2] || parts[3]
             || images.iter().any(|name| skyward_backup::raphael_image_needs_rom(name));
-        if layout.only_a() && old_data_overlap && self.old_userdata_mapped()? {
+        if old_data_overlap && self.old_userdata_mapped()? {
             self.app.report(self.app.state.lang.among(
                 "旧 data 与 system 共用空间。请先备份到 USB OTG，再初始化新 userdata 后恢复。",
                 "舊 data 與 system 共用空間。請先備份到 USB OTG，再初始化新 userdata 後還原。",
@@ -4092,7 +3613,6 @@ impl Pages<'_> {
             images,
             password,
             device: self.cfg.device.codename.clone(),
-            efs: self.cfg.backup.efs.clone(),
             android: self.info.android.clone(),
             skipped: self.cfg.backup.data_skipped.clone(),
             detach,
@@ -4103,40 +3623,7 @@ impl Pages<'_> {
         Ok(())
     }
 
-    /// Ask the update server for the newest system. What the installed
-    /// system is called is the page's to report when it cannot be read.
-    #[cfg(feature = "ab")]
-    fn check_update(&mut self) -> Result<()> {
-        ensure!(self.checker.is_none(), "the update server is being asked already");
-        let server = self.cfg.update.as_ref().context("the phone's update server is not known")?.server.clone();
-        let probe = self.cfg.wlan.as_ref().context("the phone's WLAN is not brought up")?.probe.clone();
-        match installed(self.cfg, &self.info) {
-            Ok(installed) => {
-                self.checker = Some(updates::Worker::start(updates::Task::Check { server, probe, installed }, self.servers.clone())?)
-            }
-            Err(e) => self.app.update_checked(Err(Unanswered::Failed(format!("{e:#}"))), Have::Nothing),
-        }
-        Ok(())
-    }
 
-    /// Download `release`'s full package into internal storage.
-    #[cfg(feature = "ab")]
-    fn download(&mut self, release: Release, now: u64) -> Result<()> {
-        ensure!(self.downloader.is_none(), "the full package is being downloaded already");
-        let server = self.cfg.update.as_ref().context("the phone's update server is not known")?.server.clone();
-        let path = downloaded(&release);
-        match installed(self.cfg, &self.info) {
-            Ok(installed) => {
-                let task = updates::Task::Download { server, installed, release, path };
-                self.downloader = Some(updates::Worker::start(task, self.servers.clone())?);
-            }
-            Err(e) => {
-                let have = have(&self.app, &release);
-                self.app.download_ended(DownloadEnd::Failed(Failure::Other(format!("{e:#}"))), have, now);
-            }
-        }
-        Ok(())
-    }
 
     /// Leave fastboot for the recovery's pages. init stops fastbootd as the
     /// port goes through "none"; then the slot's partitions come up as at
@@ -4165,12 +3652,7 @@ impl Pages<'_> {
         } else {
             skyward_sys::usb::switch(skyward_sys::usb::resting(), USB_TIMEOUT)?;
         }
-        #[cfg(feature = "ab")]
-        if self.cfg.device.ab {
-            let slot = skyward_vab::current_slot()?.context("not an A/B phone")?;
-            crate::prepare(self.cfg, slot)?;
-        }
-        if !self.cfg.device.ab && let Err(e) = crate::prepare_unslotted(self.cfg, false) {
+        if let Err(e) = crate::prepare_unslotted(self.cfg, false) {
             skyward_sys::kmsg(&format!("unslotted ROM mounts and services not prepared: {e:#}"))?;
         }
         self.prewarm_recovery(true);
@@ -4179,10 +3661,6 @@ impl Pages<'_> {
         self.fastboot = false;
         self.app.enter_recovery();
         self.finish_startup()?;
-        #[cfg(feature = "ab")]
-        if let Some(w) = self.systems_worker.as_mut() {
-            w.send(systems::Task::Resume);
-        }
         Ok(())
     }
 

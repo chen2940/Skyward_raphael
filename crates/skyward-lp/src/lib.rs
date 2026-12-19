@@ -18,7 +18,6 @@ pub const ATTR_SLOT_SUFFIXED: u32 = 1 << 1;
 pub const ATTR_UPDATED: u32 = 1 << 2;
 pub const ATTR_DISABLED: u32 = 1 << 3;
 
-pub const HEADER_FLAG_VIRTUAL_AB_DEVICE: u32 = 1 << 0;
 pub const HEADER_FLAG_OVERLAYS_ACTIVE: u32 = 1 << 1;
 
 const GEOMETRY_MAGIC: u32 = 0x616c_4467;

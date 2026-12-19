@@ -58,10 +58,6 @@ pub mod ramdisk {
     pub const MONO_LICENSE: &str = "skyward/KirkMono-OFL.txt";
     /// The recovery service binary init starts.
     pub const RECOVERY: &str = "system/bin/recovery";
-    /// The first program of a system installed beside the installed one,
-    /// which Skyward puts in that system's init_boot image: linked
-    /// statically, since it runs before any system's libraries are there.
-    pub const SYSTEM_INIT: &str = "skyward/system-init";
     /// The commands install scripts written for other recoveries run that
     /// Skyward answers itself: 7za, avbctl, resetprop and zstd, which a
     /// stock recovery does not carry, and unzip, whose stock version holds
@@ -130,26 +126,6 @@ pub struct DeviceConfig {
     /// The phone's WLAN, on phones whose driver the recovery brings up.
     #[serde(default)]
     pub wlan: Option<Wlan>,
-    /// Where the phone maker answers which system is the newest, on phones
-    /// whose server the recovery knows.
-    #[serde(default)]
-    pub update: Option<Update>,
-    /// The stock build the recovery is made on.
-    #[serde(default)]
-    pub stock: Option<Stock>,
-}
-
-/// The stock build a recovery is made on: the phone maker's full update
-/// package of it, whose recovery partition the recovery is built on top
-/// of, and that partition as it should come out of the package.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct Stock {
-    /// The build's version, such as OS4.0.4.0.XPACNXM.
-    pub version: String,
-    /// Where the package is downloaded from, over HTTPS.
-    pub package: String,
-    /// The recovery partition's SHA-256, in lowercase hex.
-    pub recovery: String,
 }
 
 /// What brings the phone's WLAN up inside a recovery, which loads none of
@@ -230,14 +206,6 @@ pub struct Firmware {
     /// still ends bringing the WLAN up.
     #[serde(default)]
     pub optional: bool,
-}
-
-/// The phone maker's update server, which the stock updater asks about the
-/// installed system.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct Update {
-    /// Where the questions are sent.
-    pub server: String,
 }
 
 /// What a backup takes in and leaves out beyond what every Android phone
@@ -337,8 +305,6 @@ pub struct Device {
     pub brand: String,
     #[serde(default)]
     pub model: String,
-    #[serde(default = "default_true")]
-    pub ab: bool,
     /// SoC marketing name shown on the About page.
     #[serde(default)]
     pub soc: Option<Names>,
@@ -616,12 +582,11 @@ impl DeviceConfig {
         ensure!(!cfg.raphael_dual_layout || cfg.raphael_retrofit, "raphael_dual_layout requires the Raphael retrofit base");
         ensure!(cfg.raphael_ota_build.is_none() || cfg.raphael_dual_layout, "rolling build numbers require the unified Raphael profile");
         if cfg.raphael_retrofit {
-            ensure!(cfg.device.codename == "raphael" && !cfg.device.ab && !cfg.standalone_vendor
+            ensure!(cfg.device.codename == "raphael" && !cfg.standalone_vendor
                 && cfg.display.boot_font.is_none(),
                 "raphael_retrofit requires unslotted raphael without stock vendor or a boot font");
         }
         if let Some(font) = &cfg.display.boot_font {
-            ensure!(!cfg.device.ab, "[display.boot_font] requires a non-A/B device");
             ensure!(font.offset > 0 && font.offset.is_multiple_of(4096), "[display.boot_font] invalid offset");
             ensure!((1..=32 * 1024 * 1024).contains(&font.size), "[display.boot_font] invalid size");
             ensure!(font.offset.checked_add(font.size as u64).is_some(), "[display.boot_font] range overflows");
@@ -701,25 +666,11 @@ impl DeviceConfig {
                 ensure!(path.has_root() && plain && path.file_name().is_some(), "[[owners]] paths: {file} is not an absolute path to a file");
             }
         }
-        if let Some(stock) = &cfg.stock {
-            let name = stock.package.rsplit('/').next().unwrap_or_default();
-            ensure!(
-                stock.package.starts_with("https://") && name.ends_with(".zip") && name.contains(&stock.version) && !stock.version.is_empty(),
-                "[stock] package: {} is not an HTTPS address of the full package of {}",
-                stock.package,
-                stock.version
-            );
-            ensure!(
-                stock.recovery.len() == 64 && stock.recovery.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
-                "[stock] recovery: {} is not a SHA-256 in lowercase hex",
-                stock.recovery
-            );
-        }
         if let Some(wlan) = &cfg.wlan {
             ensure!(!wlan.raphael_standalone_radio || (cfg.raphael_dual_layout && wlan.raphael_radio && wlan.modules.is_empty()),
                 "standalone Raphael WLAN requires the dual-layout image and its built-in driver");
             if wlan.raphael_radio {
-                ensure!(cfg.device.codename == "raphael" && !cfg.device.ab && (cfg.standalone_vendor || cfg.raphael_retrofit)
+                ensure!(cfg.device.codename == "raphael" && (cfg.standalone_vendor || cfg.raphael_retrofit)
                     && cfg.firmware.as_ref().is_some_and(|firmware| firmware.partition == "modem"),
                     "[wlan] raphael_radio requires a single-slot Raphael vendor and modem firmware");
             }
@@ -760,41 +711,13 @@ mod tests {
 
     #[test]
     fn parses_minimal() {
-        let cfg = DeviceConfig::parse("[device]\ncodename = \"nezha\"\n").unwrap();
-        assert_eq!(cfg.device.codename, "nezha");
-        assert!(cfg.device.ab);
+        let cfg = DeviceConfig::parse("[device]\ncodename = \"raphael\"\n").unwrap();
+        assert_eq!(cfg.device.codename, "raphael");
         assert_eq!(cfg.device.os_version_prop, "ro.build.display.id");
         assert_eq!(cfg.modules.sources, default_module_sources());
         assert!(cfg.modules.load.is_empty());
-        assert_eq!((cfg.firmware, cfg.wlan, cfg.update), (None, None, None), "a phone may have none of them");
+        assert_eq!((cfg.firmware, cfg.wlan), (None, None), "a phone may have none of them");
         assert_eq!(cfg.logd, None, "a recovery's own logd usually has all it needs");
-    }
-
-    #[test]
-    fn nezha_gives_its_logd_the_libraries_its_recovery_leaves_out() {
-        let cfg = DeviceConfig::parse(include_str!("../../../devices/nezha.toml")).unwrap();
-        let logd = cfg.logd.expect("the 17 Ultra's recovery leaves out what its logd loads");
-        assert_eq!(logd.libraries, ["/mnt/system/system/lib64/libsysutils.so", "/mnt/system/system/lib64/libcap.so"]);
-        let ishtar = DeviceConfig::parse(include_str!("../../../devices/ishtar.toml")).unwrap();
-        assert_eq!(ishtar.logd, None, "the 13 Ultra's recovery carries both");
-    }
-
-    #[test]
-    fn ishtar_clicks_with_a_waveform_its_driver_keeps() {
-        let cfg = DeviceConfig::parse(include_str!("../../../devices/ishtar.toml")).unwrap();
-        let haptics = cfg.haptics.expect("the 13 Ultra has a motor");
-        assert_eq!((haptics.click, haptics.resonance.as_deref()), (Some(0), Some("/sys/class/qcom-haptics/lra_frequency_hz")));
-        assert_eq!(haptics.strength, Strength { lightest: 0.5, strongest: 1.0 });
-        assert!(!haptics.scale_samples, "its strength is the magnitude its driver is given");
-    }
-
-    #[test]
-    fn socrates_clicks_with_samples_made_as_strong_as_the_slider_says() {
-        let cfg = DeviceConfig::parse(include_str!("../../../devices/socrates.toml")).unwrap();
-        let haptics = cfg.haptics.expect("the K60 Pro has a motor");
-        assert_eq!((haptics.click, haptics.resonance.as_deref()), (None, Some("/sys/class/qcom-haptics/lra_frequency_hz")));
-        assert_eq!(haptics.strength, Strength { lightest: 0.15, strongest: 1.0 });
-        assert!(haptics.scale_samples, "its driver plays samples at two strengths alone");
     }
 
     #[test]
@@ -847,37 +770,6 @@ mod tests {
     }
 
     #[test]
-    fn parses_nezha() {
-        let cfg = DeviceConfig::parse(include_str!("../../../devices/nezha.toml")).unwrap();
-        assert_eq!(cfg.device.codename, "nezha");
-        assert_eq!(cfg.device.os_version_prop, "ro.mi.os.version.incremental");
-        let soc = cfg.device.soc.expect("nezha names its SoC");
-        assert_eq!(soc.hans, "第五代骁龙®8至尊版移动平台");
-        assert_eq!(soc.en, "Snapdragon® 8 Elite Gen 5 Mobile Platform");
-        assert_eq!(cfg.display.width, 1200);
-        assert_eq!(cfg.display.diagonal, Some(6.9));
-        assert_eq!(cfg.modules.load, ["synaptics_tcm2"]);
-        assert_eq!(
-            cfg.touch.writes,
-            [Write { path: "/sys/class/touch/touch_dev/enable_touch_raw".into(), value: "0".into() }],
-            "its controller reports positions itself"
-        );
-        assert_eq!(cfg.firmware, Some(FirmwarePartition { partition: "modem".into() }));
-        assert_eq!(cfg.partitions.mounted, ["persist"], "the secure world keeps its own files there");
-        let [post_boot] = &cfg.services[..] else { panic!("one program: those that use the phone's keys are read from the phone's own partitions") };
-        assert_eq!(post_boot.path, "/vendor/bin/sh");
-        assert!(post_boot.oneshot, "the system's own settings for after start are made once");
-        assert_eq!(post_boot.args, ["/vendor/bin/init.kernel.post_boot.sh"]);
-        assert_eq!(post_boot.libraries, ["/system/lib64", "/vendor/lib64"], "it loads the recovery's own libraries first");
-        let haptics = cfg.haptics.expect("the 17 Ultra has a motor");
-        assert_eq!((haptics.click, haptics.resonance.as_deref()), (None, Some("/sys/class/qcom-haptics/lra_frequency_hz")), "its click is made");
-        assert_eq!(haptics.strength, Strength { lightest: 0.25, strongest: 0.75 }, "past three quarters the motor rattles");
-        assert_eq!(cfg.backup.efs, ["modemst1", "modemst2", "fsg", "fsc", "persist"]);
-        assert!(cfg.backup.data_skipped.contains(&"vendor/goodix".to_string()));
-        assert!(cfg.wipe.logs.contains(&"/data/vendor/bsplog".to_string()));
-    }
-
-    #[test]
     fn a_program_runs_only_where_the_property_has_its_value() {
         let base = "[device]\ncodename = \"x\"\n[[service]]\npath = \"/odm/bin/a\"\n";
         let only = DeviceConfig::parse(&format!("{base}when = {{ property = \"ro.sku\", value = \"p\" }}\n")).unwrap();
@@ -922,66 +814,6 @@ mod tests {
     }
 
     #[test]
-    fn each_phones_programs_run_as_their_init_scripts_run_them() {
-        let nezha = DeviceConfig::parse(include_str!("../../../devices/nezha.toml")).unwrap();
-        let ishtar = DeviceConfig::parse(include_str!("../../../devices/ishtar.toml")).unwrap();
-        for s in nezha.services.iter().chain(&ishtar.services) {
-            assert!(s.user.is_some(), "{} names the user its init script does", s.path);
-        }
-        let find = |cfg: &DeviceConfig, path: &str| cfg.services.iter().find(|s| s.path == path).cloned().expect("listed");
-        let post_boot = find(&nezha, "/vendor/bin/sh");
-        assert_eq!((post_boot.user.as_deref(), &post_boot.groups[..]), (Some("root"), &["root", "system", "wakelock", "graphics"].map(str::to_string)[..]));
-        let touch = find(&ishtar, "/odm/bin/touch_report");
-        assert_eq!((touch.user.as_deref(), &touch.capabilities[..]), (Some("system"), &["SYS_NICE".to_string()][..]));
-    }
-
-    #[test]
-    fn each_phone_names_the_stock_build_its_recovery_is_made_on() {
-        for (text, version) in [
-            (include_str!("../../../devices/nezha.toml"), "OS4.0.4.0.XPACNXM"),
-            (include_str!("../../../devices/ishtar.toml"), "OS3.0.308.0.WMACNXM"),
-            (include_str!("../../../devices/pudding.toml"), "OS4.0.4.0.XPCCNXM"),
-            (include_str!("../../../devices/pandora.toml"), "OS4.0.4.0.XBLCNXM"),
-            (include_str!("../../../devices/popsicle.toml"), "OS4.0.4.0.XPBCNXM"),
-            (include_str!("../../../devices/myron.toml"), "OS4.0.4.0.XPMCNXM"),
-            (include_str!("../../../devices/songyuan.toml"), "OS4.0.4.0.XGNCNXM"),
-            (include_str!("../../../devices/athens.toml"), "OS4.0.4.0.XPICNXM"),
-            (include_str!("../../../devices/fuxi.toml"), "OS3.0.309.0.WMCCNXM"),
-            (include_str!("../../../devices/nuwa.toml"), "OS3.0.312.0.WMBCNXM"),
-            (include_str!("../../../devices/socrates.toml"), "OS3.0.304.0.WMKCNXM"),
-            (include_str!("../../../devices/houji.toml"), "OS3.0.307.0.WNCCNXM"),
-            (include_str!("../../../devices/shennong.toml"), "OS3.0.309.0.WNBCNXM"),
-            (include_str!("../../../devices/aurora.toml"), "OS3.0.308.0.WNACNXM"),
-            (include_str!("../../../devices/dada.toml"), "OS3.0.307.0.WOCCNXM"),
-            (include_str!("../../../devices/haotian.toml"), "OS3.0.309.0.WOBCNXM"),
-            (include_str!("../../../devices/xuanyuan.toml"), "OS3.0.314.0.WOACNXM"),
-            (include_str!("../../../devices/byron.toml"), "OS3.0.310.0.WAFCNXM"),
-            (include_str!("../../../devices/zorn.toml"), "OS3.0.309.0.WOKCNXM"),
-            (include_str!("../../../devices/miro.toml"), "OS3.0.305.0.WOMCNXM"),
-            (include_str!("../../../devices/annibale.toml"), "OS3.0.307.0.WPKCNXM"),
-            (include_str!("../../../devices/warsaw.toml"), "OS3.0.309.0.WHPCNXM"),
-        ] {
-            let stock = DeviceConfig::parse(text).unwrap().stock.expect("a stock build to build on");
-            assert_eq!(stock.version, version);
-            assert!(stock.package.ends_with(".zip") && stock.package.contains(&format!("/{version}/")), "{}", stock.package);
-        }
-    }
-
-    #[test]
-    fn a_stock_build_is_a_full_package_over_https_and_a_sha_256() {
-        let ok = "[device]\ncodename = \"x\"\n[stock]\nversion = \"OS1.0.1.0.XXXCNXM\"\npackage = \"https://d.example/OS1.0.1.0.XXXCNXM/x-ota_full-OS1.0.1.0.XXXCNXM-user-16.0-0123456789.zip\"\n";
-        let hash = "faa425b10231a0cfe2d74ff34f344f032ee2d891ea5e9420bf4e67cd86d622a7";
-        assert!(DeviceConfig::parse(&format!("{ok}recovery = \"{hash}\"\n")).is_ok());
-        assert!(DeviceConfig::parse(&format!("{ok}recovery = \"{}\"\n", hash.to_uppercase())).is_err(), "in lowercase");
-        assert!(DeviceConfig::parse(&format!("{ok}recovery = \"{}\"\n", &hash[1..])).is_err(), "too short");
-        let plain = ok.replace("https://", "http://");
-        assert!(DeviceConfig::parse(&format!("{plain}recovery = \"{hash}\"\n")).is_err(), "over plain HTTP");
-        let other = ok.replace("version = \"OS1.0.1.0", "version = \"OS1.0.2.0");
-        assert!(DeviceConfig::parse(&format!("{other}recovery = \"{hash}\"\n")).is_err(), "the package of another build");
-        assert_eq!(DeviceConfig::parse("[device]\ncodename = \"x\"\n").unwrap().stock, None);
-    }
-
-    #[test]
     fn the_firmware_partition_is_named_plainly() {
         let base = "[device]\ncodename = \"x\"\n[firmware]\n";
         assert!(DeviceConfig::parse(&format!("{base}partition = \"modem\"\n")).is_ok());
@@ -999,56 +831,12 @@ mod tests {
     }
 
     #[test]
-    fn parses_ishtar() {
-        let cfg = DeviceConfig::parse(include_str!("../../../devices/ishtar.toml")).unwrap();
-        assert_eq!(cfg.device.codename, "ishtar");
-        assert_eq!((cfg.display.width, cfg.display.height, cfg.display.density), (1440, 3200, 560));
-        assert_eq!(cfg.modules.load, ["fts_touch_spi"]);
-        assert!(cfg.touch.writes.is_empty(), "its own touch processing runs");
-        let [touch_owners] = &cfg.owners[..] else { panic!("one run of the touch layer's files") };
-        assert_eq!((touch_owners.user.as_str(), touch_owners.group.as_str(), touch_owners.mode), ("system", "system", 0o664));
-        assert!(
-            touch_owners.paths.iter().any(|p| p == "/dev/xiaomi-touch"),
-            "the touch processing, run as system, opens the touch layer's node"
-        );
-        assert!(cfg.firmware.is_none(), "its recovery mounts the modem partition itself");
-        let paths: Vec<&str> = cfg.services.iter().map(|s| s.path.as_str()).collect();
-        assert_eq!(paths, ["/odm/bin/touch_report", "/odm/bin/touchsensor"], "the touch processing: the programs that use the phone's keys are read from the phone's own partitions");
-        assert_eq!(cfg.services[1].libraries, ["/odm/lib64", "/system/lib64"]);
-        for s in &cfg.services {
-            assert_eq!((s.ready_property.as_ref(), s.ready_service.as_ref(), s.ready_hardware_service.as_ref()), (None, None, None), "the touch programs are ready as soon as they run");
-        }
-        assert_eq!(cfg.backup.efs, ["modemst1", "modemst2", "fsg", "fsc", "persist"]);
-        assert!(cfg.backup.data_skipped.contains(&"vendor/tzstorage".to_string()));
-    }
-
-    #[test]
-    fn the_phone_is_read_from_a_configuration_this_build_cannot_read_whole() {
-        assert_eq!(codename(include_str!("../../../devices/ishtar.toml")).unwrap(), "ishtar");
-        let later = "[device]\ncodename = \"x\"\nab = \"no longer a switch\"\n[display]\nwidth = \"wide\"\n[aurora]\nnew = 1\n";
-        assert!(DeviceConfig::parse(later).is_err());
-        assert_eq!(codename(later).unwrap(), "x");
-        assert!(codename("[display]\nwidth = 1440\n").is_err(), "a configuration that names no phone");
-    }
-
-    #[test]
     fn what_a_backup_takes_in_is_named_plainly() {
         let base = "[device]\ncodename = \"x\"\n";
         assert!(DeviceConfig::parse(&format!("{base}[backup]\nefs = [\"by-name/fsg\"]\n")).is_err());
         assert!(DeviceConfig::parse(&format!("{base}[backup]\ndata_skipped = [\"/data/vendor\"]\n")).is_err());
         assert!(DeviceConfig::parse(&format!("{base}[backup]\ndata_skipped = [\"vendor/../system\"]\n")).is_err());
         assert!(DeviceConfig::parse(&format!("{base}[backup]\ndata_skipped = [\"vendor_de/*/fpdata\"]\n")).is_ok());
-    }
-
-    #[test]
-    fn the_phones_own_logs_are_folders_inside_the_data_partition() {
-        let cfg = DeviceConfig::parse(include_str!("../../../devices/ishtar.toml")).unwrap();
-        assert!(cfg.wipe.logs.contains(&"/data/vendor/diag".to_string()));
-        assert!(DeviceConfig::parse("[device]\ncodename = \"x\"\n").unwrap().wipe.logs.is_empty(), "a phone may have none");
-        for bad in ["/data", "/data/", "/metadata/logs", "data/log", "/data/../system"] {
-            let text = format!("[device]\ncodename = \"x\"\n[wipe]\nlogs = [\"{bad}\"]\n");
-            assert!(DeviceConfig::parse(&text).is_err(), "{bad} is refused");
-        }
     }
 
     #[test]
@@ -1105,35 +893,6 @@ mod tests {
     }
 
     #[test]
-    fn ishtar_brings_its_wlan_up_from_its_own_partitions() {
-        let cfg = DeviceConfig::parse(include_str!("../../../devices/ishtar.toml")).unwrap();
-        let wlan = cfg.wlan.expect("the 13 Ultra's WLAN is described");
-        assert_eq!(wlan.modules, ["qca_cld3_kiwi_v2"]);
-        assert_eq!(wlan.writes, [Write { path: "/sys/kernel/cnss/fs_ready".into(), value: "1".into() }]);
-        assert_eq!(wlan.firmware[0].partition, None);
-        assert_eq!(wlan.firmware[1].partition.as_deref(), Some("persist"));
-        assert_eq!(wlan.firmware[1].path, "kiwi_v2/wlan_mac.bin");
-        assert_eq!(wlan.interface, "wlan0");
-        assert_eq!(wlan.service.as_deref(), Some("android.hardware.wifi.supplicant.ISupplicant/default"));
-        assert!(wlan.wpa3);
-        assert_eq!(wlan.probe, "http://connect.rom.miui.com/generate_204");
-        assert_eq!(cfg.update.expect("its update server is known").server, "https://update.miui.com/updates/miotaV3.php");
-    }
-
-    #[test]
-    fn nezha_brings_its_wlan_up_from_its_own_partitions() {
-        let cfg = DeviceConfig::parse(include_str!("../../../devices/nezha.toml")).unwrap();
-        assert!(cfg.modules.sources.iter().any(|s| s == "system_dlkm"), "the kernel's own modules are a source");
-        let wlan = cfg.wlan.expect("the 17 Ultra's WLAN is described");
-        assert_eq!(wlan.modules, ["rfkill", "qca_cld3_peach_v2"]);
-        assert_eq!(wlan.writes, [Write { path: "/sys/kernel/cnss/fs_ready".into(), value: "1".into() }]);
-        assert!(wlan.firmware.is_empty(), "the vendor's own links reach its settings and persist's MAC address");
-        assert_eq!(wlan.libraries, ["/system/lib64", "/vendor/lib64"], "the recovery's own libraries come first");
-        assert_eq!(wlan.probe, "http://connect.rom.miui.com/generate_204", "as the stock system asks it");
-        assert_eq!(cfg.update.expect("its update server is known").server, "https://update.miui.com/updates/miotaV3.php");
-    }
-
-    #[test]
     fn a_wlan_is_probed_over_plain_http() {
         let base = "[device]\ncodename = \"x\"\n[wlan]\nmodules = []\ninterface = \"wlan0\"\nsupplicant = \"/s\"\nservice = \"a/b\"\n";
         assert!(DeviceConfig::parse(&format!("{base}probe = \"http://connect.rom.miui.com/generate_204\"\n")).is_ok());
@@ -1157,29 +916,4 @@ mod tests {
         assert!(file("{ name = \"wlan/mac.bin\", partition = \"persist\", path = \"kiwi/mac.bin\", optional = true }").optional);
     }
 
-    #[test]
-    fn socrates_brings_its_wlan_up_without_a_mac_address_in_persist() {
-        let cfg = DeviceConfig::parse(include_str!("../../../devices/socrates.toml")).unwrap();
-        let ishtar = DeviceConfig::parse(include_str!("../../../devices/ishtar.toml")).unwrap().wlan.unwrap();
-        let wlan = cfg.wlan.expect("the K60 Pro's WLAN is described");
-        let [settings, address] = &wlan.firmware[..] else { panic!("its settings and its MAC address") };
-        assert!(!settings.optional, "the driver does not start without its settings");
-        assert_eq!((address.partition.as_deref(), address.path.as_str(), address.optional), (Some("persist"), "kiwi_v2/wlan_mac.bin", true));
-        let required = Wlan { firmware: vec![settings.clone(), Firmware { optional: false, ..address.clone() }], ..wlan.clone() };
-        assert_eq!(required, ishtar, "the 13 Ultra's chip, driven the same");
-        assert_eq!(cfg.update.expect("its update server is known").server, "https://update.miui.com/updates/miotaV3.php");
-    }
-
-    #[test]
-    fn services_use_the_partitions_they_run_from() {
-        let cfg = DeviceConfig::parse(include_str!("../../../devices/ishtar.toml")).unwrap();
-        let [report, sensor] = &cfg.services[..] else { panic!("ishtar keeps its two touch programs running") };
-        assert!(report.uses(Path::new("/odm")));
-        assert!(sensor.uses(Path::new("/odm")));
-        assert!(!report.uses(Path::new("/odm_dlkm")), "a longer name is another partition");
-        assert!(!sensor.uses(Path::new("/mnt/system")), "its /system/lib64 is the recovery's own");
-        assert!(!report.uses(Path::new("/vendor")));
-        let nezha = DeviceConfig::parse(include_str!("../../../devices/nezha.toml")).unwrap();
-        assert!(nezha.services[0].uses(Path::new("/vendor")), "its shell and its libraries are the vendor partition's");
-    }
 }

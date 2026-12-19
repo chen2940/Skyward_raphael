@@ -44,7 +44,7 @@ const MOUNTS: [(&str, &str, &str, bool); 4] = [
 
 #[cfg(target_os = "android")]
 pub fn enabled(cfg: &skyward_config::DeviceConfig) -> bool {
-    !cfg.device.ab && cfg.standalone_vendor
+    cfg.standalone_vendor
 }
 
 fn from_fstab(text: &str) -> Result<Vec<Partition>> {

@@ -296,11 +296,24 @@ pub struct GptRestoreInfo {
     pub bytes: u64,
     pub detected: Option<u16>,
     pub compatible: [bool; 4],
+    pub already_stock: bool,
+}
+
+impl App {
+    pub fn gpt_already_stock(&mut self, now: u64) {
+        if let Some(Ok(info)) = self.state.gpt_restore.as_mut() {
+            info.already_stock = true;
+        }
+        self.state.part_work = None;
+        self.state.confirm = 0.0;
+        self.back(now);
+    }
 }
 
 impl super::State {
     pub fn gpt_restore_choice(&self) -> Option<(u64, u16)> {
         let info = self.gpt_restore.as_ref()?.as_ref().ok()?;
+        if info.already_stock { return None; }
         let capacity = self.gpt_capacity.or(info.detected)?;
         let index = GPT_CAPACITIES.iter().position(|&item| item == capacity)?;
         info.compatible[index].then_some((info.bytes, capacity))
@@ -311,6 +324,30 @@ impl super::State {
 mod tests {
     use super::*;
     use crate::app::{Action, Key, Touch, testing::*};
+
+    #[test]
+    fn verified_stock_gpt_can_return_home_without_restoring() {
+        use crate::app::{Confirm, PartKind};
+        let (fonts, device) = (fonts(), info());
+        let mut app = App::new(Screen::Home, W, H, PPD);
+        app.state.raphael_layout = Some(false);
+        app.act(Action::Open(Screen::Advanced), 0);
+        assert_eq!(app.act(Action::Open(Screen::GptRestore), 0), vec![Effect::ReadGptRestore]);
+        app.state.gpt_restore = Some(Ok(GptRestoreInfo {
+            bytes: 121_425_100_800,
+            detected: Some(128),
+            compatible: [false, true, false, false],
+            already_stock: false,
+        }));
+        assert_eq!(app.state.gpt_restore_choice(), Some((121_425_100_800, 128)));
+        app.part_work_started(PartKind::SwitchLayout, false);
+        app.gpt_already_stock(10);
+        assert_eq!(app.screen(), Screen::GptRestore);
+        assert!(app.state.part_work.is_none());
+        assert!(app.confirmed(Confirm::RestoreGpt, 10).is_empty());
+        assert_eq!(tap(&mut app, &fonts, &device, Action::Dismiss), vec![Effect::Dismiss]);
+        assert_eq!(app.screen(), Screen::Home);
+    }
 
     #[test]
     fn file_manager_opens_usb_media_without_unlocking_data() {

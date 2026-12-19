@@ -5,7 +5,6 @@ raphael_retrofit = true
 codename = "raphael"
 brand = "Redmi"
 model = "Redmi K20 Pro"
-ab = false
 soc = { hans = "高通骁龙 855", hant = "高通驍龍 855", en = "Qualcomm Snapdragon 855" }
 os_version_prop = "ro.build.version.incremental"
 

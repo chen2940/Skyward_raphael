@@ -1,3 +1,5 @@
+#[cfg(any(target_os = "android", test))]
+mod data_mount;
 pub mod encryption;
 pub mod fscrypt;
 pub mod gatekeeper;

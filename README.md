@@ -32,6 +32,6 @@ Decryption and ROM compatibility vary by ROM and partition layout. Conversion, r
 
 ## Project
 
-Other devices use the images and instructions from [upstream Skyward](https://github.com/kirklin/skyward). Please include the Skyward build, ROM version, partition layout, and a redacted log when reporting a Raphael issue.
+This repository builds and publishes Recovery for Raphael's single-slot layouts. Please include the Skyward build, ROM version, partition layout, and a redacted log when reporting an issue.
 
 Licensed under [AGPL-3.0-or-later](LICENSE).

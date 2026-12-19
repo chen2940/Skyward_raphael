@@ -9,10 +9,11 @@ use abootimg_oxide::{Header, VendorHeader};
 use android_sparse_image::{ChunkHeader, ChunkType, FileHeader, CHUNK_HEADER_BYTES_LEN, FILE_HEADER_BYTES_LEN, HEADER_MAGIC};
 use anyhow::{bail, ensure, Context, Result};
 use sha2_fast::{Digest, Sha256};
-use skyward_vab::Slot;
 use std::fs::OpenOptions;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::path::Path;
+use std::path::PathBuf;
 
 const BOOT_MAGIC: &[u8] = b"ANDROID!";
 const VENDOR_BOOT_MAGIC: &[u8] = b"VNDRBOOT";
@@ -39,8 +40,6 @@ const EROFS_MAGIC: (usize, &[u8]) = (1024, &[0xe2, 0xe1, 0xf5, 0xe0]);
 const F2FS_MAGIC: (usize, &[u8]) = (1024, &[0x10, 0x20, 0xf5, 0xf2]);
 const EXT4_MAGIC: (usize, &[u8]) = (1080, &[0x53, 0xef]);
 
-/// The partition that holds the logical ones.
-const SUPER: &str = "super";
 
 /// How a ramdisk is packed, by its first bytes: LZ4 in the legacy framing
 /// Android uses or the standard one, gzip, LZMA-alone, or a bare newc archive.
@@ -109,22 +108,6 @@ impl Filesystem {
 }
 
 impl ImageKind {
-    /// The partitions what an image of this kind holds shows it can go
-    /// to, the likeliest first. A recovery that brings its own kernel can
-    /// also be the boot image of a phone whose recovery lives in boot;
-    /// without one it needs boot's.
-    fn partitions(self) -> &'static [&'static str] {
-        match self {
-            ImageKind::Boot { kernel: true, ramdisk: Ramdisk::Recovery } => &["recovery", "boot"],
-            ImageKind::Boot { kernel: false, ramdisk: Ramdisk::Recovery } => &["recovery"],
-            ImageKind::Boot { kernel: true, .. } => &["boot"],
-            ImageKind::Boot { kernel: false, .. } => &["init_boot"],
-            ImageKind::VendorBoot => &["vendor_boot"],
-            ImageKind::Dtbo => &["dtbo"],
-            ImageKind::Vbmeta => &["vbmeta", "vbmeta_system", "vbmeta_vendor"],
-            ImageKind::Super | ImageKind::Filesystem(_) | ImageKind::Logo | ImageKind::Other => &[],
-        }
-    }
 }
 
 /// What a stretch of an image's partition is written with.
@@ -486,92 +469,25 @@ pub fn device_config<R: Read + Seek>(file: &mut R) -> Result<Option<Vec<u8>>> {
     find(ramdisk, |name| name == skyward_config::ramdisk::CONFIG, read).context("read the ramdisk")
 }
 
-/// The partition `name` of `slot` among the links in `dir`.
-pub fn device(dir: &Path, name: &str, slot: Slot) -> PathBuf {
-    dir.join(format!("{name}{}", slot.suffix()))
-}
-
 /// Where a partition an image can go to is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Place {
-    /// One of a pair, a partition in each slot.
-    Slotted,
     /// A physical partition the phone has once.
     Single,
     /// A logical partition on an unslotted retrofit device.
     RetrofitLogical,
-    /// A logical partition in super, of the slot the phone runs from.
-    Logical,
 }
 
-/// A partition an image can go to, by its name without a slot's suffix.
+/// A partition an image can go to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Target {
     pub name: String,
     pub place: Place,
 }
 
-/// The partition the file `file_name` is named for: its name without
-/// what follows its last dot and without a slot's suffix, so that both
-/// `vendor_dlkm.img` and `vendor_dlkm_b.img` name vendor_dlkm.
+/// The partition name suggested by a file's name.
 pub fn named(file_name: &str) -> &str {
-    let stem = file_name.rsplit_once('.').map_or(file_name, |(stem, _)| stem);
-    [Slot::A, Slot::B].iter().find_map(|slot| stem.strip_suffix(slot.suffix())).unwrap_or(stem)
-}
-
-/// The partitions of this phone an image of `kind` can go to, the
-/// likeliest first: `named` is the partition its file is named for, where
-/// the file has a name, `dir` holds the links to the phone's partitions,
-/// and `logical` lists the logical partitions of the slot the phone runs
-/// from. What the image holds decides where it can go, and its name which
-/// of those comes first. One that holds a filesystem fits any logical
-/// partition. Beyond that the name alone decides, and names only what the
-/// phone has in both slots or in super: those are the partitions an update
-/// writes, where one it has once is its own to keep.
-pub fn targets(kind: ImageKind, named: Option<&str>, dir: &Path, logical: &[String]) -> Result<Vec<Target>> {
-    let slotted = |name: &str| -> Result<bool> {
-        for slot in [Slot::A, Slot::B] {
-            let path = device(dir, name, slot);
-            if !path.try_exists().with_context(|| format!("look for {}", path.display()))? {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    };
-    let mut found: Vec<Target> = Vec::new();
-    match kind {
-        ImageKind::Logo => {},
-        ImageKind::Boot { .. } | ImageKind::VendorBoot | ImageKind::Dtbo | ImageKind::Vbmeta => {
-            for name in kind.partitions() {
-                if slotted(name)? {
-                    found.push(Target { name: name.to_string(), place: Place::Slotted });
-                }
-            }
-            if let Some(first) = named.and_then(|named| found.iter().position(|t| t.name == named)) {
-                found[..=first].rotate_right(1);
-            }
-        }
-        ImageKind::Super => {
-            let path = dir.join(SUPER);
-            if path.try_exists().with_context(|| format!("look for {}", path.display()))? {
-                found.push(Target { name: SUPER.to_string(), place: Place::Single });
-            }
-        }
-        ImageKind::Filesystem(_) | ImageKind::Other => {
-            if let Some(named) = named {
-                if slotted(named)? {
-                    found.push(Target { name: named.to_string(), place: Place::Slotted });
-                } else if logical.iter().any(|name| name == named) {
-                    found.push(Target { name: named.to_string(), place: Place::Logical });
-                }
-            }
-            if matches!(kind, ImageKind::Filesystem(_)) {
-                let rest = logical.iter().filter(|name| Some(name.as_str()) != named);
-                found.extend(rest.map(|name| Target { name: name.clone(), place: Place::Logical }));
-            }
-        }
-    }
-    Ok(found)
+    file_name.rsplit_once('.').map_or(file_name, |(stem, _)| stem)
 }
 
 #[cfg(any(target_os = "android", test))]
@@ -659,22 +575,6 @@ pub(crate) fn raphael_logical_target<'a>(metadata: &'a skyward_lp::Metadata, nam
 pub(crate) fn raphael_independent_target(metadata: &skyward_lp::Metadata, backings: &[(u32, u32)], name: &str, number: (u32, u32)) -> bool {
     !backings.contains(&number) && !metadata.block_devices.iter().any(|device| device.partition_name == name)
         && metadata.partition(name).is_none()
-}
-
-/// Check that the image of a whole super in `image` is one for a super
-/// of `size` bytes: what its metadata gives its partitions lies within
-/// that.
-pub fn check_super<R: Read + Seek>(image: &mut R, size: u64) -> Result<()> {
-    let at = |offset: u64, len: usize| -> Result<Vec<u8>> {
-        let mut buf = vec![0u8; len];
-        image.seek(SeekFrom::Start(offset)).with_context(|| format!("seek to {offset} in the image"))?;
-        image.read_exact(&mut buf).with_context(|| format!("read {len} bytes at {offset} in the image"))?;
-        Ok(buf)
-    };
-    let md = skyward_lp::read_with(at, 0).context("read the image's metadata")?;
-    let made_for = md.block_devices.first().context("the image's metadata names no super")?.size;
-    ensure!(made_for <= size, "the image is of a super of {made_for} bytes, and this phone's holds {size}");
-    Ok(())
 }
 
 /// Write `len` bytes of `image` to all of `devices` in one pass, then read
@@ -995,15 +895,11 @@ mod tests {
 
         let kind = kind_of(&boot_image(0, &lz4_legacy(&recovery))).unwrap();
         assert_eq!(kind, ImageKind::Boot { kernel: false, ramdisk: Ramdisk::Recovery });
-        assert_eq!(kind.partitions(), ["recovery"]);
         let kind = kind_of(&boot_image(0, &gzip(&generic))).unwrap();
         assert_eq!(kind, ImageKind::Boot { kernel: false, ramdisk: Ramdisk::Generic });
-        assert_eq!(kind.partitions(), ["init_boot"]);
-        let kind = kind_of(&boot_image(5000, &recovery)).unwrap();
-        assert_eq!(kind.partitions(), ["recovery", "boot"]);
+        assert_eq!(kind_of(&boot_image(5000, &recovery)).unwrap(), ImageKind::Boot { kernel: true, ramdisk: Ramdisk::Recovery });
         let kind = kind_of(&boot_image(5000, &lz4_legacy(&generic))).unwrap();
         assert_eq!(kind, ImageKind::Boot { kernel: true, ramdisk: Ramdisk::Generic });
-        assert_eq!(kind.partitions(), ["boot"]);
         assert_eq!(kind_of(&boot_image(5000, &[])).unwrap(), ImageKind::Boot { kernel: true, ramdisk: Ramdisk::None });
 
         assert!(kind_of(&boot_image(0, &[])).is_err());
@@ -1092,20 +988,12 @@ mod tests {
     }
 
     #[test]
-    fn filesystems_and_a_whole_super_are_told_by_what_they_start_with() {
+    fn filesystems_are_told_by_what_they_start_with() {
         assert_eq!(kind_of(&filesystem(EROFS_MAGIC)).unwrap(), ImageKind::Filesystem(Filesystem::Erofs));
         assert_eq!(kind_of(&filesystem(F2FS_MAGIC)).unwrap(), ImageKind::Filesystem(Filesystem::F2fs));
         assert_eq!(kind_of(&filesystem(EXT4_MAGIC)).unwrap(), ImageKind::Filesystem(Filesystem::Ext4));
         assert_eq!(kind_of(&filesystem(EROFS_MAGIC)[..1026]).unwrap(), ImageKind::Other, "a file that ends inside the magic number");
         assert_eq!(kind_of(&vec![0u8; 16384]).unwrap(), ImageKind::Other, "an erased partition");
-        // The start of a Xiaomi 13 Ultra's own super.
-        let ishtar = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../skyward-lp/tests/ishtar-super-metadata.bin")).unwrap();
-        assert_eq!(kind_of(&ishtar).unwrap(), ImageKind::Super);
-        let mut image = Cursor::new(&ishtar);
-        check_super(&mut image, 9_663_676_416).unwrap();
-        check_super(&mut image, 1 << 40).unwrap();
-        let err = check_super(&mut image, 9_663_676_416 - 4096).unwrap_err();
-        assert!(format!("{err:#}").contains("a super of 9663676416 bytes"), "{err:#}");
     }
 
     /// A sparse image with 4096-byte blocks, made of `chunks`: each a
@@ -1209,19 +1097,6 @@ mod tests {
         assert!(read(&unknown).unwrap_err().contains("chunk 0"));
     }
 
-    /// Links to partitions named `names`, each an empty file.
-    fn phone(names: &[&str]) -> tempfile::TempDir {
-        let dir = tempfile::tempdir().unwrap();
-        for name in names {
-            std::fs::File::create(dir.path().join(name)).unwrap();
-        }
-        dir
-    }
-
-    fn names(targets: &[Target]) -> Vec<(&str, Place)> {
-        targets.iter().map(|t| (t.name.as_str(), t.place)).collect()
-    }
-
     #[test]
     fn raphael_standard_and_dynamic_image_routing() {
         use RaphaelImageRoute::*;
@@ -1323,56 +1198,6 @@ mod tests {
         metadata.partitions[0].extents[1] = Extent::Linear { sectors: 8, device: 2, sector: capacities[2] / 512 };
         assert!(raphael::validate_installed(&metadata, &capacities).is_err());
         Ok(())
-    }
-
-    #[test]
-    fn only_partitions_the_phone_has_in_both_slots_are_offered() {
-        let dir = phone(&["boot_a", "boot_b", "recovery_a", "recovery_b", "init_boot_a", "init_boot_b", "vbmeta_a", "vbmeta_b", "vbmeta_system_a"]);
-        let both = ImageKind::Boot { kernel: true, ramdisk: Ramdisk::Recovery };
-        assert_eq!(names(&targets(both, None, dir.path(), &[]).unwrap()), [("recovery", Place::Slotted), ("boot", Place::Slotted)]);
-        assert_eq!(names(&targets(ImageKind::Vbmeta, None, dir.path(), &[]).unwrap()), [("vbmeta", Place::Slotted)]);
-        assert!(targets(ImageKind::Dtbo, None, dir.path(), &[]).unwrap().is_empty());
-    }
-
-    #[test]
-    fn a_files_name_says_which_partition_comes_first_and_places_what_nothing_else_does() {
-        assert_eq!(named("vendor_dlkm.img"), "vendor_dlkm");
-        assert_eq!(named("vendor_dlkm_b.img"), "vendor_dlkm");
-        assert_eq!(named("system_a.sparse.img"), "system_a.sparse");
-        assert_eq!(named("abl.elf"), "abl");
-        assert_eq!(named("modem"), "modem");
-
-        let dir = phone(&[
-            "boot_a", "boot_b", "recovery_a", "recovery_b", "vbmeta_a", "vbmeta_b", "vbmeta_system_a", "vbmeta_system_b", "modem_a", "modem_b",
-            "super", "persist", "userdata", "sda",
-        ]);
-        let logical: Vec<String> = ["odm", "system", "vendor"].map(String::from).to_vec();
-        let of = |kind, named| targets(kind, named, dir.path(), &logical).unwrap();
-        let both = ImageKind::Boot { kernel: true, ramdisk: Ramdisk::Recovery };
-        assert_eq!(names(&of(both, Some("boot"))), [("boot", Place::Slotted), ("recovery", Place::Slotted)]);
-        assert_eq!(names(&of(both, Some("vendor"))), [("recovery", Place::Slotted), ("boot", Place::Slotted)], "a name it does not fit says nothing");
-        assert_eq!(names(&of(ImageKind::Vbmeta, Some("vbmeta_system"))), [("vbmeta_system", Place::Slotted), ("vbmeta", Place::Slotted)]);
-
-        let erofs = ImageKind::Filesystem(Filesystem::Erofs);
-        assert_eq!(names(&of(erofs, None)), [("odm", Place::Logical), ("system", Place::Logical), ("vendor", Place::Logical)]);
-        assert_eq!(names(&of(erofs, Some("vendor"))), [("vendor", Place::Logical), ("odm", Place::Logical), ("system", Place::Logical)]);
-        assert_eq!(
-            names(&of(ImageKind::Filesystem(Filesystem::Ext4), Some("modem"))),
-            [("modem", Place::Slotted), ("odm", Place::Logical), ("system", Place::Logical), ("vendor", Place::Logical)],
-            "a filesystem named for a partition the phone has in both slots"
-        );
-
-        assert_eq!(names(&of(ImageKind::Other, Some("modem"))), [("modem", Place::Slotted)]);
-        assert_eq!(names(&of(ImageKind::Other, Some("system"))), [("system", Place::Logical)]);
-        assert!(of(ImageKind::Other, None).is_empty(), "nothing says where it goes");
-        for kept in ["persist", "userdata", "sda", "super", "no_such"] {
-            assert!(of(ImageKind::Other, Some(kept)).is_empty(), "{kept} is the phone's own to keep");
-        }
-        assert_eq!(names(&of(erofs, Some("userdata"))).len(), 3, "a filesystem still fits the logical partitions");
-
-        assert_eq!(names(&of(ImageKind::Super, Some("vendor"))), [("super", Place::Single)]);
-        let none = phone(&["boot_a", "boot_b"]);
-        assert!(targets(ImageKind::Super, None, none.path(), &[]).unwrap().is_empty());
     }
 
     /// A partition of `size` bytes filled with 0xAA, so untouched bytes

@@ -201,7 +201,6 @@ impl App {
                     Switch::Signature => &mut self.state.check_signature,
                     Switch::VerifyInstall => &mut self.state.verify_install,
                     Switch::AllowLowBattery => &mut self.state.allow_low_battery,
-                    Switch::KeepRecovery => &mut self.state.keep_recovery,
                     Switch::ShowPassword => &mut self.state.show_password,
                     Switch::Wlan | Switch::SystemTimeZone | Switch::RememberCredential
                     | Switch::AeraPlugins | Switch::UnofficialAeraPlugins => unreachable!("the switch is turned above"),
@@ -305,26 +304,6 @@ impl App {
             Action::FlashPartition(k) => {
                 if let Install::Choosing(choice) = &mut self.state.install && k < choice.partitions.len() {
                     choice.partition = Some(k);
-                    self.refresh();
-                }
-            }
-            Action::FlashSlots(pick) => {
-                if let Install::Choosing(choice) = &mut self.state.install {
-                    choice.pick = pick;
-                    self.refresh();
-                }
-            }
-            Action::SystemSize(k) => {
-                if let Install::SystemChoosing(choice) = &mut self.state.install {
-                    choice.size = k;
-                    self.refresh();
-                }
-            }
-            Action::PickSystem(who) => {
-                if self.state.systems_work.is_none() {
-                    self.state.system_pick = Some(who);
-                    self.state.asking_delete = false;
-                    self.state.confirm = 0.0;
                     self.refresh();
                 }
             }
@@ -543,10 +522,6 @@ impl App {
                 } else {
                     return vec![Effect::ExportLogs { recovery, kernel, place }];
                 }
-            }
-            Action::PickSlot(slot) => {
-                self.state.next_slot = Some(slot);
-                self.refresh();
             }
             Action::Type(cap) if self.screen() == Screen::Terminal => return self.term_typed(cap),
             Action::Type(cap) if self.screen() == Screen::Editor => self.edit_typed(cap),
@@ -769,48 +744,8 @@ impl App {
                 self.refresh();
             }
             // Asking takes a network, which the WLAN page joins.
-            Action::CheckUpdate => {
-                if !self.state.online() {
-                    self.open(Screen::Wlan);
-                    return self.arrive_at(Screen::Wlan);
-                }
-                if self.state.check != Check::Asking {
-                    self.state.check = Check::Asking;
-                    self.refresh();
-                    return vec![Effect::CheckUpdate];
-                }
-            }
             // The package goes to internal storage, which the decrypt page
             // opens, over a network the WLAN page joins.
-            Action::Download => {
-                let release = self.state.newest().expect("the download is offered for the newest system").clone();
-                if !self.state.data.storage_open() {
-                    self.open(Screen::Decrypt);
-                    return self.arrive_at(Screen::Decrypt);
-                }
-                if !self.state.online() {
-                    self.open(Screen::Wlan);
-                    return self.arrive_at(Screen::Wlan);
-                }
-                if !self.state.downloading() {
-                    self.state.download = Some(DownloadJob { progress: None, rate: 0, outcome: None, stopping: false });
-                    self.refresh();
-                    return vec![Effect::Download(release)];
-                }
-            }
-            Action::StopDownload => {
-                let job = self.state.download.as_mut().expect("only a download under way is stopped");
-                if job.outcome.is_none() && !job.stopping {
-                    job.stopping = true;
-                    self.refresh();
-                    return vec![Effect::StopDownload];
-                }
-            }
-            Action::InstallDownloaded => {
-                let name = self.state.newest().expect("the package installed is the newest system's").name.clone();
-                let Have::Whole(size) = self.state.have else { unreachable!("only a whole package is offered to install") };
-                return self.install_file(Place::Storage, format!("{DOWNLOADS}/{name}"), size, now);
-            }
             // Asking takes a network, which the WLAN page joins.
             Action::CheckSkyward => {
                 if !self.state.online() {
@@ -1106,13 +1041,6 @@ impl App {
                     }
                 }
             }
-            Confirm::Install | Confirm::InstallWipe => {
-                if let Install::Confirming { version, .. } = &self.state.install {
-                    self.state.install = Install::Updating { version: version.clone(), stage: None, overwriting: false };
-                    fx.push(Effect::Install);
-                    self.refresh();
-                }
-            }
             Confirm::RunScript => {
                 if matches!(self.state.install, Install::ConfirmingScript { .. }) {
                     self.state.install = Install::Scripting { stage: None, running: false };
@@ -1192,19 +1120,7 @@ impl App {
                 let (entry, _) = self.state.restore.as_ref().expect("the restore page shows a backup");
                 fx.push(Effect::DeleteBackup { place: entry.place, name: entry.name.clone() });
             }
-            Confirm::Slot => match (&self.state.boot_slots, self.state.next_slot) {
-                (Some(Ok(slots)), Some(pick)) if pick != slots.active => fx.push(Effect::SetSlot(pick)),
-                (Some(Ok(slots)), _) => self.say(&texts::toast::slot_already_next(l, slots.active.letter()), now),
-                _ => self.say(l.pick(texts::slot::UNREADABLE), now),
-            },
             Confirm::FactoryReset => fx.push(Effect::FactoryReset),
-            Confirm::Merge => {
-                if self.state.update == Standing::Waiting {
-                    self.state.update = Standing::Merging(0.0);
-                    self.refresh();
-                    fx.push(Effect::Merge);
-                }
-            }
             Confirm::DeleteEntry => fx.push(Effect::Delete(self.entry_path())),
             Confirm::DisableAvb => {
                 if self.screen() == Screen::Avb && matches!(&self.state.avb, Some(Ok(status)) if status.can_disable()) {
@@ -1238,33 +1154,9 @@ impl App {
             }
             Confirm::Flash => {
                 if let Install::Choosing(choice) = &self.state.install && let Some(partition) = choice.partition {
-                    let FlashTarget { name, place } = choice.partitions[partition].clone();
-                    fx.push(Effect::Flash { partition: name.clone(), place, pick: choice.pick });
+                    let name = choice.partitions[partition].name.clone();
+                    fx.push(Effect::Flash { partition: name.clone() });
                     self.state.install = Install::Flashing { partition: name, stage: None };
-                    self.refresh();
-                }
-            }
-            Confirm::SwitchSystem => {
-                if let (Some(Ok(systems)), Some(pick)) = (&self.state.systems, self.state.system_pick)
-                    && pick != starting(systems)
-                {
-                    fx.push(Effect::SwitchSystem(pick));
-                    self.state.systems_work = Some(SystemsWork::Switching(pick));
-                    self.state.system_pick = None;
-                    self.refresh();
-                }
-            }
-            Confirm::RemoveSystem => {
-                fx.push(Effect::RemoveSystem);
-                self.state.systems_work = Some(SystemsWork::Removing);
-                self.state.asking_delete = false;
-                self.state.system_pick = None;
-                self.refresh();
-            }
-            Confirm::InstallSystem => {
-                if let Install::SystemChoosing(choice) = &self.state.install {
-                    fx.push(Effect::InstallSystem { size: choice.sizes[choice.size] });
-                    self.state.install = Install::Systeming { name: choice.name.clone(), stage: None };
                     self.refresh();
                 }
             }

@@ -18,6 +18,10 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsE
 use std::path::Path;
 
 const METADATA: &str = "/metadata";
+
+fn metadata_writable(writable: bool) -> Result<()> {
+    mount::remount_writable(Path::new(METADATA), writable)
+}
 const FOLDER: &str = "/metadata/skyward";
 const CACHE: &str = "/cache";
 const CREDENTIALS: &str = "credentials.bin";
@@ -36,9 +40,9 @@ fn wlan_storage<T>(data_open: bool, write: bool, work: impl FnOnce(&Path) -> Res
             if !write {
                 return work(Path::new(FOLDER));
             }
-            skyward_vab::metadata_writable(true)?;
+            metadata_writable(true)?;
             let result = work(Path::new(FOLDER));
-            let back = skyward_vab::metadata_writable(false);
+            let back = metadata_writable(false);
             let value = result?;
             back?;
             Ok(value)
@@ -236,9 +240,9 @@ pub fn set_wallpaper(name: Option<String>, screen: (u32, u32)) -> Result<Option<
         None
     };
     with_metadata(|| {
-        skyward_vab::metadata_writable(true)?;
+        metadata_writable(true)?;
         let wrote = write_wallpaper(selected.as_ref());
-        let back = skyward_vab::metadata_writable(false);
+        let back = metadata_writable(false);
         wrote?;
         back
     })?;

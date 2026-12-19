@@ -72,16 +72,20 @@ fn disks() -> Result<[Disk; 2]> {
     Ok([data, os])
 }
 
-pub(crate) fn restore_capacity() -> Result<u64> {
-    Ok(disks()?[0].bytes)
+pub(crate) fn stock_restore_status() -> Result<(u64, bool)> {
+    let disks = disks()?;
+    let bytes = disks[0].bytes;
+    let original = tables(&disks)?;
+    let already_stock = raphael_gpt::stock_restore_plan(&original)?.is_none();
+    if already_stock {
+        verify_static_kernel(&disks, &original)?;
+    }
+    Ok((bytes, already_stock))
 }
 
 pub(crate) fn stock_restore_available() -> Result<bool> {
-    let disks = disks()?;
-    let original = tables(&disks)?;
-    let stock = raphael_gpt::plan_stock(&original)?;
-    Ok([64, 128, 256, 512].into_iter().any(|capacity| raphael_gpt::stock_capacity_matches(disks[0].bytes, capacity))
-        && stock.iter().zip(&original).any(|(next, live)| !next.same(live)))
+    let (bytes, already_stock) = stock_restore_status()?;
+    Ok(!already_stock && raphael_gpt::stock_capacity(bytes).is_some())
 }
 
 fn claim_restore_parts(disks: &[Disk; 2]) -> Result<Vec<File>> {
@@ -310,15 +314,17 @@ pub(crate) fn switch_to_static(current: &skyward_config::DeviceConfig, stage: im
     commit(&disks, &next, &journal, &[0], stage)
 }
 
-pub(crate) fn restore_stock(current: &skyward_config::DeviceConfig, bytes: u64, capacity: u16, mut stage: impl FnMut(usize)) -> Result<()> {
+pub(crate) fn restore_stock(current: &skyward_config::DeviceConfig, bytes: u64, capacity: u16, mut stage: impl FnMut(usize)) -> Result<bool> {
     stage(0);
     ensure!(current.raphael_dual_layout && current.device.codename == "raphael", "Raphael dual-layout Recovery is required");
-    ensure!(raphael_layout::battery_ready()?, "at least 40% battery is required to restore the partition table");
     let disks = disks()?;
     ensure!(bytes == disks[0].bytes && raphael_gpt::stock_capacity_matches(bytes, capacity), "selected capacity does not match the physical UFS disk");
     let original = tables(&disks)?;
-    let next = raphael_gpt::plan_stock(&original)?;
-    ensure!(next.iter().zip(&original).any(|(new, old)| !new.same(old)), "Raphael already uses the stock partition table");
+    let Some(next) = raphael_gpt::stock_restore_plan(&original)? else {
+        verify_static_kernel(&disks, &original)?;
+        return Ok(false);
+    };
+    ensure!(raphael_layout::battery_ready()?, "at least 40% battery is required to restore the partition table");
     for (name, index) in [("misc", 0), ("cache", 0), ("metadata", 0), ("boot", 1), ("vbmeta", 1)] {
         disks[index].verify(&original[index], name)?;
     }
@@ -339,7 +345,8 @@ pub(crate) fn restore_stock(current: &skyward_config::DeviceConfig, bytes: u64, 
     let confirmed = tables(&disks)?;
     ensure!(confirmed.iter().zip(&original).all(|(live, saved)| live.same(saved)), "Raphael GPT changed during preparation");
     let journal = Journal { original, target: None, dynamic: false, reset_cust: false, oem_data_type: false, restore_stock: true };
-    commit(&disks, &next, &journal, &[1, 0], stage)
+    commit(&disks, &next, &journal, &[1, 0], stage)?;
+    Ok(true)
 }
 
 fn commit(disks: &[Disk; 2], next: &[Gpt; 2], journal: &Journal, order: &[usize], mut stage: impl FnMut(usize)) -> Result<()> {

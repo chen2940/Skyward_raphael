@@ -6,6 +6,7 @@
 //! partition encrypted in neither way keeps it as the plain filesystem it
 //! is, which opens with no key and no key service.
 
+use crate::data_mount::mount_data;
 use crate::encryption::{self, key_dir, target, Encryption};
 use crate::keymint::KeyMint;
 use crate::keystore::{StoredKey, Unwrap};
@@ -125,7 +126,7 @@ pub struct Opened {
 /// and mount it writable, as the phone mounts it. The names and contents
 /// of each user's own files stay encrypted until that user's key is let in
 /// as well. A partition that does not mount leaves no device behind.
-fn open(keys: Option<&KeyMint>, entries: &[Entry], metadata_fallback: Option<&Entry>) -> Result<Opened> {
+fn open(keys: Option<&KeyMint>, entries: &[Entry], metadata_fallback: Option<&Entry>, raphael: bool) -> Result<Opened> {
     let reached = reach(keys, entries, metadata_fallback)?;
     let mounted = (|| -> Result<(Option<Checked>, String)> {
         let holds = skyward_block::probe::filesystem(&reached.device)?;
@@ -135,7 +136,9 @@ fn open(keys: Option<&KeyMint>, entries: &[Entry], metadata_fallback: Option<&En
             false => None,
         };
         std::fs::create_dir_all(MOUNT).with_context(|| format!("make {MOUNT}"))?;
-        mount::mount(&reached.device, Path::new(MOUNT), &entry.filesystem, &entry.options)?;
+        mount_data(entry, raphael, |options| {
+            mount::mount(&reached.device, Path::new(MOUNT), &entry.filesystem, options)
+        })?;
         Ok((checked, entry.filesystem.clone()))
     })();
     match mounted {
@@ -257,7 +260,7 @@ pub(crate) fn prepare_raphael_storage(entries: &[Entry], standard_staging: bool)
 pub fn open_waiting_for_raphael_rom(retrofit: bool) -> Result<Opening> {
     let entries = table()?;
     anyhow::ensure!(encryption::plain_data(&entries)?, "pending Raphael Data is not plain");
-    let mounted = if mount::is_mount_point(Path::new(MOUNT))? { None } else { Some(open(None, &entries, None)?) };
+    let mounted = if mount::is_mount_point(Path::new(MOUNT))? { None } else { Some(open(None, &entries, None, true)?) };
     if let Err(error) = prepare_raphael_storage(&entries, !retrofit) {
         if mounted.is_some() && let Err(cleanup) = close() {
             return Err(error).context(format!("could not close pending Raphael Data: {cleanup:#}"));
@@ -327,16 +330,18 @@ pub struct Opening {
 /// has encrypted in neither way is opened without. A plain Raphael
 /// retrofit can populate empty internal storage as part of opening.
 pub fn open_without_credential(keys: Option<&KeyMint>, raphael_retrofit: bool) -> Result<Opening> {
-    open_with_metadata_fallback(keys, raphael_retrofit, None)
+    open_with_metadata_fallback(keys, raphael_retrofit, None, raphael_retrofit)
 }
 
 /// A device-specific fallback for reading an existing metadata key. The ROM's
 /// own entry takes precedence, and the fallback never creates a filesystem.
-pub fn open_with_metadata_fallback(keys: Option<&KeyMint>, raphael_retrofit: bool, metadata_fallback: Option<&Entry>) -> Result<Opening> {
+pub fn open_with_metadata_fallback(
+    keys: Option<&KeyMint>, raphael_retrofit: bool, metadata_fallback: Option<&Entry>, raphael: bool,
+) -> Result<Opening> {
     let entries = table()?;
     let mounted = match mount::is_mount_point(Path::new(MOUNT))? {
         true => None,
-        false => Some(open(keys, &entries, metadata_fallback)?),
+        false => Some(open(keys, &entries, metadata_fallback, raphael)?),
     };
     // A phone whose table has no file of the partition encrypted reads
     // every name and every file as it is: there is no key to let in, and

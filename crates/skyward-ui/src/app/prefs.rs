@@ -31,9 +31,6 @@ pub enum Switch {
     VerifyInstall,
     /// Skip minimum battery level checks when installing packages or images.
     AllowLowBattery,
-    /// Write Skyward back into the recovery partitions an install writes
-    /// over.
-    KeepRecovery,
     Wlan,
     /// Show the password typed rather than a dot for each character.
     ShowPassword,

@@ -7,10 +7,6 @@ license.workspace = true
 [lints]
 workspace = true
 
-[features]
-default = ["ab"]
-ab = ["skyward-vab/runtime"]
-
 [dependencies]
 anyhow = { workspace = true }
 libc = { workspace = true }
@@ -19,7 +15,6 @@ rsproperties = { version = "0.6.0", features = ["builder"] }
 skyward-block = { path = "../skyward-block" }
 skyward-config = { path = "../skyward-config" }
 skyward-sys = { path = "../skyward-sys" }
-skyward-vab = { path = "../skyward-vab", default-features = false }
 
 [dev-dependencies]
 tempfile = "3.27.0"

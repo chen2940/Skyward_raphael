@@ -4,8 +4,6 @@
 
 use anyhow::{ensure, Context, Result};
 use skyward_files::Relabeling;
-#[cfg(feature = "ab")]
-use skyward_vab::Slot;
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
@@ -39,31 +37,6 @@ impl std::fmt::Display for Unmounted {
 
 impl std::error::Error for Unmounted {}
 
-/// The installed system's rules for labeling files, from each partition of
-/// `slot` that keeps some: every one of those partitions the slot has must
-/// be mounted, and the system's own are always there.
-#[cfg(feature = "ab")]
-pub fn rule_files(slot: Slot) -> Result<Vec<PathBuf>> {
-    let bases = skyward_vab::slot_bases(slot)?;
-    let mounted: Vec<PathBuf> = skyward_vab::mounted_partitions(slot)?.into_iter().map(|m| m.mount_point).collect();
-    let mut found = Vec::new();
-    for (base, file) in RULES {
-        if !bases.iter().any(|b| b == base) {
-            continue;
-        }
-        let point = skyward_vab::mount_point(base);
-        if !mounted.contains(&point) {
-            return Err(Unmounted(base.into()).into());
-        }
-        let path = point.join(file);
-        if path.exists() {
-            found.push(path);
-        }
-    }
-    let system = skyward_vab::mount_point("system").join(RULES[0].1);
-    ensure!(found.first() == Some(&system), "the system keeps no rules at {}", system.display());
-    Ok(found)
-}
 
 pub fn raphael_rule_files(dynamic: bool) -> Result<Vec<PathBuf>> {
     let data = skyward_block::mount::visible(Path::new(DATA))?.context("mount /data first")?;

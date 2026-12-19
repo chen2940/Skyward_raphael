@@ -50,7 +50,7 @@ const CALCULATOR: Text = ["计算器", "計算機", "Calculator", "Hesap makines
 
 pub const ENTRIES: &[Entry] = &[
     entry(page::WLAN, HOME, Screen::Wlan, keys::WLAN),
-    entry(page::DUAL_BOOT, HOME, Screen::Systems, keys::DUAL_BOOT),
+
     entry(INSTALL, HOME, Screen::Install, keys::INSTALL),
     entry(texts::install::title::FROM_STORAGE, INSTALL, Screen::Install, keys::FROM_STORAGE),
     entry(texts::install::title::FROM_USB_DRIVE, INSTALL, Screen::Install, keys::FROM_USB_DRIVE),
@@ -70,7 +70,7 @@ pub const ENTRIES: &[Entry] = &[
     entry(page::RELABEL, ADVANCED, Screen::Relabel, keys::RELABEL),
     entry(page::FILESYSTEMS, ADVANCED, Screen::Filesystems, keys::FILESYSTEMS),
     entry(page::LOGS, ADVANCED, Screen::Logs, keys::LOGS),
-    entry(page::UPDATE, ADVANCED, Screen::Update, keys::UPDATE),
+
     entry(SETTINGS, HOME, Screen::Settings, keys::SETTINGS),
     entry(texts::settings::DARK_MODE, SETTINGS, Screen::Settings, keys::DARK_MODE),
     entry(texts::settings::SCREEN_BRIGHTNESS, SETTINGS, Screen::Settings, keys::BRIGHTNESS),
@@ -81,7 +81,7 @@ pub const ENTRIES: &[Entry] = &[
     entry(page::LANGUAGE, SETTINGS, Screen::Language, keys::LANGUAGE),
     entry(page::TIME_ZONE, SETTINGS, Screen::TimeZone, keys::TIME_ZONE),
     entry(page::REBOOT, HOME, Screen::Reboot, keys::REBOOT),
-    entry(texts::slot::BOOT_SLOT, page::REBOOT, Screen::Slot, keys::SLOT),
+
     entry(page::ABOUT, SETTINGS, Screen::About, keys::ABOUT),
     entry(page::SKYWARD_UPDATE, SETTINGS, Screen::SkywardUpdate, keys::SKYWARD_UPDATE),
     entry(page::SPECS, texts::search::IN_ABOUT, Screen::Specs, keys::SPECS),
@@ -175,21 +175,13 @@ mod tests {
         assert_eq!(titles("wifi"), ["WLAN"]);
         assert_eq!(find_on("wlan", Lang::Hans, |_| true).iter().map(|e| Lang::Hans.pick(e.title)).collect::<Vec<_>>(), ["WLAN"]);
         assert!(find_on("wlan", Lang::Hans, |s| s != Screen::Wlan).is_empty());
-        assert_eq!(titles("xiazai"), ["系统更新", "Skyward 更新"]);
-    }
-
-    #[test]
-    fn the_second_system_is_found_where_the_phone_can_hold_one() {
-        assert_eq!(titles("sxt"), ["双系统"]);
-        assert_eq!(titles("qiehuan"), ["双系统"]);
-        assert_eq!(find("dual", Lang::En).iter().map(|e| Lang::En.pick(e.title)).collect::<Vec<_>>(), ["Dual boot"]);
-        assert!(find_on("shuangxitong", Lang::Hans, |s| s != Screen::Systems).is_empty());
     }
 
     #[test]
     fn skyward_is_updated_from_its_own_page() {
         assert_eq!(titles("skyward"), ["Skyward 更新"]);
-        assert_eq!(titles("gengxin"), ["系统更新", "Skyward 更新"]);
+        assert_eq!(titles("gengxin"), ["Skyward 更新"]);
+        assert_eq!(titles("xiazai"), ["Skyward 更新"]);
         assert!(find_on("skyward", Lang::Hans, |s| s != Screen::SkywardUpdate).is_empty());
     }
 

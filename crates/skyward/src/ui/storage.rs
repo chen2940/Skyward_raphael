@@ -14,8 +14,6 @@ use skyward_ui::app::{
 };
 use skyward_ui::fmt::TimeZone;
 use skyward_ui::{Canvas, Lang};
-#[cfg(feature = "ab")]
-use std::collections::BTreeSet;
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::MetadataExt;
@@ -89,12 +87,11 @@ pub(super) fn export_logs(recovery: bool, kernel: bool, into: &Path, zone: &Time
     let saved = (|| -> Result<()> {
         if recovery {
             save("recovery.log", &fs::read(skyward_sys::LOG).with_context(|| format!("read {}", skyward_sys::LOG))?)?;
-            for (name, path) in [("update_engine.log", skyward_install::ENGINE_LOG), ("install-script.log", skyward_install::SCRIPT_LOG)] {
-                match fs::read(path) {
-                    Ok(log) => save(name, &log)?,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e).with_context(|| format!("read {path}")),
-                }
+            let path = skyward_install::SCRIPT_LOG;
+            match fs::read(path) {
+                Ok(log) => save("install-script.log", &log)?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e).with_context(|| format!("read {path}")),
             }
         }
         if kernel {
@@ -223,7 +220,6 @@ fn held(m: &skyward_backup::Manifest) -> Held {
         images,
         device: m.device.clone(),
         system: m.system.clone(),
-        slot: skyward_vab::Slot::from_suffix(&m.slot),
         raphael_layout: match m.slot.as_str() {
             skyward_backup::RAPHAEL_STANDARD_SLOT => Some(false),
             skyward_backup::RAPHAEL_RETROFIT_SLOT => Some(true),
@@ -274,11 +270,7 @@ pub(super) fn backup_end(end: backup::End) -> BackupEnd {
         backup::End::Refused(refusal) => BackupEnd::Refused(match refusal {
             backup::Refusal::Room { needed, free } => BackupRefusal::Room { needed, free },
             backup::Refusal::UnlockBackup => BackupRefusal::UnlockBackup,
-            #[cfg(feature = "ab")]
-            backup::Refusal::Update(state) => BackupRefusal::Update(state),
             backup::Refusal::OtherPhone(device) => BackupRefusal::OtherPhone(device),
-            #[cfg(feature = "ab")]
-            backup::Refusal::Resized(name) => BackupRefusal::Resized(name),
             backup::Refusal::OlderAndroid { was, now } => BackupRefusal::OlderAndroid { was, now },
         }),
         backup::End::Failed(why) => BackupEnd::Failed(why),
@@ -489,41 +481,7 @@ pub(super) fn read_mounts(cfg: &DeviceConfig, _services: &[Service], lang: Lang)
         }
         return Ok(rows);
     }
-    #[cfg(not(feature = "ab"))]
     anyhow::bail!("no Raphael mount handler");
-    #[cfg(feature = "ab")]
-    read_slotted_mounts(_services)
-}
-
-#[cfg(feature = "ab")]
-fn read_slotted_mounts(services: &[Service]) -> Result<Vec<skyward_ui::app::MountRow>> {
-    use skyward_ui::app::MountRow;
-    let slot = skyward_vab::current_slot()?.context("not an A/B phone")?;
-    let shown = skyward_vab::mounted_partitions(slot)?;
-    let holders = skyward_block::mount::holders()?;
-    let props = skyward_info::installed_props(slot)?;
-    let services: Vec<&Service> = services.iter().filter(|s| s.runs_on(&props)).collect();
-    let mut rows = Vec::new();
-    for base in skyward_vab::slot_bases(slot)? {
-        let point = skyward_vab::mount_point(&base);
-        let name = format!("{base}{}", slot.suffix());
-        let mounted = shown.iter().find(|m| m.partition == name);
-        let mut using = BTreeSet::new();
-        if let Some(m) = mounted {
-            using.extend(holders.get(&skyward_block::devnum(&m.device)?).into_iter().flatten().cloned());
-            for s in services.iter().filter(|s| !s.oneshot && s.uses(&point)) {
-                let program = Path::new(&s.path).file_name().with_context(|| format!("{} names no program", s.path))?;
-                using.insert(program.to_string_lossy().into_owned());
-            }
-        }
-        rows.push(MountRow {
-            base,
-            point: point.display().to_string(),
-            mounted: mounted.is_some(),
-            holders: using.into_iter().collect(),
-        });
-    }
-    Ok(rows)
 }
 
 pub(super) fn change_mount(cfg: &DeviceConfig, name: &str, mounting: bool) -> Result<()> {
@@ -537,11 +495,5 @@ pub(super) fn change_mount(cfg: &DeviceConfig, name: &str, mounting: bool) -> Re
     if crate::standalone::enabled(cfg) {
         return crate::standalone::change(cfg.device.codename == "raphael", name, mounting);
     }
-    #[cfg(feature = "ab")]
-    {
-        let slot = skyward_vab::current_slot()?.context("not an A/B phone")?;
-        if mounting { skyward_vab::mount_one(slot, name).map(|_| ()) } else { skyward_vab::unmount_one(slot, name) }
-    }
-    #[cfg(not(feature = "ab"))]
     anyhow::bail!("no Raphael mount handler");
 }

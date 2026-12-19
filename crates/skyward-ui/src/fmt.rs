@@ -8,14 +8,12 @@ use jiff::civil::DateTime;
 pub use jiff::tz::TimeZone;
 use jiff::Timestamp;
 use skyward_info::{Battery, Charge, Cpu, PatchLevel, Storage};
-use skyward_install::ota::Trouble;
 use skyward_install::{Failure, ImageKind, Place as FlashPlace, Ramdisk, Refusal, Target as FlashTarget};
 use skyward_net::download::Failure as DownloadFailure;
 use skyward_net::reach::Reach;
-use skyward_net::release::Unanswered;
+use skyward_net::github::Unanswered;
 use skyward_net::supplicant::Security;
 use skyward_net::wlan::{Bands, Joined, Power, Stage as WlanStage, Wlan};
-use skyward_vab::{Hold, Slot, SnapshotState, Standing};
 use std::sync::OnceLock;
 
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
@@ -199,49 +197,10 @@ pub fn verified(l: Lang, state: &str) -> String {
     l.pick(text).to_string()
 }
 
-pub fn snapshot(l: Lang, s: &SnapshotState) -> &'static str {
-    l.pick(match s {
-        SnapshotState::None => texts::snapshot::NONE,
-        SnapshotState::Snapshotted => texts::snapshot::WRITTEN,
-        SnapshotState::Merging => texts::snapshot::MERGING,
-        SnapshotState::MergeFailed => texts::snapshot::FAILED,
-        SnapshotState::Unknown => texts::snapshot::UNREADABLE,
-    })
-}
-
-/// Why super is off limits while an update is in flight; `None` when it is not.
-pub fn snapshot_note(l: Lang, s: &SnapshotState) -> Option<&'static str> {
-    let text = match s {
-        SnapshotState::None => return None,
-        SnapshotState::Snapshotted | SnapshotState::Merging => texts::snapshot::flash::UNTIL_MERGED,
-        SnapshotState::MergeFailed => texts::snapshot::flash::UNTIL_DEALT_WITH,
-        SnapshotState::Unknown => texts::snapshot::flash::UNTIL_READ,
-    };
-    Some(l.pick(text))
-}
-
 /// The home page's warning of a battery too low to install on: how low it
 /// is, and what installing waits for.
 pub fn battery_low(l: Lang, level: u8, charging: bool) -> (String, String) {
     (texts::battery::low(l, level), texts::battery::charge_to_install(l, skyward_install::least_charge(charging)))
-}
-
-/// The home page's word that the phone restarts from the slot it does not
-/// run from now.
-pub fn next_boot(l: Lang, next: Slot, now: Slot) -> (String, String) {
-    (texts::slot::restarts_from(l, next.letter()), texts::slot::running_from(l, now.letter()))
-}
-
-/// Why the slot to start next stays as an update in flight set it; `None`
-/// when none is.
-pub fn snapshot_slot_note(l: Lang, s: &SnapshotState) -> Option<&'static str> {
-    let text = match s {
-        SnapshotState::None => return None,
-        SnapshotState::Snapshotted | SnapshotState::Merging => texts::snapshot::slot::UNTIL_MERGED,
-        SnapshotState::MergeFailed => texts::snapshot::slot::UNTIL_DEALT_WITH,
-        SnapshotState::Unknown => texts::snapshot::slot::UNTIL_READ,
-    };
-    Some(l.pick(text))
 }
 
 /// What the recovery says as it starts, of a switch between the systems
@@ -254,104 +213,16 @@ pub fn switch_unfinished(l: Lang, why: &str) -> String {
     texts::systems::switch::unfinished(l, why)
 }
 
-/// Why the second system does not start yet while an update is in flight,
-/// which the main system has to start once more to merge; `None` when none
-/// is.
-pub fn snapshot_system_note(l: Lang, s: &SnapshotState) -> Option<&'static str> {
-    let text = match s {
-        SnapshotState::None => return None,
-        SnapshotState::Snapshotted | SnapshotState::Merging => texts::snapshot::second_system::UNTIL_MERGED,
-        SnapshotState::MergeFailed => texts::snapshot::second_system::UNTIL_DEALT_WITH,
-        SnapshotState::Unknown => texts::snapshot::second_system::UNTIL_READ,
-    };
-    Some(l.pick(text))
-}
-
-/// What an install script that writes to super does to an update in
-/// flight; `None` when none is known to be.
-pub fn snapshot_script_note(l: Lang, s: &SnapshotState) -> Option<&'static str> {
-    let text = match s {
-        SnapshotState::None | SnapshotState::Unknown => return None,
-        SnapshotState::Snapshotted | SnapshotState::Merging => texts::snapshot::script::UNMERGED,
-        SnapshotState::MergeFailed => texts::snapshot::script::FAILED,
-    };
-    Some(l.pick(text))
-}
-
-/// Why the slot's partitions in super are not backed up while an update is
-/// in flight; `None` when none is.
-pub fn snapshot_backup_note(l: Lang, s: &SnapshotState) -> Option<&'static str> {
-    let text = match s {
-        SnapshotState::None => return None,
-        SnapshotState::Snapshotted | SnapshotState::Merging => texts::snapshot::backup::UNTIL_MERGED,
-        SnapshotState::MergeFailed => texts::snapshot::backup::UNTIL_DEALT_WITH,
-        SnapshotState::Unknown => texts::snapshot::backup::UNTIL_READ,
-    };
-    Some(l.pick(text))
-}
-
 /// Why backing up, or restoring, did not start.
-pub fn backup_refusal(l: Lang, r: &BackupRefusal, restore: bool) -> String {
+pub fn backup_refusal(l: Lang, r: &BackupRefusal, _restore: bool) -> String {
     use texts::backup::refused;
     match r {
         BackupRefusal::Room { needed, free } => refused::room(l, gb(*needed), gb(*free)),
         BackupRefusal::UnlockBackup => l.pick(crate::texts::ext::BACKUP_PWD_WRONG).into(),
-        BackupRefusal::Update(state) => l
-            .pick(match (state, restore) {
-                (SnapshotState::Snapshotted | SnapshotState::Merging, false) => refused::BACKUP_UNTIL_MERGED,
-                (SnapshotState::Snapshotted | SnapshotState::Merging, true) => refused::RESTORE_UNTIL_MERGED,
-                (SnapshotState::MergeFailed, false) => refused::BACKUP_UNTIL_DEALT_WITH,
-                (SnapshotState::MergeFailed, true) => refused::RESTORE_UNTIL_DEALT_WITH,
-                (SnapshotState::Unknown, false) => refused::BACKUP_UNTIL_READ,
-                (SnapshotState::Unknown, true) => refused::RESTORE_UNTIL_READ,
-                (SnapshotState::None, _) => unreachable!("no update in flight holds anything back"),
-            })
-            .into(),
         BackupRefusal::OtherPhone(device) => refused::other_phone(l, device),
         BackupRefusal::Resized(name) => refused::resized(l, name),
         BackupRefusal::OlderAndroid { was, now } => refused::older_android(l, was, now),
     }
-}
-
-/// What the update page says of an update standing so, and the line under
-/// it on what comes next; `next` is the slot the bootloader starts next,
-/// where the boot control could tell.
-pub fn update(l: Lang, s: &Standing, next: Option<Slot>) -> (&'static str, Option<String>) {
-    use texts::update::standing;
-    let line = |text: Text| Some(l.pick(text).to_string());
-    match s {
-        Standing::None => (l.pick(texts::snapshot::NONE), None),
-        Standing::Unknown => (l.pick(texts::snapshot::UNREADABLE), line(standing::RECORDS_UNREAD)),
-        Standing::Writing => (l.pick(standing::NOT_WRITTEN), line(standing::GOES_ON_IN_SYSTEM)),
-        Standing::Installed(installed) => {
-            let slot = installed.letter();
-            let detail = match next {
-                Some(next) if next == *installed => standing::starts_and_merges(l, slot),
-                Some(_) => standing::reboot_from_system(l, slot),
-                None => standing::merges_once_started(l, slot),
-            };
-            (l.pick(standing::INSTALLED), Some(detail))
-        }
-        Standing::Waiting => (l.pick(standing::WAITING), line(standing::MERGES_OR_HERE)),
-        Standing::Compressed => (l.pick(standing::WAITING), line(standing::MERGES_IN_SYSTEM)),
-        Standing::Merging(_) => (l.pick(texts::snapshot::MERGING), None),
-        Standing::Failed(code) => (l.pick(texts::snapshot::FAILED), Some(standing::goes_on_after_reboot(l, format!("{code:?}")))),
-        Standing::Merged => (l.pick(standing::MERGED), line(standing::CLEARED_NEXT_START)),
-    }
-}
-
-/// Where an update standing so is, beside the entry of its page.
-pub fn update_value(l: Lang, s: &Standing) -> &'static str {
-    l.pick(match s {
-        Standing::None => texts::update::value::NONE,
-        Standing::Unknown => texts::common::UNREADABLE,
-        Standing::Writing => texts::update::value::NOT_WRITTEN,
-        Standing::Installed(_) => texts::update::value::INSTALLED,
-        Standing::Waiting | Standing::Compressed => texts::update::value::WAITING,
-        Standing::Merging(_) => texts::update::value::MERGING,
-        Standing::Failed(_) => texts::update::value::FAILED,
-        Standing::Merged => texts::update::value::MERGED,
-    })
 }
 
 pub fn data(l: Lang, d: &Data) -> &'static str {
@@ -436,9 +307,6 @@ pub fn erase_stop(l: Lang, s: &EraseStop) -> (String, Option<String>) {
     use texts::wipe::{failed, stopped};
     let said = |text: Text| l.pick(text).to_string();
     match s {
-        EraseStop::Update(Hold::Unconfirmed) => (said(stopped::UPDATE_UNFINISHED), None),
-        EraseStop::Update(Hold::Merging) => (said(stopped::UPDATE_MERGING), None),
-        EraseStop::Update(Hold::MergeFailed) => (said(stopped::UPDATE_FAILED), None),
         EraseStop::NotRebuilt => (said(stopped::NOT_REBUILT), None),
         EraseStop::NoCache => (said(stopped::NO_CACHE), None),
         EraseStop::Erased => (said(stopped::ERASED), None),
@@ -820,18 +688,12 @@ pub fn image_kind(l: Lang, kind: ImageKind) -> (&'static str, String) {
 pub fn partition_role(l: Lang, partition: &FlashTarget) -> &'static str {
     use texts::image::role;
     l.pick(match (partition.place, partition.name.as_str()) {
-        (FlashPlace::Logical, _) => role::LOGICAL,
         (FlashPlace::RetrofitLogical, _) => role::RETROFIT_LOGICAL,
-        (FlashPlace::Single, "super") => role::WHOLE_SUPER,
-        (FlashPlace::Slotted | FlashPlace::Single, "boot") => role::BOOT,
-        (FlashPlace::Slotted, "init_boot") => role::INIT_BOOT,
-        (FlashPlace::Slotted | FlashPlace::Single, "recovery") => role::RECOVERY,
-        (FlashPlace::Slotted, "vendor_boot") => role::VENDOR_BOOT,
-        (FlashPlace::Slotted | FlashPlace::Single, "dtbo") => role::DTBO,
-        (FlashPlace::Slotted | FlashPlace::Single, "vbmeta") => role::VBMETA,
-        (FlashPlace::Slotted, "vbmeta_system") => role::VBMETA_SYSTEM,
-        (FlashPlace::Slotted, "vbmeta_vendor") => role::VBMETA_VENDOR,
-        (FlashPlace::Slotted | FlashPlace::Single, _) => role::PARTITION,
+        (FlashPlace::Single, "boot") => role::BOOT,
+        (FlashPlace::Single, "recovery") => role::RECOVERY,
+        (FlashPlace::Single, "dtbo") => role::DTBO,
+        (FlashPlace::Single, "vbmeta") => role::VBMETA,
+        (FlashPlace::Single, _) => role::PARTITION,
     })
 }
 
@@ -865,7 +727,7 @@ fn sent(source: Source) -> bool {
 
 /// Why a package from `source` was not installed, for a phone with this
 /// codename, its dates in `zone`.
-pub fn refusal(l: Lang, r: &Refusal, codename: &str, source: Source, zone: &TimeZone) -> String {
+pub fn refusal(l: Lang, r: &Refusal, codename: &str, source: Source, _zone: &TimeZone) -> String {
     use texts::install::refused;
     let said = |text: Text| l.pick(text).to_string();
     match (r, sent(source)) {
@@ -873,27 +735,14 @@ pub fn refusal(l: Lang, r: &Refusal, codename: &str, source: Source, zone: &Time
         (Refusal::Unknown, false) => said(refused::UNKNOWN_CHOOSE),
         (Refusal::Image, true) => said(refused::IMAGE_SEND),
         (Refusal::Image, false) => said(refused::IMAGE_CHOOSE),
-        (Refusal::NotAb(kind), true) if kind.is_empty() => said(refused::UNTYPED_SEND),
-        (Refusal::NotAb(kind), false) if kind.is_empty() => said(refused::UNTYPED_CHOOSE),
-        (Refusal::NotAb(kind), true) => refused::not_ab_send(l, kind),
-        (Refusal::NotAb(kind), false) => refused::not_ab_choose(l, kind),
         (Refusal::OtherDevice(devices), _) => refused::other_device(l, devices, codename),
         (Refusal::OtherSerial, _) => said(refused::OTHER_SERIAL),
-        (Refusal::Incremental, true) => said(refused::INCREMENTAL_SEND),
-        (Refusal::Incremental, false) => said(refused::INCREMENTAL_CHOOSE),
-        (Refusal::Older { package, installed }, _) => refused::older(l, date(l, *package, zone), date(l, *installed, zone)),
-        (Refusal::OlderPatch { package, installed }, _) => refused::older_patch(l, package, installed),
         (Refusal::NoPartition, _) => said(refused::NO_PARTITION),
         (Refusal::Battery { level, charging }, _) => refused::battery(l, level, skyward_install::least_charge(*charging)),
-        (Refusal::Pending(state), _) => refused::pending(l, snapshot(l, state)),
         (Refusal::OldHost, _) => said(refused::OLD_HOST),
         (Refusal::Unsigned, _) => said(refused::UNSIGNED),
         (Refusal::Unverified, _) => said(refused::UNVERIFIED),
         (Refusal::Panicked, _) => said(refused::PANICKED),
-        (Refusal::SystemAsked, _) => said(refused::SYSTEM_ASKED),
-        (Refusal::DataClosed, _) => said(refused::DATA_CLOSED),
-        (Refusal::SystemInstalled(name), _) => refused::system_installed(l, name),
-        (Refusal::NoRoom { least, room }, _) => refused::no_room(l, bytes(*least), bytes(*room)),
         (Refusal::NotBrick(_) | Refusal::NoSerial, _) => unreachable!("only a request to erase partitions is refused as {r:?}"),
     }
 }
@@ -920,24 +769,6 @@ pub fn failure(l: Lang, f: &Failure, source: Source) -> (String, Option<String>)
     use texts::install::failed;
     let said = |text: Text| l.pick(text).to_string();
     match f {
-        Failure::Engine(code) => {
-            let what = said(match (Trouble::of(*code), source) {
-                (Trouble::Signature, _) if sent(source) => failed::SIGNATURE_SEND,
-                (Trouble::Signature, _) => failed::SIGNATURE_CHOOSE,
-                (Trouble::Damaged, _) => failed::DAMAGED,
-                (Trouble::Older, _) => failed::OLDER,
-                (Trouble::NoSpace, _) => failed::NO_SPACE,
-                (Trouble::Transfer, Source::Computer | Source::Rescue) => failed::TRANSFER_CABLE,
-                (Trouble::Transfer, Source::File(Place::Storage) | Source::Opened { drive: false } | Source::Asked { .. }) => failed::TRANSFER,
-                (Trouble::Transfer, Source::File(Place::UsbDrive) | Source::Opened { drive: true }) => failed::TRANSFER_DRIVE,
-                (Trouble::Write, _) => failed::WRITE,
-                (Trouble::Verify, _) => failed::VERIFY,
-                (Trouble::PostInstall, _) => failed::POST_INSTALL,
-                (Trouble::Unsupported, _) => failed::UNSUPPORTED,
-                (Trouble::Other, _) => failed::UPDATER,
-            });
-            (what, Some(failed::error_code(l, code)))
-        }
         Failure::Script(code) => (failed::script(l, code), None),
         Failure::Disconnected => (said(failed::DISCONNECTED), None),
         Failure::Unreadable(why) => match source {
@@ -1134,11 +965,6 @@ pub fn transfer_left_on(l: Lang, why: &str) -> String {
 /// File transfer stopped on its own, as the system says why.
 pub fn transfer_stopped(l: Lang, why: &str) -> String {
     texts::transfer::stopped(l, why)
-}
-
-/// Merging the update failed, as the system says why.
-pub fn merge_failed(l: Lang, why: &str) -> String {
-    texts::update::merge_failed(l, why)
 }
 
 /// What work that takes a program of the installed system's `base`
@@ -1523,44 +1349,13 @@ mod tests {
     }
 
     #[test]
-    fn reasons_read_as_sentences() {
-        let pc = Source::Computer;
-        assert_eq!(refusal(HANS, &Refusal::OtherDevice("nezha".into()), "ishtar", pc, china()), "该更新包适用于 nezha，本机为 ishtar。");
-        assert_eq!(
-            refusal(HANS, &Refusal::Older { package: 1_770_000_000, installed: 1_778_243_655 }, "ishtar", pc, china()),
-            "该更新包的构建日期为 2026年2月2日，早于当前系统的 2026年5月8日。"
-        );
-        assert_eq!(
-            refusal(Lang::En, &Refusal::Older { package: 1_770_000_000, installed: 1_778_243_655 }, "ishtar", pc, china()),
-            "This package was built on February 2, 2026, before the current system, built on May 8, 2026."
-        );
-        assert_eq!(refusal(HANS, &Refusal::Battery { level: 12, charging: true }, "ishtar", pc, china()), "电量仅剩 12%，请充电至 15% 以上后重试。");
-        assert_eq!(
-            refusal(HANS, &Refusal::Pending(SnapshotState::Snapshotted), "ishtar", pc, china()),
-            "更新已写入，等待合并。请重启到系统，完成上一次更新后重试。"
-        );
-        assert_eq!(
-            refusal(Lang::En, &Refusal::Pending(SnapshotState::Snapshotted), "ishtar", pc, china()),
-            "Update written, waiting to merge. Reboot to the system to finish the last update, then try again."
-        );
-        assert_eq!(failure(HANS, &Failure::Engine(26), pc), ("更新包签名验证失败，请发送官方更新包。".into(), Some("错误代码：26".into())));
-        assert_eq!(failure(Lang::Hant, &Failure::Engine(26), pc), ("更新檔簽章驗證失敗，請傳送官方更新檔。".into(), Some("錯誤代碼：26".into())));
-        assert_eq!(failure(HANS, &Failure::Error("open ep0: busy".into()), pc).1.as_deref(), Some("open ep0: busy"));
-        assert_eq!(failure(HANS, &Failure::Script(1), pc), ("安装脚本运行失败，退出码为 1。".into(), None));
-        assert_eq!(refusal(HANS, &Refusal::Unsigned, "ishtar", pc, china()), "该刷机包未签名，请关闭「验证刷机包签名」后重试。");
-        assert_eq!(refusal(HANS, &Refusal::Unverified, "ishtar", pc, china()), "该刷机包未通过签名验证，请关闭「验证刷机包签名」后重试。");
-    }
-
-    #[test]
     fn a_file_chosen_is_answered_with_choosing_another() {
         let file = Source::File(Place::Storage);
-        assert_eq!(refusal(HANS, &Refusal::Unknown, "ishtar", file, china()), "无法识别该文件，请选择 A/B 完整更新包、刷机包或分区镜像。");
+        assert_eq!(refusal(HANS, &Refusal::Unknown, "raphael", file, china()), "无法识别该文件，请选择刷机包或分区镜像。");
         assert_eq!(
-            refusal(Lang::En, &Refusal::Unknown, "ishtar", file, china()),
-            "This file isn't recognized. Choose an A/B full OTA package, a flashable zip or a partition image."
+            refusal(Lang::En, &Refusal::Unknown, "raphael", file, china()),
+            "This file isn't recognized. Choose a flashable zip or a partition image."
         );
-        assert_eq!(refusal(HANS, &Refusal::Incremental, "ishtar", file, china()), "无法安装增量更新包，请选择完整更新包。");
-        assert_eq!(failure(HANS, &Failure::Engine(26), file).0, "更新包签名验证失败，请选择官方更新包。");
         assert_eq!(failure(HANS, &Failure::Changed, file).0, "文件在读取过程中被修改，请重新选择。");
         let gone = "read /sdcard/Download/ota.zip: Input/output error (os error 5)";
         assert_eq!(failure(HANS, &Failure::Unreadable(gone.into()), file), ("读取文件失败。".into(), Some(gone.into())));
@@ -1600,19 +1395,6 @@ mod tests {
         assert_eq!(Verb::of(&PartKind::Disable).incomplete(Lang::En), "Wipe incomplete");
         assert_eq!(item_end(Lang::En, &ItemEnd::Failed(None), Verb::of(&PartKind::Remake("f2fs".into()))), "Format failed");
         assert_eq!(item_end(Lang::Hant, &ItemEnd::Fixed, repair), "已修復");
-    }
-
-    #[test]
-    fn an_installed_update_says_whether_its_slot_starts_next() {
-        let installed = Standing::Installed(Slot::A);
-        assert_eq!(update(HANS, &installed, Some(Slot::A)).1.unwrap(), "重启后将从槽位 A 启动新系统，启动后自动合并");
-        assert_eq!(
-            update(HANS, &installed, Some(Slot::B)).1.unwrap(),
-            "需在系统的「系统更新」中重启，才会从槽位 A 启动新系统",
-            "the system's updater has not had slot A start next yet"
-        );
-        assert_eq!(update(HANS, &installed, None).1.unwrap(), "从槽位 A 启动新系统后将自动合并", "the boot control could not tell");
-        assert_eq!(update(Lang::En, &installed, Some(Slot::A)).1.unwrap(), "After a reboot the new system starts from slot A, and merges once it has started");
     }
 
     #[test]

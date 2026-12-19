@@ -35,7 +35,6 @@ impl App {
                 Data::Open | Data::Mounted => Some(true),
                 Data::Closed | Data::Opening | Data::Failed(_) | Data::Locked { .. } => Some(false),
             },
-            slot: info.slot.map(Slot::letter),
             temp: battery.and_then(|b| b.temp),
         }
     }
@@ -1059,11 +1058,9 @@ mod tests {
             Screen::TimeZone,
             Screen::TimeZones(Region::Asia),
             Screen::Logs,
-            Screen::Update,
             Screen::SkywardUpdate,
             Screen::License,
             Screen::FontLicense,
-            Screen::Slot,
             Screen::Fastboot,
             Screen::Erase,
             Screen::CantStart,
@@ -1166,25 +1163,12 @@ mod tests {
     }
 
     #[test]
-    fn the_home_card_tells_of_a_restart_into_the_other_slot_and_opens_the_slot_page() {
-        let f = fonts();
-        let i = DeviceInfo { slot: Some(Slot::B), ..info() };
-        let mut app = App::new(Screen::Home, W, H, PPD);
-        let slots = |active| BootSlots { active, bootable: [true, true], successful: [true, true] };
-        app.set_boot_slots(Ok(slots(Slot::B)));
-        assert!(app.frame(&f, &i).hits.iter().all(|h| h.action != Action::Open(Screen::Slot)), "the slot it runs from starts next");
-        app.set_boot_slots(Ok(slots(Slot::A)));
-        assert_eq!(tap(&mut app, &f, &i, Action::Open(Screen::Slot)), vec![Effect::ReadSlots]);
-        assert_eq!(app.screen(), Screen::Slot);
-        assert_eq!(fmt::next_boot(Lang::Hans, Slot::A, Slot::B), ("重启后从 A 槽位启动".into(), "当前运行的是 B 槽位".into()));
-    }
-
-    #[test]
-    fn the_status_bar_carries_the_slot_the_data_partitions_lock_and_the_temperature() {
-        let i = DeviceInfo { slot: Some(Slot::B), battery: Some(battery_at(64, Charge::Charging)), ..info() };
+    fn the_status_bar_carries_the_data_partitions_lock_and_the_temperature() {
+        let i = DeviceInfo { battery: Some(battery_at(64, Charge::Charging)), ..info() };
         let mut app = App::new(Screen::Home, W, H, PPD);
         let bar = app.bar("12:00", &i);
-        assert_eq!((bar.slot, bar.temp, bar.battery), (Some("B"), Some(352), Some((64, Some(Bolt::Charging)))), "the temperature to the tenth");
+        assert_eq!(bar.temp, Some(352));
+
         let quick = DeviceInfo { battery: Some(skyward_info::Battery { quick: true, ..battery_at(64, Charge::Charging) }), ..info() };
         assert_eq!(app.bar("12:00", &quick).battery, Some((64, Some(Bolt::Quick))), "a quick charger draws the stock bar's quick bolt");
         let out = DeviceInfo { battery: Some(battery_at(64, Charge::Discharging)), ..info() };
@@ -1197,7 +1181,7 @@ mod tests {
         assert_eq!(lock(&mut app, Data::Open), Some(true));
         assert_eq!(lock(&mut app, Data::Erased), None, "nothing to open once wiped");
         let none = app.bar("12:00", &info());
-        assert_eq!((none.slot, none.temp), (None, None), "a phone without slots or a fuel gauge");
+        assert_eq!(none.temp, None, "a phone without a fuel gauge");
     }
 
     #[test]

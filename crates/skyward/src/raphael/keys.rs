@@ -113,6 +113,14 @@ pub fn private_mounts() -> std::io::Result<()> {
         ) < 0 {
             return Err(std::io::Error::last_os_error());
         }
+        for path in [c"/sdcard", c"/data"] {
+            if libc::umount2(path.as_ptr(), libc::MNT_DETACH) < 0 {
+                let error = std::io::Error::last_os_error();
+                if !matches!(error.raw_os_error(), Some(libc::EINVAL | libc::ENOENT)) {
+                    return Err(error);
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -398,17 +406,19 @@ pub fn with_modern_keys<T>(sdk: u32, work: impl FnOnce(&KeyMint) -> Result<T>) -
         let devices = Path::new("/proc").join(pid.to_string()).join("root/dev/skyward-keybinder");
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
-            match (|| -> Result<_> {
+            let error = match (|| -> Result<_> {
                 Ok((Binder::open_device(&devices.join("binder"))?, Binder::open_device(&devices.join("hwbinder"))?))
             })() {
                 Ok((binder, hardware)) => match KeyMint::open_compat(&binder, &hardware, sdk) {
                     Ok(service) => return work(&service),
-                    Err(error) if Instant::now() >= deadline || leader_exited(pid as libc::pid_t)? => return Err(error),
-                    Err(_) => (),
+                    Err(error) => error,
                 },
-                Err(error) if Instant::now() >= deadline || leader_exited(pid as libc::pid_t)? => return Err(error),
-                Err(_) => (),
+                Err(error) => error,
+            };
+            if leader_exited(pid as libc::pid_t)? {
+                return Err(error).context("the Raphael Keymaster helper exited during startup");
             }
+            if Instant::now() >= deadline { return Err(error); }
             thread::sleep(Duration::from_millis(200));
         }
     })().with_context(|| format!("Raphael ROM Keymaster path (service log: {LOG})")).map_err(|error| format!("{error:#}"))

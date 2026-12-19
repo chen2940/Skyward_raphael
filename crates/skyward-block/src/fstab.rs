@@ -1,7 +1,7 @@
 //! The table a phone keeps of its own filesystems: where each one is, what
 //! it holds, and how it is encrypted.
 
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use std::path::{Path, PathBuf};
 
 /// Where the phone's own partitions keep the table.
@@ -106,18 +106,16 @@ fn names(entry: &Entry, name: &str) -> bool {
     Path::new(&entry.device).file_name().is_some_and(|n| n == name)
 }
 
-/// The partition an entry names, as it is reachable now: of the booted
-/// slot, where the phone keeps one of it per slot. A phone's table points
-/// at its storage controller by a path a recovery need not have.
+/// Resolve the partition an entry names. A phone's table may use a
+/// storage controller path that is unavailable in Recovery.
 pub fn device(entry: &Entry) -> Result<String> {
-    let path = match entry.extras.iter().any(|e| e == "slotselect") {
-        true => format!("{}{}", entry.device, crate::slot_suffix()?.with_context(|| format!("{} is of a slot, and the phone has none", entry.device))?),
-        false => entry.device.clone(),
-    };
-    if Path::new(&path).exists() {
-        return Ok(path);
+    ensure!(!entry.extras.iter().any(|flag| matches!(flag.as_str(), "slotselect" | "slotselect_other")),
+        "{} requests a boot slot", entry.device);
+    let path = &entry.device;
+    if Path::new(path).exists() {
+        return Ok(path.clone());
     }
-    let name = Path::new(&path).file_name().with_context(|| format!("{path} names no partition"))?;
+    let name = Path::new(path).file_name().with_context(|| format!("{path} names no partition"))?;
     let by_name = Path::new(crate::BY_NAME).join(name);
     if by_name.exists() {
         return Ok(by_name.to_string_lossy().into_owned());

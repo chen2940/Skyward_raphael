@@ -131,17 +131,8 @@ impl App {
             Screen::Tools => self.state.aera_catalog = None,
             Screen::Mount => self.state.mount_failure = None,
             // A slot picked and not switched to is put down.
-            Screen::Slot => self.state.next_slot = None,
             // So is a system; the page stays while the boot partitions are
             // being written, which nothing may cut short.
-            Screen::Systems => {
-                if self.state.systems_work.is_some() {
-                    self.say(l.pick(texts::toast::back::WRITING), now);
-                    return fx;
-                }
-                self.state.system_pick = None;
-                self.state.asking_delete = false;
-            }
             Screen::Files => {
                 if self.state.files.path != self.state.file_location.root() && let Some(up) = self.state.files.up() {
                     return vec![Effect::ReadDir(up)];
@@ -268,16 +259,8 @@ impl App {
                     self.say(l.pick(texts::toast::back::READING), now);
                     return fx;
                 }
-                Install::Updating { .. } | Install::Scripting { .. } | Install::PatchingBoot => {
-                    self.say(l.pick(texts::toast::back::INSTALLING), now);
-                    return fx;
-                }
                 Install::Flashing { .. } => {
                     self.say(l.pick(texts::toast::back::FLASHING), now);
-                    return fx;
-                }
-                Install::Systeming { .. } => {
-                    self.say(l.pick(texts::toast::back::INSTALLING), now);
                     return fx;
                 }
                 Install::Opening => {
@@ -288,16 +271,6 @@ impl App {
                     self.say(l.pick(texts::toast::back::WIPING), now);
                     return fx;
                 }
-                Install::Starting
-                | Install::Locked(_)
-                | Install::Waiting
-                | Install::Choosing(_)
-                | Install::SystemChoosing(_)
-                | Install::Confirming { .. }
-                | Install::ConfirmingScript { .. } => {
-                    self.state.install = Install::Ending;
-                    fx.push(Effect::Cancel);
-                }
                 // Rescue waits on for the computer's next command until
                 // its page is left.
                 Install::Finished { .. } | Install::Wiped(_) if self.state.source == Source::Rescue => {
@@ -305,6 +278,14 @@ impl App {
                     fx.push(Effect::Cancel);
                 }
                 Install::Finished { .. } | Install::Wiped(_) => self.state.install = Install::Idle,
+                Install::Starting | Install::Locked(_) | Install::Waiting | Install::Choosing(_) | Install::ConfirmingScript { .. } => {
+                    self.state.install = Install::Ending;
+                    fx.push(Effect::Cancel);
+                }
+                Install::Scripting { .. } | Install::PatchingBoot => {
+                    self.say(l.pick(texts::toast::back::INSTALLING), now);
+                    return fx;
+                }
                 Install::Idle | Install::Ending => {}
             }
         }
@@ -372,15 +353,12 @@ impl App {
                 self.state.confirm = 0.0;
                 vec![Effect::ReadGptRestore]
             }
-            #[cfg(feature = "ab")]
-            Screen::Slot | Screen::Reboot => vec![Effect::ReadSlots],
             Screen::PartitionLayout => {
                 self.state.layout_target = None;
                 self.state.layout_resize = [false; 2];
                 self.state.confirm = 0.0;
                 Vec::new()
             }
-            Screen::Systems => vec![Effect::ReadSystems],
             Screen::Restore => vec![self.find_backups()],
             Screen::Files if self.state.file_location.available(&self.state) => vec![Effect::ReadDir(self.state.files.path.clone())],
             Screen::Choose(place) if self.state.place_open(place) => vec![Effect::ReadPlace(place, self.state.folder(s).path.clone())],
@@ -401,14 +379,6 @@ impl App {
             Screen::Decrypt if matches!(self.state.data, Data::Closed | Data::Failed(_)) => self.open_data(),
             // As the stock updater does, the page asks the update server as
             // it opens, once a network is joined and nothing has been heard.
-            Screen::Update => {
-                let mut fx = vec![Effect::ReadUpdate];
-                if self.state.update_server && matches!(self.state.check, Check::Idle | Check::Failed(_)) && self.state.online() {
-                    self.state.check = Check::Asking;
-                    fx.push(Effect::CheckUpdate);
-                }
-                fx
-            }
             // Skyward's own page asks GitHub the same way.
             Screen::SkywardUpdate if matches!(self.state.skyward_check, SkywardCheck::Idle | SkywardCheck::Failed(_)) && self.state.online() => {
                 self.state.skyward_check = SkywardCheck::Asking;
@@ -538,7 +508,7 @@ mod tests {
 
     #[test]
     fn every_unfinished_entry_now_opens_its_page() {
-        let (f, i) = (fonts(), DeviceInfo { slot: Some(Slot::B), ..info() });
+        let (f, i) = (fonts(), info());
         let routes: [(Screen, Screen); 13] = [
             (Screen::Home, Screen::Search),
             (Screen::Home, Screen::Backup),
@@ -559,27 +529,17 @@ mod tests {
             tap(&mut app, &f, &i, Action::Open(to));
             assert_eq!(app.screen(), to, "from {from:?}");
         }
-        #[cfg(feature = "ab")]
-        {
-            let mut app = App::new(Screen::Reboot, W, H, PPD);
-            tap(&mut app, &f, &i, Action::Open(Screen::Slot));
-            assert_eq!(app.screen(), Screen::Slot);
-        }
     }
 
-    #[cfg(not(feature = "ab"))]
     #[test]
     fn raphael_omits_upstream_entries_but_keeps_partition_layout() {
-        let (fonts, info) = (fonts(), DeviceInfo { slot: Some(Slot::B), ..info() });
+        let (fonts, info) = (fonts(), info());
         let mut app = App::new(Screen::Advanced, W, H, PPD);
-        app.state.dual_boot = true;
         app.state.raphael_layout = Some(false);
-        for screen in [Screen::Slot, Screen::Systems, Screen::Relabel, Screen::Update] {
+        for screen in [Screen::Relabel] {
             assert!(!app.state.offers(screen));
             assert!(!app.frame(&fonts, &info).hits.iter().any(|hit| hit.action == Action::Open(screen)));
         }
         assert!(app.state.offers(Screen::PartitionLayout));
-        let mut reboot = App::new(Screen::Reboot, W, H, PPD);
-        assert!(!reboot.frame(&fonts, &info).hits.iter().any(|hit| hit.action == Action::Open(Screen::Slot)));
     }
 }

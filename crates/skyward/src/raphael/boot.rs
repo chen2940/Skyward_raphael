@@ -32,7 +32,7 @@ fn partition(name: &str) -> PathBuf {
 
 #[cfg(target_os = "android")]
 pub fn supported(cfg: &skyward_config::DeviceConfig) -> bool {
-    if !cfg.raphael_image() || cfg.device.codename != "raphael" || cfg.device.ab {
+    if !cfg.raphael_image() || cfg.device.codename != "raphael" {
         return false;
     }
     let mut seen = Vec::new();
@@ -322,6 +322,18 @@ pub(crate) fn read_back(device: &mut File, len: u64) -> Result<[u8; 32]> {
     Ok(hasher.finalize().into())
 }
 
+fn installed_images_match(devices: &mut [File; 2], images: &Images) -> Result<bool> {
+    for (device, image) in devices.iter_mut().zip(images) {
+        if let Some(image) = image {
+            device.rewind()?;
+            if !equal_prefix(&mut image.as_slice(), device, image.len() as u64, None, &AtomicBool::new(false))? {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
 pub(crate) fn flash(device: &mut File, mut source: impl Read, len: u64, expected: [u8; 32]) -> Result<()> {
     device.seek(SeekFrom::Start(0))?;
     ensure!(io::copy(&mut source, device)? == len, "short partition write");
@@ -457,6 +469,19 @@ mod tests {
         assert!(catalog(&data, &legacy, &stop)?.unwrap().selected(&profile).is_err());
         fs::write(&config, format!("{list}test\n"))?;
         assert!(catalog(&data, &legacy, &stop)?.unwrap().candidates.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn installed_image_match_checks_boot_and_only_the_requested_dtbo() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        fs::write(root.path().join("boot"), b"boot padding")?;
+        fs::write(root.path().join("dtbo"), b"dtbo padding")?;
+        let mut devices = [File::open(root.path().join("boot"))?, File::open(root.path().join("dtbo"))?];
+        assert!(installed_images_match(&mut devices, &[Some(b"boot".to_vec()), Some(b"dtbo".to_vec())])?);
+        assert!(!installed_images_match(&mut devices, &[Some(b"boot".to_vec()), Some(b"bad!".to_vec())])?);
+        assert!(installed_images_match(&mut devices, &[Some(b"boot".to_vec()), None])?);
+        assert!(!installed_images_match(&mut devices, &[Some(b"bad!".to_vec()), None])?);
         Ok(())
     }
 
@@ -647,7 +672,7 @@ impl Drop for Scanner {
 }
 
 #[cfg(target_os = "android")]
-pub fn switch(cfg: &skyward_config::DeviceConfig, root: &Path, target: &BootProfile, mut stage: impl FnMut(usize),
+pub fn switch(cfg: &skyward_config::DeviceConfig, root: &Path, target: &BootProfile, allow_write: bool, mut stage: impl FnMut(usize),
 ) -> Result<(), (anyhow::Error, bool)> {
     let prepare = || -> Result<_> {
         ensure!(supported(cfg), "only unslotted Raphael with separate recovery is supported");
@@ -657,10 +682,18 @@ pub fn switch(cfg: &skyward_config::DeviceConfig, root: &Path, target: &BootProf
         let sizes = [skyward_block::size_bytes(&paths[0])?, skyward_block::size_bytes(&paths[1])?];
         ensure!(sizes == LIMITS, "unexpected Raphael boot/dtbo partition sizes");
         let images = load(candidate, sizes)?;
-        let open = |p| OpenOptions::new().read(true).write(true).open(p);
-        Ok(([open(&paths[0])?, open(&paths[1])?], sizes, images, catalog.index_dir))
+        let mut installed = [File::open(&paths[0])?, File::open(&paths[1])?];
+        if installed_images_match(&mut installed, &images)? {
+            return Ok(None);
+        }
+        ensure!(allow_write, "installed boot images changed; reopen the boot menu to switch targets");
+        ensure!(crate::raphael_layout::battery_ready()?, "at least 40% battery or a connected charger is required to flash Boot");
+        let open = |path| OpenOptions::new().read(true).write(true).open(path);
+        Ok(Some(([open(&paths[0])?, open(&paths[1])?], sizes, images, catalog.index_dir)))
     };
-    let (mut devices, sizes, images, root) = prepare().map_err(|e| (e, false))?;
+    let Some((mut devices, sizes, images, root)) = prepare().map_err(|e| (e, false))? else {
+        return Ok(());
+    };
     stage(1);
     let (backup, hashes) = snapshot(&mut devices, sizes, &images, Path::new("/tmp"))
         .map_err(|e| (e.context("prepare temporary boot rollback"), false))?;

@@ -15,10 +15,6 @@ const RECOVERY: Range<usize> = 64..832;
 /// bytes of the virtual A/B message.
 const MEMTAG_MESSAGE: Range<u64> = 32 * 1024 + 64..32 * 1024 + 128;
 
-/// Where the system of an A/B phone leaves the wipe package it asks the
-/// recovery to erase the phone by: from 16 KiB up to the system's own space.
-const WIPE_PACKAGE: Range<u64> = 16 * 1024..32 * 1024;
-
 /// The filesystems a request may have the data partition formatted as, the
 /// two Android's own recovery formats it as.
 pub const REFORMATS: [&str; 2] = ["ext4", "f2fs"];
@@ -326,19 +322,6 @@ pub fn write(misc: &Path, bcb: &Bcb) -> Result<()> {
     f.sync_all().with_context(|| format!("sync {}", misc.display()))
 }
 
-/// The wipe package the system of an A/B phone left in misc, `size` bytes,
-/// for erasing the phone by.
-pub fn wipe_package(misc: &Path, size: u64) -> Result<Vec<u8>> {
-    ensure!(size > 0, "the request gives the wipe package no size");
-    let room = WIPE_PACKAGE.end - WIPE_PACKAGE.start;
-    ensure!(size <= room, "a wipe package of {size} bytes is more than the {room} misc keeps one in");
-    let mut package = vec![0u8; size as usize];
-    File::open(misc)
-        .and_then(|f| f.read_exact_at(&mut package, WIPE_PACKAGE.start))
-        .with_context(|| format!("read the wipe package from {}", misc.display()))?;
-    Ok(package)
-}
-
 /// Leave the memory tagging message empty, as erasing data does unless it
 /// is asked to keep it: the bootloader then turns on no tagging it was
 /// asked for before.
@@ -592,19 +575,6 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         assert!(written.is_err());
         assert!(after.iter().all(|&b| b == 0), "misc is left as it was");
-    }
-
-    #[test]
-    fn the_wipe_package_is_read_from_sixteen_kibibytes() {
-        let mut misc = vec![0u8; 64 * 1024];
-        misc[16 * 1024..16 * 1024 + 4].copy_from_slice(b"PK\x03\x04");
-        let path = scratch("wipe", &misc);
-        let read = wipe_package(&path, 4);
-        let none = wipe_package(&path, 0);
-        let too_big = wipe_package(&path, 16 * 1024 + 1);
-        std::fs::remove_file(&path).unwrap();
-        assert_eq!(read.unwrap(), b"PK\x03\x04");
-        assert!(none.is_err() && too_big.is_err());
     }
 
     #[test]

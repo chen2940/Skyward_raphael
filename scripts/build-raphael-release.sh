@@ -2,7 +2,7 @@
 set -euo pipefail
 
 if (( $# != 2 )); then
-    echo "Usage: SKYWARD_RAPHAEL_BUILD=rN bash $0 SKYWARD_TEST156_IMG NEW_OUTPUT_DIR" >&2
+    echo "Usage: SKYWARD_RAPHAEL_BUILD=rN bash $0 skyward_raphael_bases.img NEW_OUTPUT_DIR" >&2
     exit 2
 fi
 reference=$(realpath -e -- "$1")
@@ -54,7 +54,7 @@ alsa_src="$tinyplay_dir/tinyalsa-2.0.0"
     scripts/raphael-media-pcm.c "$alsa_src/src/pcm.c" "$alsa_src/src/pcm_hw.c" \
     "$alsa_src/src/mixer.c" "$alsa_src/src/mixer_hw.c" -o "$tinyplay"
 cargo build --locked --release -p skyward-pack
-cargo ndk -t arm64-v8a --platform 30 build --locked --release -p skyward --no-default-features
+cargo ndk -t arm64-v8a --platform 30 build --locked --release -p skyward
 
 mkdir -p -- "$(dirname -- "$out")"
 stage=$(mktemp -d "$(dirname -- "$out")/.raphael-release.XXXXXXXX")

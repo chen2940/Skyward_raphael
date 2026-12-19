@@ -27,7 +27,7 @@ pub(crate) fn post_install_boot_candidate(outcome: &skyward_install::Outcome) ->
     use skyward_install::Outcome;
     match outcome {
         Outcome::Ran { .. } => true,
-        Outcome::Flashed { partition, slots } => partition == "boot" && slots.is_empty(),
+        Outcome::Flashed { partition } => partition == "boot",
         _ => false,
     }
 }
@@ -612,11 +612,10 @@ mod tests {
     #[test]
     fn only_successful_scripts_and_unslotted_boot_images_are_patch_candidates() {
         use skyward_install::Outcome;
-        let flashed = |partition: &str, slots| Outcome::Flashed { partition: partition.into(), slots };
+        let flashed = |partition: &str| Outcome::Flashed { partition: partition.into() };
         assert!(post_install_boot_candidate(&Outcome::Ran { wipe_cache: false }));
-        assert!(post_install_boot_candidate(&flashed("boot", vec![])));
-        assert!(!post_install_boot_candidate(&flashed("dtbo", vec![])));
-        assert!(!post_install_boot_candidate(&flashed("boot", vec![skyward_vab::Slot::A])));
+        assert!(post_install_boot_candidate(&flashed("boot")));
+        assert!(!post_install_boot_candidate(&flashed("dtbo")));
         assert!(!post_install_boot_candidate(&Outcome::Cancelled));
         assert!(!post_install_boot_candidate(&Outcome::Failed(skyward_install::Failure::Disconnected)));
     }

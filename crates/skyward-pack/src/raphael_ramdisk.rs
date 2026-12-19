@@ -11,7 +11,8 @@ const TEST154: &str = "4bf9079c29a2c3284d5e6d9a4a7c94e7f0635aa5859f176930e62b6dd
 const DISPLAY: &str = "Skyward for Raphael 0.5.2.raphael.test154 (ramdisk 1)";
 const VALIDATED_TEST154: &str = "57c723b049168af1d49eafaf127e085f781c2b151c3e65b4d37fe7d74ad1e576";
 const TEST155_VERSION: &str = "0.5.2.raphael.test155";
-const RELEASE_BASE: &str = "b59efb4de61eba534c37616fe2eb43f102721a8f00153bb6a842f225c2a150dd";
+const TEST156_BASE: &str = "b59efb4de61eba534c37616fe2eb43f102721a8f00153bb6a842f225c2a150dd";
+const RELEASE_BASE: &str = "166932ae1c79b693887e53b93af245c9ddfd89332b34b9add00559b1e3d7837d";
 const TEST155_UBUNTU_FIX: &str = "17626c4359799883b7b440a1780cf35a3b73895daf43a2addd83f495608b4f66";
 const ICE_KERNEL: &str = "a2409a4613b8792a6642c8bd153257bbd185e9749f57eec6794c1b214ad6bedc";
 const JAIL: &str = "system/bin/skyward-aera-browser-jail";
@@ -44,6 +45,12 @@ pub(super) fn pack(reference: &Path, jail: &Path, compact: bool, prune_legacy_me
 pub(super) fn pack_test155(reference: &Path, binary: &Path, out: &Path) -> Result<()> {
     let binary = recovery_binary(binary, TEST155_VERSION)?;
     repack(reference, VALIDATED_TEST154, true, out, |rd| set_release(rd, DISPLAY, TEST155_VERSION, binary))
+}
+
+pub(super) fn pack_base(reference: &Path, artifacts: &Path, out: &Path) -> Result<()> {
+    let (reference, mut image) = read_reference(reference, TEST156_BASE)?;
+    crate::raphael_kernel::replace_payload(&mut image, artifacts)?;
+    write_image(&reference, &image, out, None)
 }
 
 pub(super) fn pack_release(reference: &Path, sepolicy: &Path, binary: &Path, jail: &Path, tinyplay: Option<&Path>, version: &str, build_number: std::num::NonZeroU64,

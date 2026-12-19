@@ -100,18 +100,9 @@ pub struct State {
     pub package_name: Option<String>,
     /// What the install script last run showed, its latest lines.
     pub script_output: Vec<String>,
-    /// The phone keeps its recovery in a partition of each slot, which the
-    /// install page then offers to keep Skyward in.
-    pub recovery_partitions: bool,
-    /// Skyward goes back into the recovery partitions an install writes
-    /// over.
-    pub keep_recovery: bool,
     pub check_signature: bool,
     pub verify_install: bool,
     pub allow_low_battery: bool,
-    /// How Skyward went back into the recovery partitions the install
-    /// wrote over, where it did.
-    pub reflash: Option<Reflash>,
     /// The mount page's partitions, as the runtime last read them, or why
     /// it could not.
     pub mounts: Result<Vec<MountRow>, String>,
@@ -157,27 +148,6 @@ pub struct State {
     pub logs: [bool; 2],
     /// Log destination index: temporary, internal storage, or USB OTG.
     pub logs_to: usize,
-    /// What the phone's boot control holds of the slots, as the runtime
-    /// last read it for the slot or reboot page, or why it could not.
-    pub boot_slots: Option<Result<BootSlots, String>>,
-    /// The slot picked on the slot page to start next; with none picked,
-    /// the page shows the one the boot control starts next.
-    pub next_slot: Option<Slot>,
-    /// The phone has what a second system needs: boot and init_boot
-    /// partitions in both slots, which a switch writes, and recovery
-    /// partitions apart from them, which keep Skyward through it.
-    pub dual_boot: bool,
-    /// The systems, as the runtime last read them, or why it could not;
-    /// none until it has.
-    pub systems: Option<Result<Overview, String>>,
-    /// The system picked on the systems page to start next; with none
-    /// picked, the page shows the one that starts.
-    pub system_pick: Option<Who>,
-    /// Work on the systems under way.
-    pub systems_work: Option<SystemsWork>,
-    /// Why the second system's start stopped, as its first program told
-    /// it, which the systems page shows.
-    pub system_notice: Option<String>,
     /// Where the data partition stands, and what is typed at the screen
     /// lock its users' own files wait on.
     pub data: Data,
@@ -248,9 +218,6 @@ pub struct State {
     pub fs_action: FsAction,
     /// Work on whole partitions under way, or how it last ended.
     pub part_work: Option<PartWork>,
-    /// Where an update the system installed stands, as the runtime last
-    /// read it.
-    pub update: Standing,
     /// The WLAN, as the runtime last told it; none on a phone whose WLAN the
     /// recovery does not bring up.
     pub wlan: Option<Wlan>,
@@ -267,14 +234,6 @@ pub struct State {
     /// network, and whether it shows.
     pub password: Line,
     pub show_password: bool,
-    /// The phone maker's update server is known, and the update page asks
-    /// it.
-    pub update_server: bool,
-    pub check: Check,
-    pub have: Have,
-    /// Downloading the newest system's full package, or how that last
-    /// ended.
-    pub download: Option<DownloadJob>,
     pub skyward_check: SkywardCheck,
     /// Updating Skyward, or how that last ended.
     pub skyward_job: Option<SkywardJob>,
@@ -321,12 +280,9 @@ impl Default for State {
             source: Source::Computer,
             package_name: None,
             script_output: Vec::new(),
-            recovery_partitions: false,
-            keep_recovery: true,
             check_signature: false,
             verify_install: false,
             allow_low_battery: false,
-            reflash: None,
             mounts: Ok(Vec::new()),
             mount_failure: None,
             backup: [true, true, false, false, true],
@@ -361,13 +317,6 @@ impl Default for State {
             backup_job: None,
             logs: [true, true],
             logs_to: 0,
-            boot_slots: None,
-            next_slot: None,
-            dual_boot: false,
-            systems: None,
-            system_pick: None,
-            systems_work: None,
-            system_notice: None,
             data: Data::Closed,
             code: String::new(),
             remember_credential: false,
@@ -407,7 +356,6 @@ impl Default for State {
             fs_chosen: 0,
             fs_action: FsAction::Repair,
             part_work: None,
-            update: Standing::None,
             wlan: None,
             wlan_needs_rom: false,
             saved_wlan: Vec::new(),
@@ -417,10 +365,6 @@ impl Default for State {
             adding: None,
             password: Line::default(),
             show_password: false,
-            update_server: false,
-            check: Check::Idle,
-            have: Have::Nothing,
-            download: None,
             skyward_check: SkywardCheck::Idle,
             skyward_job: None,
             traffic: Traffic::default(),
@@ -489,19 +433,6 @@ impl State {
         matches!(&self.wlan, Some(Wlan { joined: Some(j), .. }) if matches!(j.stage, Joining::Connected(_)))
     }
 
-    /// The newest system the update server told of.
-    pub fn newest(&self) -> Option<&Release> {
-        match &self.check {
-            Check::Answered(Some(r)) => Some(r),
-            _ => None,
-        }
-    }
-
-    /// Whether the full package is being downloaded.
-    pub fn downloading(&self) -> bool {
-        self.download.as_ref().is_some_and(|d| d.outcome.is_none())
-    }
-
     /// Skyward's newest release, as GitHub told of it.
     pub fn skyward_newest(&self) -> Option<&Newest> {
         match &self.skyward_check {
@@ -522,11 +453,9 @@ impl State {
         match screen {
             Screen::Wlan | Screen::WlanSaved | Screen::WifiTransfer => self.wlan.is_some(),
             Screen::PartitionLayout | Screen::GptRestore => self.raphael_layout.is_some(),
-            Screen::SkywardUpdate => self.wlan.is_some() && (self.recovery_partitions || self.raphael_retrofit || self.raphael_layout.is_some()),
-            Screen::Systems => cfg!(feature = "ab") && self.dual_boot,
+            Screen::SkywardUpdate => self.wlan.is_some() && (self.raphael_retrofit || self.raphael_layout.is_some()),
             Screen::Avb | Screen::Selinux => self.raphael_security,
-            Screen::Relabel => cfg!(feature = "ab") || self.raphael_security,
-            Screen::Slot | Screen::Update => cfg!(feature = "ab"),
+            Screen::Relabel => self.raphael_security,
             _ => true,
         }
     }

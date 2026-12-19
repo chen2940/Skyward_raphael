@@ -1,7 +1,6 @@
 use anyhow::{anyhow, bail, Context, Result};
 use skyward_config::DeviceConfig;
 use skyward_sys::{prop, ToldOnce};
-use skyward_vab::{Slot, SnapshotState};
 use std::collections::HashMap;
 use std::ffi::CStr;
 use std::fs;
@@ -56,8 +55,6 @@ pub struct DeviceInfo {
     pub kernel: String,
     pub storage: Storage,
     pub battery: Option<Battery>,
-    pub slot: Option<Slot>,
-    pub snapshot: SnapshotState,
     pub boot: Boot,
 }
 
@@ -186,15 +183,6 @@ pub fn collect_with(cfg: &DeviceConfig, battery: Option<Battery>) -> Result<Devi
         kernel: kernel_release()?,
         storage: storage()?,
         battery,
-        #[cfg(feature = "ab")]
-        slot: if cfg.device.ab { skyward_vab::current_slot()? } else { None },
-        #[cfg(not(feature = "ab"))]
-        slot: None,
-        // Only A/B devices track update snapshots for the home page.
-        #[cfg(feature = "ab")]
-        snapshot: if cfg.device.ab { skyward_vab::snapshot_state()? } else { SnapshotState::None },
-        #[cfg(not(feature = "ab"))]
-        snapshot: SnapshotState::None,
         boot: Boot { unlocked, verified: skyward_block::boot_param("androidboot.verifiedbootstate")? },
     })
 }
@@ -280,16 +268,12 @@ impl SystemProps {
         if !skyward_config::ramdisk::in_recovery() {
             return Ok(SystemProps::Running);
         }
-        #[cfg(feature = "ab")]
-        let slot = if cfg.device.ab { skyward_vab::current_slot()? } else { None };
-        #[cfg(not(feature = "ab"))]
-        let slot: Option<Slot> = None;
-        let read = match slot {
-            #[cfg(feature = "ab")]
-            Some(slot) => installed_props(slot),
-            None if cfg.raphael_retrofit => retrofit_props(),
-            None if cfg.device.codename == "raphael" && cfg.standalone_vendor => raphael_standard_props(),
-            _ => Ok(HashMap::new()),
+        let read = if cfg.raphael_retrofit {
+            retrofit_props()
+        } else if cfg.standalone_vendor {
+            raphael_standard_props()
+        } else {
+            Ok(HashMap::new())
         };
         let why = read.as_ref().err().map(|e| format!("{e:#}"));
         if PROPS_UNREAD.lock().expect("nothing panics while it is held").untold(why.as_deref()) {
@@ -372,21 +356,6 @@ const PROP_ORDER: [&str; 8] = ["system", "system_ext", "system_dlkm", "vendor", 
 /// What init names the properties the bootloader passes.
 const BOOT_PROPS: &str = "ro.boot.";
 
-/// The installed system's build properties from its mounted partitions, in
-/// init's order. Partitions init does not list, such as Xiaomi's mi_ext,
-/// come after the ones it does. Init has the properties the bootloader
-/// passes before it reads any of these, and a file may import another named
-/// after them, as Xiaomi's odm imports what each hardware version sets; so
-/// they come first here too, the same in a recovery as in the system.
-#[cfg(feature = "ab")]
-pub fn installed_props(slot: Slot) -> Result<HashMap<String, String>> {
-    let base = |m: &skyward_vab::Mounted| -> String {
-        m.partition.strip_suffix(slot.suffix()).expect("mounted partitions carry the slot suffix").to_string()
-    };
-    let mut parts = skyward_vab::mounted_partitions(slot)?;
-    parts.sort_by_key(|m| PROP_ORDER.iter().position(|b| *b == base(m)).unwrap_or(PROP_ORDER.len()));
-    partition_props(parts.iter().map(|m| (base(m), m.mount_point.as_path())))
-}
 
 fn retrofit_props() -> Result<HashMap<String, String>> {
     let mut parts = Vec::new();

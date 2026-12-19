@@ -267,10 +267,7 @@ impl Server {
             },
             fuse_opcode::FUSE_OPEN => Handled::Reply(match header.nodeid {
                 PACKAGE_ID => {
-                    // A refetch must match the session's old hash. Keep
-                    // pages across opens on unslotted builds. A/B progress
-                    // instead counts FUSE reads after the payload is named.
-                    let open_flags = if cfg!(feature = "ab") { 0 } else { FOPEN_KEEP_CACHE };
+                    let open_flags = FOPEN_KEEP_CACHE;
                     reply(unique, fuse_open_out { open_flags, ..Default::default() }.as_bytes())
                 }
                 EXIT_ID => error(unique, libc::EPERM),
@@ -565,17 +562,9 @@ mod device {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(feature = "ab")]
-    use crate::package::{identify, Package};
     use polyfuse_kernel::fuse_open_in;
     use std::cell::Cell;
-    #[cfg(feature = "ab")]
-    use std::io::{Cursor, Read, Seek, SeekFrom, Write};
     use zerocopy::Immutable;
-    #[cfg(feature = "ab")]
-    use zip::write::SimpleFileOptions;
-    #[cfg(feature = "ab")]
-    use zip::CompressionMethod;
 
     fn request<T: IntoBytes + Immutable>(opcode: fuse_opcode, node: u64, body: &T) -> Vec<u8> {
         request_raw(opcode, node, body.as_bytes())
@@ -713,95 +702,10 @@ mod tests {
         assert_eq!(followed.read(), 2048, "the short last block is all of the part");
     }
 
-    /// The package as a program reads it through the filesystem: each read
-    /// is a request the server answers.
-    #[cfg(feature = "ab")]
-    struct Through<'a> {
-        server: &'a mut Server,
-        package: &'a [u8],
-        at: u64,
-    }
 
-    #[cfg(feature = "ab")]
-    impl Read for Through<'_> {
-        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-            let left = (self.package.len() as u64).saturating_sub(self.at);
-            let n = (buf.len() as u64).min(left) as usize;
-            if n == 0 {
-                return Ok(0);
-            }
-            let fetches = Cell::new(0);
-            let mut fetch = fetch_from(self.package, &fetches);
-            let (header, body) = split(self.server.handle(&read_request(self.at, n as u32), &mut fetch).unwrap());
-            assert_eq!(header.error, 0);
-            buf[..n].copy_from_slice(&body);
-            self.at += n as u64;
-            Ok(n)
-        }
-    }
 
-    #[cfg(feature = "ab")]
-    impl Seek for Through<'_> {
-        fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
-            let at = match to {
-                SeekFrom::Start(at) => Some(at),
-                SeekFrom::End(by) => (self.package.len() as u64).checked_add_signed(by),
-                SeekFrom::Current(by) => self.at.checked_add_signed(by),
-            };
-            self.at = at.ok_or(std::io::ErrorKind::InvalidInput)?;
-            Ok(self.at)
-        }
-    }
 
-    /// An update package: a zip with its payload stored as it is, what
-    /// tells of the payload after it, and the zip's directory at its end.
-    #[cfg(feature = "ab")]
-    fn update_package(payload: &[u8]) -> Vec<u8> {
-        let entries: [(&str, &[u8]); 3] = [
-            ("payload.bin", payload),
-            ("payload_properties.txt", b"FILE_SIZE=40000\n"),
-            ("META-INF/com/android/metadata", b"ota-type=AB\npre-device=ishtar\n"),
-        ];
-        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
-        for (name, data) in entries {
-            zip.start_file(name, SimpleFileOptions::default().compression_method(CompressionMethod::Stored)).unwrap();
-            zip.write_all(data).unwrap();
-        }
-        zip.finish().unwrap().into_inner()
-    }
 
-    #[test]
-    #[cfg(feature = "ab")]
-    fn an_update_s_payload_is_followed_from_nothing_to_all_of_it_whatever_else_of_the_zip_was_read() {
-        let payload: Vec<u8> = (0..40_000u32).map(|i| (i % 251) as u8).collect();
-        let pkg = update_package(&payload);
-        let mut server = server_for(&pkg);
-        let followed = server.followed();
-        // Telling what the package is reads its start and the zip's
-        // directory, at its end, before anything is known of the payload.
-        let whole = Through { server: &mut server, package: &pkg, at: 0 };
-        let Package::Update(update) = identify(whole).unwrap() else { panic!("an update package") };
-        assert_eq!(update.payload_size, 40_000);
-        followed.follow(update.payload_offset, update.payload_size);
-        assert_eq!(followed.read(), 0, "none of the payload has been read for the update yet");
-        // The program that installs the update reads the payload from its
-        // start to its end.
-        let mut through = Through { server: &mut server, package: &pkg, at: update.payload_offset };
-        let (mut taken, mut chunk) = (0u64, vec![0u8; 3000]);
-        while taken < update.payload_size {
-            let want = (update.payload_size - taken).min(chunk.len() as u64) as usize;
-            through.read_exact(&mut chunk[..want]).unwrap();
-            taken += want as u64;
-            let read = followed.read();
-            assert!((taken..=taken + 4096).contains(&read), "{read} of the payload counted with {taken} taken");
-            assert!(read <= update.payload_size);
-        }
-        assert_eq!(followed.read(), update.payload_size, "all of the payload, and no more");
-        // The zip's directory read again, as a program closing the file may.
-        through.seek(SeekFrom::End(-64)).unwrap();
-        through.read_exact(&mut chunk[..64]).unwrap();
-        assert_eq!(followed.read(), update.payload_size);
-    }
 
     #[test]
     fn a_batch_checks_every_block_before_returning_any_data() {
@@ -850,7 +754,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(feature = "ab"))]
     fn reopen_keeps_the_verified_page_cache() {
         let mut server = server_for(&package());
         let (_, body) = split(server.handle(&request(fuse_opcode::FUSE_OPEN, PACKAGE_ID, &fuse_open_in::default()),

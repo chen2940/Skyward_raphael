@@ -2,13 +2,17 @@ name: Raphael Recovery
 
 on:
   push:
-    branches: ['main']
+    branches: ['**']
     tags: ['v*.raphael.r*']
   workflow_dispatch:
     inputs:
       revision:
         description: 'Unused test number above the release baseline (for example test999)'
         required: true
+        type: string
+      skyward_raphael_bases:
+        description: 'Release asset ID or HTTPS URL of skyward_raphael_bases.img'
+        required: false
         type: string
 
 permissions:
@@ -20,37 +24,38 @@ concurrency:
 
 jobs:
   base:
-    name: Fetch the sealed Skyward 5.4 ramdisk base
+    name: Fetch the sealed Skyward Raphael recovery base
     if: github.repository == 'chen2940/Skyward_rapheal' && (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-24.04
     # Needed when the configured input is an asset on a private draft release.
     permissions:
       contents: write
     steps:
-      - name: Download and verify the Skyward test156 image
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Download and verify skyward_raphael_bases
         env:
-          BASE_ASSET_ID: ${{ vars.RAPHAEL_SKYWARD_BASE_ASSET_ID }}
-          BASE_URL: ${{ vars.RAPHAEL_SKYWARD_BASE_URL }}
+          BASE_SOURCE: ${{ inputs.skyward_raphael_bases || vars.SKYWARD_RAPHAEL_BASES }}
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           flags=(--proto '=https' --proto-redir '=https' --fail --silent --show-error --location
-                 --connect-timeout 15 --max-time 180 --retry 2 --output "$RUNNER_TEMP/skyward-test156.img")
-          if [[ "$BASE_ASSET_ID" =~ ^[0-9]+$ ]]; then
+                 --connect-timeout 15 --max-time 180 --retry 2 --output "$RUNNER_TEMP/skyward_raphael_bases.img")
+          if [[ "$BASE_SOURCE" =~ ^[0-9]+$ ]]; then
             curl "${flags[@]}" --header "Authorization: Bearer $GH_TOKEN" --header 'Accept: application/octet-stream' \
-              -- "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases/assets/$BASE_ASSET_ID"
-          elif [[ "$BASE_URL" == https://* ]]; then
-            curl "${flags[@]}" -- "$BASE_URL"
+              -- "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases/assets/$BASE_SOURCE"
+          elif [[ "$BASE_SOURCE" == https://* ]]; then
+            curl "${flags[@]}" -- "$BASE_SOURCE"
           else
-            echo '::error::Configure RAPHAEL_SKYWARD_BASE_ASSET_ID or RAPHAEL_SKYWARD_BASE_URL for the sealed Skyward test156 image'
+            echo '::error::Set the skyward_raphael_bases input or SKYWARD_RAPHAEL_BASES repository variable to a release asset ID or HTTPS URL'
             exit 1
           fi
-          printf '%s  %s\n' b59efb4de61eba534c37616fe2eb43f102721a8f00153bb6a842f225c2a150dd \
-            "$RUNNER_TEMP/skyward-test156.img" | sha256sum --strict -c -
+          python3 scripts/check-raphael-helium-image.py "$RUNNER_TEMP/skyward_raphael_bases.img" --release-base
       - uses: actions/upload-artifact@v7
         with:
-          name: raphael-skyward-base
-          path: ${{ runner.temp }}/skyward-test156.img
+          name: skyward_raphael_bases
+          path: ${{ runner.temp }}/skyward_raphael_bases.img
           if-no-files-found: error
           retention-days: 1
 
@@ -89,10 +94,12 @@ jobs:
       - uses: ./.github/actions/setup
       - name: Test the workspace
         run: cargo test --locked --workspace
+      - name: Check the workspace for Android
+        run: cargo ndk -t arm64-v8a --platform 30 check --locked --workspace --all-targets
       - uses: actions/download-artifact@v8
         if: needs.base.result == 'success'
         with:
-          name: raphael-skyward-base
+          name: skyward_raphael_bases
           path: ${{ runner.temp }}
       - name: Build and verify Skyward for Raphael
         if: needs.base.result == 'success'
@@ -105,7 +112,7 @@ jobs:
           export CARGO_TARGET_DIR
           CARGO_TARGET_DIR=$(mktemp -d "$RUNNER_TEMP/raphael-release-target.XXXXXXXX")
           export CARGO_INCREMENTAL=0
-          base="$RUNNER_TEMP/skyward-test156.img"
+          base="$RUNNER_TEMP/skyward_raphael_bases.img"
           out="$RUNNER_TEMP/raphael-out"
           bash scripts/build-raphael-release.sh "$base" "$out"
           bash scripts/package-raphael-dynamic.sh "$out"

@@ -5,7 +5,7 @@ use super::*;
 use skyward_info::{Boot, Charge, Cpu, Storage};
 use skyward_net::reach::Reach;
 
-// A Xiaomi 13 Ultra panel: 1440 × 3200 at 560 dpi.
+// A fixed viewport for layout and gesture tests.
 pub(super) const W: u32 = 1440;
 pub(super) const H: u32 = 3200;
 pub(super) const PPD: f32 = 3.5;
@@ -16,24 +16,22 @@ pub(super) fn fonts() -> Fonts {
 
 pub(super) fn info() -> DeviceInfo {
     DeviceInfo {
-        model: "Xiaomi 13 Ultra".into(),
-        codename: "ishtar".into(),
+        model: "Redmi K20 Pro".into(),
+        codename: "raphael".into(),
         soc: None,
-        cpu: Cpu { cores: 8, max_khz: Some(3_187_200) },
-        ram_kib: 15_556_972,
+        cpu: Cpu { cores: 8, max_khz: Some(2_841_600) },
+        ram_kib: 7_864_320,
         panel: Some((W, H)),
-        screen: Some(6.73),
+        screen: Some(6.39),
         os_version: None,
         os_display_version: None,
         android: None,
         locale: None,
         time_zone: None,
         security_patch: None,
-        kernel: "5.15.178".into(),
-        storage: Storage { total: 496_550_785_024, free: None },
+        kernel: "4.14.336".into(),
+        storage: Storage { total: 124_000_000_000, free: None },
         battery: None,
-        slot: None,
-        snapshot: SnapshotState::None,
         boot: Boot { unlocked: None, verified: None },
     }
 }
@@ -284,8 +282,8 @@ pub(super) fn joined(name: &str, stage: Joining) -> Wlan {
 
 /// Partitions an image can go to, each of which the phone has in both
 /// slots.
-pub(super) fn slotted(names: &[&str]) -> Vec<FlashTarget> {
-    names.iter().map(|name| FlashTarget { name: name.to_string(), place: FlashPlace::Slotted }).collect()
+pub(super) fn unslotted(names: &[&str]) -> Vec<FlashTarget> {
+    names.iter().map(|name| FlashTarget { name: name.to_string(), place: FlashPlace::Single }).collect()
 }
 
 pub(super) fn connected(name: &str) -> Wlan {

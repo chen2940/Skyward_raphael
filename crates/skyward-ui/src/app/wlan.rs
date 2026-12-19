@@ -96,7 +96,7 @@ impl App {
         if self.state.wlan_ip().is_none() {
             self.state.wifi_transfer = false;
         }
-        if matches!(self.screen(), Screen::Home | Screen::Settings | Screen::WifiTransfer | Screen::Wlan | Screen::WlanNetwork | Screen::Update | Screen::SkywardUpdate) {
+        if matches!(self.screen(), Screen::Home | Screen::Settings | Screen::WifiTransfer | Screen::Wlan | Screen::WlanNetwork | Screen::SkywardUpdate) {
             self.refresh();
         }
         // The status bar shows the network joined over every page.

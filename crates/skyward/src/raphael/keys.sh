@@ -296,11 +296,16 @@ start "$system_lib" "$hardware_manager"
 start "$vendor_lib" /vendor/bin/vndservicemanager /dev/vndbinder
 sleep 1
 stage='wait for QSEE listeners'
+setprop vendor.sys.listeners.registered false
 start "$vendor_lib" /vendor/bin/qseecomd
+listeners_pid=$child
+qsee_hal_pid=''
 if [ "$pie" = 0 ] || [ -x /vendor/bin/hw/vendor.qti.hardware.qseecom@1.0-service ]; then
     start "$vendor_lib" /vendor/bin/hw/vendor.qti.hardware.qseecom@1.0-service
+    qsee_hal_pid=$child
 fi
 for second in 1 2 3 4 5 6 7 8; do
+    kill -0 "$listeners_pid"
     if [ "$(getprop vendor.sys.listeners.registered)" = true ]; then break; fi
     sleep 1
 done
@@ -321,13 +326,14 @@ for child in $children; do
         status=0
         wait "$child" || status=$?
         echo "Raphael Keymaster helper pid $child exited with status $status" >&2
+        if [ "$modern" = 1 ] && [ "$child" = "$qsee_hal_pid" ]; then continue; fi
         exit 1
     fi
 done
 # The spawning thread may finish while recovery is still running.
 stage='keep Keymaster, Gatekeeper and Keystore2 running'
 while kill -0 "$recovery_pid" 2>/dev/null; do
-    for child in "$keymaster_pid" "$gatekeeper_pid" ${keystore_pid:-}; do
+    for child in "$listeners_pid" "$keymaster_pid" "$gatekeeper_pid" ${keystore_pid:-}; do
         kill -0 "$child" 2>/dev/null || exit 1
     done
     sleep 10 &

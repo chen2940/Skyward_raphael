@@ -121,64 +121,6 @@ orange = "Orange · Unlocked, so the system isn't verified"
 red = "Red · Verification failed"
 
 # Where a system update that merges after it starts stands.
-[snapshot]
-none = "No update waiting to merge"
-written = "Update written, waiting to merge"
-merging = "Merging the update"
-failed = "The update failed to merge"
-unreadable = "Couldn't read the update's status"
-
-# Why partitions in super are not flashed while an update is in flight.
-[snapshot.flash]
-until_merged = "Partitions in super aren't flashed until the update merges"
-until_dealt_with = "Partitions in super aren't flashed until the system deals with the update"
-until_read = "Partitions in super aren't flashed until the update's status can be read"
-
-# Why the slot to start next stays as it is.
-[snapshot.slot]
-until_merged = "The boot slot isn't switched until the update merges."
-until_dealt_with = "The boot slot isn't switched until the system deals with the update."
-until_read = "The boot slot isn't switched until the update's status can be read."
-
-# Why the second system does not start yet.
-[snapshot.second_system]
-until_merged = "The second system doesn't start until the system update merges. Start the main system first, and let the update merge."
-until_dealt_with = "The second system doesn't start until the main system deals with the update."
-until_read = "The second system doesn't start until the update's status can be read."
-
-# What an install script that writes to super does to the update.
-[snapshot.script]
-unmerged = "A system update hasn't finished merging. A flashable zip that rewrites partitions in super keeps it from ever finishing."
-failed = "A system update failed to merge, and the system has to deal with it. A flashable zip that rewrites partitions in super keeps it from ever finishing."
-
-# Why the slot's partitions in super are not backed up.
-[snapshot.backup]
-until_merged = "System partitions aren't backed up until the update merges"
-until_dealt_with = "System partitions aren't backed up until the system deals with the update"
-until_read = "System partitions aren't backed up until the update's status can be read"
-
-# The home page's word that the phone restarts from the other slot.
-[slot]
-# Over the rows that have to do with slots.
-title = "Slot"
-current = "Current slot"
-# The page that picks the slot the phone starts from next.
-boot_slot = "Boot slot"
-named = "Slot {slot}"
-no_slots = "This phone has no A/B slots"
-unreadable = "Couldn't read the boot slots"
-running = "The system running now"
-running_unbootable = "The system running now, marked unbootable"
-running_unstarted = "The system running now, not yet fully started"
-other = "The other slot"
-other_unbootable = "The other slot, marked unbootable"
-other_unstarted = "The other slot, not yet fully started"
-switch_note = "If the other slot holds no whole system, the phone won't start after switching."
-restarts_from = "Restarts from slot {next}"
-running_from = "Running from slot {now} now"
-
-# A switch between the two systems that a restart or a loss of power cut
-# off, as the recovery says of it when it starts.
 [systems.switch]
 resumed = "The switch of systems cut off last time is finished"
 unfinished = "The switch of systems cut off last time couldn't be finished: {why}"
@@ -186,44 +128,13 @@ unfinished = "The switch of systems cut off last time couldn't be finished: {why
 # Why backing up, or restoring, did not start.
 [backup.refused]
 room = "Not enough storage. The backup needs {needed}, and {free} is free."
-backup_until_merged = "System partitions aren't backed up until the update merges. You can see it in Advanced > System update."
-restore_until_merged = "The boot and system partitions aren't restored until the update merges. You can see it in Advanced > System update."
-backup_until_dealt_with = "The update failed to merge. System partitions aren't backed up until the system deals with it."
-restore_until_dealt_with = "The update failed to merge. The boot and system partitions aren't restored until the system deals with it."
-backup_until_read = "System partitions aren't backed up while the update's status can't be read."
-restore_until_read = "The boot and system partitions aren't restored while the update's status can't be read."
 other_phone = "This backup is from another device ({device}) and can't be restored to this phone."
 resized = "{name} isn't the size it was at the backup, so the system may have been updated. The backup's system partitions can't be restored to the current system."
 older_android = "This backup's data partition is from Android {was}, and this phone runs Android {now}. An older Android can't read it, so it can't be restored."
 
 # What the update page says of where an update stands, and the line under
 # it on what comes next.
-[update.standing]
-records_unread = "Couldn't read the update's records in /metadata"
-not_written = "The update isn't fully written"
-goes_on_in_system = "Installing goes on once the system starts"
-installed = "Update installed"
-starts_and_merges = "After a reboot the new system starts from slot {slot}, and merges once it has started"
-reboot_from_system = "Reboot from the system's System update to start slot {slot}'s new system"
-merges_once_started = "Merges once slot {slot}'s new system starts"
-waiting = "Update waiting to merge"
-merges_or_here = "Merges once the new system starts, or can be merged here"
-merges_in_system = "An update of this kind merges in the system, once it starts"
-goes_on_after_reboot = "Merging goes on after a reboot ({code})"
-merged = "Update merged"
-cleared_next_start = "The files the update left are cleared when the system next starts"
-
 # Where an update stands, beside the entry of its page.
-[update.value]
-none = "None"
-not_written = "Not fully written"
-installed = "Installed"
-waiting = "Waiting to merge"
-merging = "Merging"
-failed = "Merge failed"
-merged = "Merged"
-
-# Where the data partition stands.
 [data]
 not_mounted = "Not mounted"
 locked = "Locked"
@@ -260,9 +171,6 @@ updates = "Couldn't wipe the downloaded updates."
 
 # Why wiping did not start or stopped short.
 [wipe.stopped]
-update_unfinished = "The current slot's system update hasn't finished, so nothing can be wiped yet. Merge it in Advanced > System update, then try again."
-update_merging = "A system update is merging, so nothing can be wiped yet. You can see it in Advanced > System update; try again once it has merged."
-update_failed = "A system update failed to merge, so nothing can be wiped yet. Start the system to deal with it, then try again."
 not_rebuilt = "This phone's system doesn't make an emptied data partition anew when it starts, so it can't be wiped."
 no_cache = "This phone has no cache partition."
 erased = "The data partition is empty and will be made anew when the phone next starts. There's nothing to wipe."
@@ -330,7 +238,6 @@ none = "No partitions to mount"
 in_use_by = "{point} · in use by {holders}"
 in_use = "In use"
 cant_unmount_in_use = "A partition in use can't be unmounted"
-shows_slot = "Only the current slot {slot}'s partitions in super show here, all mounted read-only."
 shows = "Only partitions in super show here, all mounted read-only."
 failed = "Couldn't mount {base}: {detail}"
 unmount_failed = "Couldn't unmount {base}: {detail}"
@@ -379,16 +286,10 @@ unidentified = "Holds nothing Skyward recognizes"
 # What a partition an image can go to is for.
 [image.role]
 boot = "Kernel"
-init_boot = "Generic ramdisk"
 recovery = "Recovery"
-vendor_boot = "Vendor ramdisk and device tree"
 dtbo = "Device tree overlays"
 vbmeta = "Verified boot data"
-vbmeta_system = "Verification data of the system partitions"
-vbmeta_vendor = "Verification data of the vendor partitions"
-logical = "Logical partition in super"
 retrofit_logical = "Logical partition"
-whole_super = "Every logical partition"
 partition = "Partition"
 
 # How long the screen stays on with nothing touched.
@@ -408,32 +309,19 @@ other = "{n} minutes"
 # Why a package was not installed. One the computer sent is answered with
 # sending another, a file chosen with choosing another.
 [install.refused]
-unknown_send = "This file isn't recognized. Send an A/B full OTA package, a flashable zip or a partition image."
-unknown_choose = "This file isn't recognized. Choose an A/B full OTA package, a flashable zip or a partition image."
-image_send = "A partition image can't be installed this way. Send an A/B full OTA package or a flashable zip."
-image_choose = "A partition image can't be installed this way. Choose an A/B full OTA package or a flashable zip."
-untyped_send = "This package doesn't say its type. Send an A/B full OTA package."
-untyped_choose = "This package doesn't say its type. Choose an A/B full OTA package."
-not_ab_send = "This package's type is {kind}. Send an A/B full OTA package."
-not_ab_choose = "This package's type is {kind}. Choose an A/B full OTA package."
+unknown_send = "This file isn't recognized. Send a flashable zip or a partition image."
+unknown_choose = "This file isn't recognized. Choose a flashable zip or a partition image."
+image_send = "A partition image can't be installed this way. Send a flashable zip."
+image_choose = "A partition image can't be installed this way. Choose a flashable zip."
 other_device = "This package is for {devices}, and this phone is {codename}."
 other_serial = "This package is only for devices with certain serial numbers, and this phone isn't one of them."
-incremental_send = "An incremental OTA package can't be installed. Send a full OTA package."
-incremental_choose = "An incremental OTA package can't be installed. Choose a full OTA package."
-older = "This package was built on {package}, before the current system, built on {installed}."
-older_patch = "This package's security patch is {package}, older than the current system's {installed}."
 no_partition = "This phone has no partition this image can be flashed to."
 battery = "The battery is at {level}%. Charge it past {least}%, then try again."
 # `standing` is one of the lines under `snapshot`.
-pending = "{standing}. Reboot to the system to finish the last update, then try again."
 old_host = "The computer's adb is too old. Update Android SDK Platform-Tools, then try again."
 unsigned = "This zip isn't signed. Turn off “Verify zip signatures”, then try again."
 unverified = "This zip's signature didn't verify. Turn off “Verify zip signatures”, then try again."
 panicked = "This update can't be installed now. Reboot to the system, then try again."
-system_asked = "The system asked for another system to be installed, which only goes in by hand on this phone."
-data_closed = "The other system goes into the data partition. Decrypt it first."
-system_installed = "{name} is installed already. Remove it in Dual boot, then try again."
-no_room = "This system needs at least {least}, and the data partition has {room} to spare."
 
 # Why the system's request to erase the partitions it lists was not
 # carried out.
@@ -448,20 +336,6 @@ no_serial = "The request names no serial number."
 
 # What went wrong installing a package.
 [install.failed]
-signature_send = "The package's signature didn't verify. Send an official package."
-signature_choose = "The package's signature didn't verify. Choose an official package."
-damaged = "The package is damaged. Download it again."
-older = "The package is too old."
-no_space = "Not enough space in the super partition."
-transfer_cable = "Couldn't read the package. Check the cable, then send it again."
-transfer = "Couldn't read the package."
-transfer_drive = "Couldn't read the package. Check the USB drive, then try again."
-write = "Couldn't write a partition."
-verify = "A partition didn't verify."
-post_install = "Couldn't finish installing."
-unsupported = "This package's format isn't supported."
-updater = "The updater ran into an error."
-error_code = "Error code: {code}"
 script = "The install script failed with exit code {code}."
 disconnected = "The computer stopped sending. Check the cable, then send it again."
 unreadable_drive = "Couldn't read the file. Check the USB drive, then try again."
@@ -561,7 +435,6 @@ left_on = "Couldn't turn off file transfer: {why}"
 stopped = "File transfer stopped: {why}"
 
 [update]
-merge_failed = "Couldn't merge the update: {why}"
 # Beside an entry whose page has found a newer version.
 new_version = "New version"
 new_version_named = "New version {version}"
@@ -572,25 +445,9 @@ online = "Online update"
 wlan_first = "Connect to Wi-Fi first"
 checking = "Checking for updates"
 check = "Check for updates"
-none_known = "The server knows of no system update for this phone."
-full_package = "Full OTA package {size}"
 downloading = "Downloading"
 checking_part = "Verifying what was downloaded"
-pause = "Pause"
-pausing = "Pausing"
-paused = "Download paused."
-download = "Download"
-resume = "Resume download"
-downloaded = "{done} downloaded"
-downloaded_to_storage = "Downloaded to internal storage"
-saved_in = "The full OTA package is saved in “/sdcard/{folder}”, and stays there after it's installed."
-keeps_data = "Installing a system update deletes no user data. Backing up first is still wise."
-resumable = "A download cut short can be resumed, keeping what was downloaded."
-optimizes = "After the update the system optimizes itself in the background, and the phone may run warm or use more battery for 1 to 3 days."
 # Over where an update the system installed stands.
-merging = "Merging"
-merging_note = "Partitions in super aren't flashed until it merges. Merging goes on after going back."
-cant_go_back = "Once merged, the system from before the update can't come back."
 
 [relabel]
 rules_unread = "Couldn't read the system's SELinux rules: {why}"
@@ -640,14 +497,10 @@ wipe = "Slide to wipe"
 flash = "Slide to flash"
 back_up = "Slide to back up"
 restore = "Slide to restore"
-switch = "Slide to switch"
 factory_reset = "Slide to factory reset"
 delete = "Slide to delete"
-install_and_wipe = "Slide to install and wipe"
-merge = "Slide to merge"
 fix = "Slide to fix"
 switch_and_reboot = "Slide to switch and reboot"
-remove = "Slide to remove"
 
 # What pages are called, both on the rows that open them and in their own
 # titles.
@@ -662,7 +515,6 @@ about = "About phone"
 specs = "All specs"
 logs = "Export logs"
 screen_timeout = "Screen timeout"
-update = "System update"
 skyward_update = "Skyward update"
 files = "File manager"
 terminal = "Terminal"
@@ -670,7 +522,6 @@ language = "Language"
 time_zone = "Time zone"
 license = "Open source licenses"
 fonts = "UI fonts"
-dual_boot = "Dual boot"
 install = "Install"
 backup = "Backup"
 restore = "Restore"
@@ -679,12 +530,6 @@ wipe = "Wipe data"
 relabel = "Fix SELinux contexts"
 filesystems = "Filesystems"
 
-[home]
-# Under the word that the second system did not start.
-tap_to_see_why = "Tap to see why"
-no_second_system = "No second system"
-
-# What the settings page says beside its Skyward update entry.
 [skyward_update]
 updating = "Updating"
 updated = "Updated"
@@ -694,15 +539,10 @@ newest_is = "The newest release is {version}"
 writing = "Writing the recovery partitions"
 keep_power = "Don't power off until it's written."
 succeeded = "Updated"
-in_one = "Skyward {version} is in slot {slot}'s recovery partition."
-in_two = "Skyward {version} is in the recovery partitions of slots {a} and {b}."
 stopped = "Download stopped."
 not_written = "Couldn't update. Nothing was written."
-partly_one = "Slot {slot}'s recovery partition was only partly written, so rebooting to recovery may not start Skyward. Update again, and reboot once it's done."
-partly_two = "The recovery partitions of slots {a} and {b} were only partly written, so rebooting to recovery may not start Skyward. Update again, and reboot once it's done."
 download_and_update = "Download and update"
 from_github = "Downloads from GitHub, verifies SHA-256, and flashes recovery without touching system or data."
-both_slots = "Flashes the next boot slot's recovery, and updates the other slot if it also has Skyward."
 reboot_to_use = "Once updated, reboot to recovery to use the new version."
 
 [settings]
@@ -722,9 +562,7 @@ about = "About"
 # Where the phone can restart to.
 [reboot]
 to = "Reboot to"
-next_boot = "Next boot"
 # The slot that starts next, where it is the one running now.
-current = "{slot} (current)"
 
 [reboot.target]
 system = "System"
@@ -788,16 +626,11 @@ to_see_files = "Decrypt to see the phone's files"
 verify_signatures = "Verify zip signatures"
 current_system = "Current system"
 security_patch = "Security patch"
-slot_detail = "{slot}, and a system update installs to slot {other}"
 ways = "Ways to install"
 choose_in_storage = "Choose a package or image in internal storage"
 choose_on_usb_drive = "Choose a package or image on the USB drive"
 sideload = "Run adb sideload on the computer"
 what_raphael_retrofit = "Supports Raphael dynamic-partition ZIPs, script ZIPs, physical images, and ext4/EROFS logical images. Stock A/B OTAs are unsupported."
-what_with_second_system = "Installs A/B full OTAs, script ZIPs, second-system packages, and partition images (including sparse). Updates use the inactive slot; second systems live in data."
-what = "Installs A/B full OTAs, script ZIPs, and partition images (including sparse). System updates go to the inactive slot. Lists folders, .zip, and .img only."
-flash_skyward_again = "Flash Skyward again"
-flash_skyward_again_note = "When on, Skyward goes back into the recovery partitions a system update or flashable zip writes over."
 
 # How installing from each source is named: on the install page, and as
 # the title of the page that installs.
@@ -817,19 +650,8 @@ usb_drive = "USB drive"
 
 # The page that installs a package, step by step.
 [installing]
-update_writing = "Step 1 of 3: writing the new system {p}%"
-update_verifying = "Step 2 of 3: verifying {partition} ({n}/{count})"
-update_finishing = "Step 3 of 3: finishing"
-system_allocating = "Step 1 of 3: setting room aside in the data partition {p}%"
-system_writing = "Step 2 of 3: writing the system {p}%"
-system_verifying = "Step 2 of 3: verifying the system {p}%"
-system_storing = "Step 3 of 3: keeping its boot images"
-reflashing = "Flashing Skyward again"
 getting_ready = "Getting ready"
 running_script = "Running the install script"
-reflashed_one = "Skyward went back into slot {slot}'s recovery partition."
-reflashed_two = "Skyward went back into the recovery partitions of slots {a} and {b}."
-reflash_failed = "Couldn't flash Skyward back into the recovery partitions."
 script_output = "Install script output"
 switching_usb = "Switching USB mode"
 to_sideload = "From adb debugging to sideload"
@@ -860,22 +682,13 @@ cancel_keep_usb_drive = "Keep the USB drive in until it's read. Going back cance
 file_size = "File size {size}"
 # An image's size, and what it holds, from `image.holds`.
 size_and_holds = "{size} · {holds}"
-named = "Installing {name}"
-update = "Installing the system update"
 # `until` is one of the three lines that follow.
-until_and_slot = "{until} The new system installs to slot {slot}."
 until_keep_cable = "Keep the cable in and don't power off until it's installed."
 until_keep_power = "Don't power off until it's installed."
 until_keep_usb_drive = "Keep the USB drive in and don't power off until it's installed."
-overwriting = "The current system is being written over, so a reboot before the install finishes starts no system."
-as_second_system = "{version}, to install as the second system"
-room = "Room for it"
-least_room = "The least the system takes"
-room_note = "The room chosen is set aside in the data partition for the second system's files, can't be changed once it's installed, and comes back when the second system is removed. Nothing of the main system's partitions is written."
 flashable_zip = "Flashable zip"
 script_warning = "This zip runs the install script it holds, which can rewrite any partition of this phone."
 cancel_runs_nothing = "Going back cancels the install without running the script."
-cancel_writes_nothing = "Going back cancels the install without writing anything."
 script = "Installing"
 data_made_anew = "The data partition is made anew when the phone next starts"
 # What rescue says once a command is done with.
@@ -885,24 +698,8 @@ reason = "Reason"
 package = "Package"
 
 # An install that waits to be confirmed.
-[installing.confirm]
-wipe_needed = "All data has to be wiped"
-version_resets_with_cache = "Installing {v} then empties the data partition, apps, accounts, settings and internal storage included, and formats the metadata and cache partitions."
-version_resets = "Installing {v} then empties the data partition, apps, accounts, settings and internal storage included, and formats the metadata partition."
-update_resets_with_cache = "Installing this update then empties the data partition, apps, accounts, settings and internal storage included, and formats the metadata and cache partitions."
-update_resets = "Installing this update then empties the data partition, apps, accounts, settings and internal storage included, and formats the metadata partition."
-version = "Install {v}"
-update = "Install the system update"
-to_slot = "The new system installs to slot {slot}, which starts after a reboot."
-starts_after_reboot = "The new system starts after a reboot."
-
-# Flashing an image to a partition.
 [flash]
 partition = "Partition"
-current_slot = "Current slot {slot}"
-other_slot = "Other slot {slot}"
-other_slot_unnamed = "Other slot"
-both_slots = "Both slots"
 overwrites_ends_sideload = "Flashing writes over what the partition holds. Going back cancels it and ends adb sideload on the computer."
 overwrites_leaves_rescue = "Flashing writes over what the partition holds. Going back cancels it and leaves rescue mode."
 overwrites = "Flashing writes over what the partition holds. Going back cancels it."
@@ -922,14 +719,10 @@ reboot_to_system = "Reboot to system"
 reboot_to_recovery = "Reboot to recovery"
 installed = "Installed"
 nothing_written = "Nothing was written."
-to_slot = "The new system is installed to slot {slot}, which starts after a reboot."
 flashed = "Flashed"
-flashed_one = "Flashed to {partition} in slot {slot}."
-flashed_two = "Flashed to {partition} in slots {a} and {b}."
 # A partition the phone has once, in no slot: super.
 flashed_whole = "Flashed to {partition}."
 script_ran = "The install script ran to its end."
-second_system = "{name} is installed as the second system. Switch to it from Dual boot."
 cancelled = "Cancelled"
 cant_install = "Can't install"
 failed = "Install failed"
@@ -937,8 +730,6 @@ failed = "Install failed"
 # What a failed install left behind. A package the computer sent is sent
 # again, a file chosen is installed or flashed again.
 [installed.damage]
-system_send = "The current system was partly written over, so a reboot starts no system. Send the full OTA package again, and reboot once it's installed."
-system_install = "The current system was partly written over, so a reboot starts no system. Install the full OTA package again, and reboot once it's installed."
 partition_send = "{p} was only partly written, so the phone may not start properly after a reboot. Send the image again, and reboot once it's flashed."
 partition_flash = "{p} was only partly written, so the phone may not start properly after a reboot. Flash the image again, and reboot once it's flashed."
 script_send = "This phone's partitions may have been partly rewritten, so it may not start properly after a reboot. Send the zip again, and reboot once it's installed."
@@ -1004,7 +795,6 @@ in_specs = "Settings > About phone > All specs"
 # names every language borrows, such as adb and ota, are given here alone.
 [search.keys]
 wlan = "wifi wlan"
-dual_boot = "dualboot multiboot linux"
 install = "install"
 from_storage = "sdcard zip"
 from_usb_drive = "usb otg"
@@ -1019,7 +809,6 @@ terminal = "terminal shell"
 relabel = "context restorecon label"
 filesystems = "fsck filesystem f2fs ext4"
 logs = "logs dmesg"
-update = "update ota merge snapshot download"
 settings = "settings"
 dark_mode = "dark theme"
 brightness = "brightness"
@@ -1030,7 +819,6 @@ file_transfer = "mtp usb"
 language = "language english"
 time_zone = "timezone"
 reboot = "reboot fastboot bootloader edl"
-slot = "slot"
 about = "about version"
 skyward_update = "update upgrade release github"
 specs = "specs"
@@ -1041,7 +829,6 @@ fonts = "font misans kirkmono"
 [backup]
 contents = "Contents"
 boot_holds = "boot, init_boot, vendor_boot, dtbo, vbmeta and recovery"
-system_holds = "The current slot's partitions in super"
 data_holds = "Apps and their data, accounts and settings, with internal storage's Android folder, without the screen lock or fingerprints"
 data_holds_locked = "Apps and their data, accounts and settings, with internal storage's Android folder, without the screen lock or fingerprints. Decrypt first"
 media_holds = "Photos, videos, downloads and your other files, without the Android and Skyward/backups folders"
@@ -1425,10 +1212,6 @@ decrypt_to_restore = "Decrypt before restoring the data partition or internal st
 # The data partition was erased here, and the system makes it again as it
 # next starts.
 restore_once_made = "The data partition was wiped. Start the system once to make it anew, then restore"
-slot_already_next = "Slot {slot} already starts next"
-slot_starts_next = "Slot {slot} starts next"
-switch_failed = "Couldn't switch: {why}"
-remove_failed = "Couldn't remove: {why}"
 enter_lock = "Enter the screen lock"
 pattern_short = "Connect at least 4 dots"
 pattern_keys = "When the pattern is done, press the power key again on its last dot"
@@ -1493,29 +1276,6 @@ ofl = "SIL Open Font License, version 1.1 (OFL-1.1)"
 mono = "The terminal text is set in the monospaced Kirk Mono. Its license lets the font be used, changed and passed on freely, but not sold on its own.\n\nThe license in full is at /skyward/KirkMono-OFL.txt, and on openfontlicense.org."
 
 # The two systems a phone can hold, and switching between them.
-[systems]
-main = "Main system"
-second = "Second system"
-second_failed = "The second system couldn't start"
-switching = "Switching systems"
-switching_to = "Switching to {name}"
-writing_boot_images = "Writing its boot images"
-removing = "Removing the second system"
-giving_room_back = "Giving its room back to the data partition"
-keep_power = "Don't power off until it's done."
-unreadable = "Couldn't read the systems"
-install = "Install a system"
-choose_package = "Choose the second system's package"
-what = "Tap a card to switch systems. Only rewrites boot and init_boot of the next slot; the second system lives in data."
-rewritten = "Something else has written the boot partitions since Skyward put the second system's boot images there. Picking the main system and sliding to confirm writes the main system's saved boot images over what is there now; until then, nothing is installed, wiped or backed up."
-unrecorded = "The boot partitions hold a second system's boot images, and what Skyward kept of them is gone, so it can't put the main system's back. Flash the main system's boot and init_boot images again."
-changed = "The main system's vendor_boot or dtbo partition has changed since the second system was installed, so the second system may not start properly."
-space_used = "Space used"
-remove = "Remove the second system"
-ask_remove = "Remove the second system and all its data? It can't be brought back."
-ask_remove_running = "The phone goes back to the main system first, then the second system and all its data are removed for good."
-
-# The phone's own fastbootd serving the computer.
 [fastboot]
 status = "Status"
 running = "Running"

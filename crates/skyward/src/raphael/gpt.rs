@@ -448,6 +448,11 @@ pub(crate) fn stock_capacity_matches(bytes: u64, capacity: u16) -> bool {
 pub(crate) const STOCK_AREA_START: u64 = CUST_BEGIN;
 pub(crate) const STOCK_OS_END: u64 = VENDOR_BEGIN + STOCK_VENDOR + STOCK_SYSTEM;
 
+pub(crate) fn stock_restore_plan(original: &[Gpt; 2]) -> Result<Option<[Gpt; 2]>> {
+    let stock = plan_stock(original)?;
+    Ok(stock.iter().zip(original).any(|(next, live)| !next.same(live)).then_some(stock))
+}
+
 pub(crate) fn plan_stock(original: &[Gpt; 2]) -> Result<[Gpt; 2]> {
     let [data, os] = original;
     ensure!(data.header[56..72] != os.header[56..72] && data.sector == os.sector, "unexpected Raphael UFS pair");
@@ -609,12 +614,12 @@ mod tests {
                 table.write_copy(file, false).unwrap();
             }
 
-            let restored = plan_stock(&original).unwrap();
+            let restored = stock_restore_plan(&original).unwrap().unwrap();
             assert_eq!(restored[0].range("userdata").unwrap(), (1984 * MIB, bytes - 5 * 4096));
             assert_eq!(restored[0].entry(29), original[0].entry(29));
             assert_eq!(restored[1].entry(55), original[1].entry(55));
             assert!(!restored[0].contains("Windows").unwrap() && !restored[1].contains("Haiku").unwrap());
-            assert_eq!(plan_stock(&restored).unwrap(), restored);
+            assert!(stock_restore_plan(&restored).unwrap().is_none());
             let refs = [&files[0], &files[1]];
             restored[0].write_copy(&files[0], true).unwrap();
             assert_eq!(transaction_state(refs, &original, &restored).unwrap(), TransactionState::Interrupted);

@@ -631,7 +631,7 @@ mod tests {
         let (f, i) = (fonts(), info());
         let mut app = sideloading(&f, &i);
         press(&mut app, Key::Power, 0);
-        app.install(Event::Finished(Outcome::Installed { slot: Slot::A, wipe: false }), 100);
+        app.install(Event::Finished(Outcome::Ran { wipe_cache: false }), 100);
         assert!(app.display_on(), "the finished install lit the panel");
         // A finger reaching for the phone lands on 重启到系统; within the
         // guard it only keeps the panel awake.
@@ -678,7 +678,7 @@ mod tests {
         press(&mut app, Key::Power, 0);
         app.install(Event::Checking { size: 1 << 20 }, 10);
         assert!(!app.display_on(), "reading the package does not light it");
-        app.install(Event::Image { kind: ImageKind::Dtbo, size: 1 << 20, partitions: slotted(&["dtbo"]), suggestion: Some(0) }, 20);
+        app.install(Event::Image { kind: ImageKind::Dtbo, size: 1 << 20, partitions: unslotted(&["dtbo"]), suggestion: Some(0) }, 20);
         assert!(app.display_on(), "an image waiting for its partition does");
         app.tick(20 + 520);
         assert_eq!(app.deadline(20 + 520), Some(20 + DIMS));
@@ -686,7 +686,7 @@ mod tests {
         press(&mut app, Key::Power, 500);
         app.install(Event::Progress(Stage::Flashing { done: 1, total: 2 }), 510);
         assert!(!app.display_on(), "progress does not");
-        app.install(Event::Finished(Outcome::Flashed { partition: "dtbo".into(), slots: vec![Slot::A] }), 520);
+        app.install(Event::Finished(Outcome::Flashed { partition: "dtbo".into() }), 520);
         assert!(app.display_on(), "the end does");
     }
 

@@ -24,6 +24,11 @@ esac
 [[ "$source_tree$output" != *[[:space:]]* ]] || { echo 'Use kernel paths without spaces' >&2; exit 2; }
 export PATH="$(realpath -e -- "${LLVM_BIN:?Set LLVM_BIN to the Linux LLVM toolchain directory}"):$PATH"
 command -v clang ld.lld llvm-ar >/dev/null
+legacy_ice_patch="$repo/devices/local/raphael-helium-legacy-ice.patch"
+f2fs_patch="$repo/devices/local/raphael-helium-f2fs.patch"
+git -C "$source_tree" apply --check "$legacy_ice_patch" "$f2fs_patch"
+git -C "$source_tree" apply "$legacy_ice_patch" "$f2fs_patch"
+trap 'git -C "$source_tree" apply -R "$legacy_ice_patch" "$f2fs_patch"' EXIT
 mkdir -p -- "$output"
 export KCONFIG_CONFIG="$output/.config"
 kernel_make=(make -C "$source_tree" "KBUILD_OUTPUT=$output" ARCH=arm64 LLVM=1 LLVM_IAS=1)
@@ -42,7 +47,7 @@ KCONFIG_CONFIG="$output/.config" bash "$source_tree/scripts/kconfig/merge_config
 while IFS= read -r setting; do
     grep -Fxq -- "$setting" "$output/.config" || { printf 'Missing required feature: %s\n' "$setting" >&2; exit 1; }
 done < "$fragment"
-for driver in CONFIG_QCA_CLD_WLAN CONFIG_SCSI_UFS_QCOM CONFIG_TOUCHSCREEN_GOODIX_GTX8 CONFIG_F2FS_FS CONFIG_EROFS_FS; do
+for driver in CONFIG_QCA_CLD_WLAN CONFIG_SCSI_UFS_QCOM CONFIG_TOUCHSCREEN_GOODIX_GTX8 CONFIG_EROFS_FS; do
     grep -Fxq "$driver=y" "$output/.config" || { printf 'Missing built-in Raphael feature: %s\n' "$driver" >&2; exit 1; }
 done
 cp -- "$output/.config" "$output/kernel.config"
@@ -50,15 +55,12 @@ printf '%s\n' "$revision" > "$output/SOURCE_COMMIT"
 clang --version > "$output/COMPILER"
 if ! $config_only; then
     command -v cpio >/dev/null || { echo 'Install host cpio before compiling the kernel' >&2; exit 1; }
-    legacy_ice_patch="$repo/devices/local/raphael-helium-legacy-ice.patch"
-    git -C "$source_tree" apply --check "$legacy_ice_patch"
-    git -C "$source_tree" apply "$legacy_ice_patch"
-    trap 'git -C "$source_tree" apply -R "$legacy_ice_patch"' EXIT
     "${kernel_make[@]}" -j"${JOBS:-$(nproc)}" Image.gz dtbs
     boot="$output/arch/arm64/boot"
     mkdir -p -- "$output/artifacts"
     cp -- "$boot/Image.gz" "$boot/dts/qcom/sm8150-v2.dtb" "$boot/dts/qcom/raphael-sm8150-overlay.dtbo" "$output/artifacts/"
     cp -- "$legacy_ice_patch" "$output/LEGACY_ICE.patch"
+    cp -- "$f2fs_patch" "$output/F2FS.patch"
     bash "$repo/scripts/check-raphael-helium-kernel.sh" --unsealed "$output"
-    (cd "$output" && sha256sum SOURCE_COMMIT COMPILER kernel.config LEGACY_ICE.patch artifacts/* > SHA256SUMS)
+    (cd "$output" && sha256sum SOURCE_COMMIT COMPILER kernel.config LEGACY_ICE.patch F2FS.patch artifacts/* > SHA256SUMS)
 fi

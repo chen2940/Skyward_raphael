@@ -8,7 +8,6 @@ use skyward_crypto::data::{self, Opening};
 use skyward_crypto::encryption::{self, made_afresh};
 use skyward_sys::bcb;
 use skyward_sys::worker::Worker;
-use skyward_vab::Hold;
 use std::ffi::CString;
 use std::fs;
 use std::os::fd::RawFd;
@@ -61,16 +60,15 @@ const ART_CACHES: [&str; 3] = ["/data/dalvik-cache", "/data/misc/apexdata/com.an
 
 /// Where every Android phone keeps logs and dumps: crashes, programs that
 /// stopped answering, the system's dropbox of reports, logcat kept across
-/// starts, traces, the recovery's logs copied into the system, the update
-/// engine's logs, and the system server's heap dumps.
-const LOGS: [&str; 8] = [
+/// starts, traces, the recovery's logs copied into the system, and the
+/// system server's heap dumps.
+const LOGS: [&str; 7] = [
     "/data/tombstones",
     "/data/anr",
     "/data/system/dropbox",
     "/data/misc/logd",
     "/data/misc/perfetto-traces",
     "/data/misc/recovery",
-    "/data/misc/update_engine_log",
     "/data/system/heapdump",
 ];
 
@@ -124,8 +122,6 @@ impl Step {
 /// Why erasing does not start.
 #[derive(Debug)]
 pub enum Refusal {
-    /// An update the system has still to finish.
-    Update(Hold),
     /// The system does not make an emptied data partition afresh: the
     /// phone's table does not call it formattable, or has it encrypted
     /// whole and does not say where its key is kept.
@@ -226,9 +222,6 @@ pub fn factory_reset(reformat: Option<String>, layout: ResetLayout) -> Result<Pl
 /// Plan a Data reset, including its encryption metadata, with an optional Cache wipe.
 pub fn reset_plan(reformat: Option<String>, layout: ResetLayout, wipe_cache: bool) -> Result<Plan, Stop> {
     let plan = (|| -> Result<Result<Plan, Refusal>> {
-        if let Some(hold) = update_hold()? {
-            return Ok(Err(Refusal::Update(hold)));
-        }
         if layout != ResetLayout::Generic {
             let candidates = crate::retrofit::physical_entries("data")?;
             let cache = if !wipe_cache {
@@ -259,28 +252,6 @@ pub fn reset_plan(reformat: Option<String>, layout: ResetLayout, wipe_cache: boo
     }
 }
 
-/// The update that keeps the data partition from being erased, if one does,
-/// as /metadata tells it: mounted already, or mounted read-only to tell. A
-/// /metadata that does not mount keeps track of no update to lose, and
-/// erasing makes it afresh.
-fn update_hold() -> Result<Option<Hold>> {
-    #[cfg(not(feature = "ab"))]
-    return Ok(None);
-    #[cfg(feature = "ab")]
-    {
-        let Some(current) = skyward_vab::current_slot()? else { return Ok(None) };
-        let at = Path::new(METADATA);
-        if !mount::is_mount_point(at)? {
-            let device = fstab::device(&first(METADATA)?)?;
-            if let Err(e) = mount::mount_ro(Path::new(&device), at) {
-                skyward_sys::kmsg(&format!("{METADATA} does not mount, so it keeps no update: {e:#}"))?;
-                return Ok(None);
-            }
-        }
-        Ok(skyward_vab::update()?.and_then(|u| u.holds_wipe(current)))
-    }
-}
-
 impl Plan {
     /// The parts, in the order they are erased.
     pub fn steps(&self) -> Vec<Step> {
@@ -303,14 +274,6 @@ impl Plan {
     /// is forgotten too.
     pub fn carry_out(self, keep_memtag_mode: bool, tell: &mut dyn FnMut(Event)) -> Result<(), Stop> {
         tell(Event::At(Step::Data));
-        // The second system's boot set, and what keeps it, go with the data
-        // partition and /metadata: the installed system's goes back into
-        // the boot partitions first, while /metadata still tells where it
-        // is kept. One that does not mount keeps track of none.
-        #[cfg(feature = "ab")]
-        if self.layout == ResetLayout::Generic && mount::is_mount_point(Path::new(METADATA)).map_err(failed(Step::Data))? {
-            skyward_systems::install::ensure_installed().map_err(failed(Step::Data))?;
-        }
         let device = fstab::device(&self.data).map_err(failed(Step::Data))?;
         let device = Path::new(&device);
         let legacy_format = self.legacy_ice_ext4.then(|| erase::RaphaelIceExt4::prepare(device))

@@ -14,8 +14,8 @@ RECOVERY_SIZE = 64 << 20
 KERNEL_WINDOW = 0x05680000
 PAGE = 4096
 DT_RESERVE = 2 << 20
-RELEASE_BASE = "b59efb4de61eba534c37616fe2eb43f102721a8f00153bb6a842f225c2a150dd"
-KERNEL_AND_DTB = "58de1df49371afb506cc5952067551b9a7dd511f885420f6f7f542c6d0781198"
+RELEASE_BASE = "166932ae1c79b693887e53b93af245c9ddfd89332b34b9add00559b1e3d7837d"
+KERNEL_AND_DTB = "564d8d8ebf9812b10ff0519e6aaf497058648fb8e350972e37efe5a55aee6ac3"
 RECOVERY_DTBO = "8332027395f97ea37647544d9e4d3c2ccccd3e89474daf95621d946e63b21c98"
 MIUI_CERT_DER = "d45f076fe23a1a5b7f486e3ff41547a2023dbfe1fe73353b1e48ebdfed72cc6f"
 
@@ -95,7 +95,7 @@ if __name__ == "__main__":
         if args.release_base:
             with args.image.open("rb") as reference:
                 if hashlib.file_digest(reference, "sha256").hexdigest() != RELEASE_BASE:
-                    raise ValueError("expected the pinned Skyward test156 ramdisk base, not a TWRP or stock image")
+                    raise ValueError("expected the pinned skyward_raphael_bases.img")
         check(args.image, bool(args.release_base or args.ota_packer))
         if args.ota_packer:
             check_ota_ramdisk(args.image, args.ota_packer)

@@ -32,6 +32,6 @@
 
 ## 项目与反馈
 
-其他机型请使用 [上游 Skyward](https://github.com/kirklin/skyward) 的镜像和说明。反馈 Raphael 问题时，请带上 Skyward 构建版本、ROM 版本、当前分区布局和已脱敏日志。
+本仓库仅构建和发布适用于 Raphael 单槽布局的 Recovery。反馈问题时，请带上 Skyward 构建版本、ROM 版本、当前分区布局和已脱敏日志。
 
 本项目采用 [AGPL-3.0-or-later](LICENSE) 许可证。

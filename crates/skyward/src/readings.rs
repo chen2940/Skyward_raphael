@@ -7,7 +7,6 @@ use skyward_info::{Battery, DeviceInfo};
 use skyward_sys::worker::{self, Told};
 use std::fs::File;
 use std::os::fd::RawFd;
-use std::path::Path;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -81,7 +80,7 @@ impl Readings {
                         while let Ok(msg) = asked.try_recv() {
                             handle(msg);
                         }
-                        if system_kernel && !tell.tell(Reading::SystemKernel(installed_kernel(&cfg))) {
+                        if system_kernel && !tell.tell(Reading::SystemKernel(installed_kernel())) {
                             return;
                         }
                         if !at_once {
@@ -135,16 +134,8 @@ impl Readings {
     }
 }
 
-fn installed_kernel(cfg: &DeviceConfig) -> Result<Option<String>> {
-    let path = if cfg.device.ab {
-        let slot = skyward_block::slot_suffix()?.as_deref().and_then(skyward_vab::Slot::from_suffix)
-            .context("no current Android boot slot")?;
-        Path::new(skyward_block::BY_NAME).join(format!("boot{}", slot.suffix()))
-    } else if cfg.device.codename == "raphael" {
-        crate::raphael_parts::device("boot")?
-    } else {
-        Path::new(skyward_block::BY_NAME).join("boot")
-    };
+fn installed_kernel() -> Result<Option<String>> {
+    let path = crate::raphael_parts::device("boot")?;
     let boot = File::open(&path).with_context(|| format!("open {}", path.display()))?;
     skyward_bootimg::kernel_release(boot).with_context(|| format!("read kernel release from {}", path.display()))
 }

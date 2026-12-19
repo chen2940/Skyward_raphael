@@ -6,7 +6,6 @@ pub mod http;
 #[cfg(target_os = "android")]
 pub mod iface;
 pub mod reach;
-pub mod release;
 pub mod sntp;
 pub mod supplicant;
 pub mod wlan;

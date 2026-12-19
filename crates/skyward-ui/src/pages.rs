@@ -1,8 +1,8 @@
 use crate::app::{
-    Action, BackupAt, BackupEnd, BackupJob, BOOT_TARGET_FOLDER, CalcKey, Check, ClashChoice, ClockAction, ClockTab, Confirm, Damage, Data, Dock, DownloadEnd, EraseStop, Field, FileKind, FileLocation,
-    FileOp, FileTask, Fold, Folder, Frame, FsAction, FsChoice, FsRow, Have, HeroArt, Hit, Install, JobEnd, Keys, LayoutCapacity, Pick, Place, Region, Rows,
-    Screen, SkywardCheck, SkywardEnd, SkywardJob, SkywardStage, Slider, Source, State, Switch, SystemsWork, Target, UsbDrive, UsbLink, Wipe,
-    ADDABLE, BACKUP_PARTS, DATA_PART, DATA_PARTITION, DOWNLOADS, EFS_PART, FASTBOOT_CHOICES, MEDIA_PART, SCREEN_OFF, SYSTEM_PART, TARGETS, TIME_ZONES, UTC, WIPES, installs, listed, starting,
+    Action, BackupAt, BackupEnd, BackupJob, BOOT_TARGET_FOLDER, CalcKey, ClashChoice, ClockAction, ClockTab, Confirm, Damage, Data, Dock, EraseStop, Field, FileKind, FileLocation,
+    FileOp, FileTask, Fold, Folder, Frame, FsAction, FsChoice, FsRow, HeroArt, Hit, Install, JobEnd, Keys, LayoutCapacity, Place, Region, Rows,
+    Screen, SkywardCheck, SkywardEnd, SkywardJob, SkywardStage, Slider, Source, State, Switch, Target, UsbDrive, UsbLink, Wipe,
+    ADDABLE, BACKUP_PARTS, DATA_PART, DATA_PARTITION, EFS_PART, FASTBOOT_CHOICES, MEDIA_PART, SCREEN_OFF, SYSTEM_PART, TARGETS, TIME_ZONES, UTC, WIPES, installs, listed,
 };
 use crate::canvas::Canvas;
 use crate::app::{ArchiveAction, GPT_CAPACITIES, LineTarget, SystemKernel};
@@ -18,14 +18,12 @@ use crate::term::{self, Term};
 use crate::texts;
 use crate::theme::Theme;
 use crate::icons::{self, Icon};
-use crate::widgets::{self, Caption, Detail, Fact, Outline, Row, Spec, SystemCard, SystemMark, Tone, Trail};
+use crate::widgets::{self, Caption, Detail, Fact, Outline, Row, Spec, Tone, Trail};
 use skyward_info::{DeviceInfo, VERSION};
-use skyward_install::{Outcome, Place as FlashPlace, Reflash, Refusal, Stage};
+use skyward_install::{Outcome, Refusal, Stage};
 use skyward_net::download::Progress;
 use skyward_net::supplicant::Security;
 use skyward_net::wlan::{Bands, Network, Power, Stage as Joining};
-use skyward_systems::{Held, Who};
-use skyward_vab::{Slot, Standing};
 use std::path::Path;
 
 // The colours the stock Settings fills its icons' tiles with, the same in
@@ -111,13 +109,10 @@ pub fn render(screen: Screen, cx: &Ctx) -> Frame {
         Screen::TimeZone => time_zone(cx),
         Screen::TimeZones(region) => time_zones(cx, region),
         Screen::Logs => logs(cx),
-        Screen::Update if cfg!(feature = "ab") => update(cx),
         Screen::SkywardUpdate => skyward_update(cx),
         Screen::License => license(cx),
         Screen::FontLicense => font_license(cx),
-        Screen::Slot if cfg!(feature = "ab") => slot(cx),
-        Screen::Systems if cfg!(feature = "ab") => systems(cx),
-        Screen::Avb | Screen::Selinux | Screen::Relabel | Screen::Update | Screen::Slot | Screen::Systems => home(cx),
+        Screen::Avb | Screen::Selinux | Screen::Relabel => home(cx),
         Screen::Fastboot => fastboot(cx),
         Screen::Erase => erase(cx),
         Screen::CantStart => cant_start(cx),
@@ -164,17 +159,10 @@ pub fn confirm_label(which: Confirm, s: &State) -> (&'static str, bool) {
         Confirm::Flash => (confirm::FLASH, true),
         Confirm::Backup => (confirm::BACK_UP, false),
         Confirm::Restore => (confirm::RESTORE, true),
-        Confirm::Slot => (confirm::SWITCH, true),
         Confirm::FactoryReset => (confirm::FACTORY_RESET, true),
         Confirm::DeleteEntry | Confirm::DeleteBackup => (confirm::DELETE, true),
-        Confirm::Install => (confirm::INSTALL, false),
-        Confirm::InstallWipe => (confirm::INSTALL_AND_WIPE, true),
         Confirm::RunScript => (confirm::INSTALL, true),
-        Confirm::Merge => (confirm::MERGE, true),
         Confirm::Relabel => (confirm::FIX, true),
-        Confirm::SwitchSystem => (confirm::SWITCH_AND_REBOOT, false),
-        Confirm::RemoveSystem => (confirm::REMOVE, true),
-        Confirm::InstallSystem => (confirm::INSTALL, false),
     };
     (s.lang.pick(label), danger)
 }
@@ -259,28 +247,11 @@ pub fn home(cx: &Ctx) -> Frame {
             _ => None,
         }
     };
-    let next = match (i.slot, &cx.state.boot_slots) {
-        (Some(now), Some(Ok(slots))) if slots.active != now => Some(fmt::next_boot(l, slots.active, now)),
-        _ => None,
-    };
     let mut rows = Vec::new();
     let mut opens = Vec::new();
     if let Some((title, note)) = &low {
         rows.push(Row::new(title).icon(RED, Icon::Battery).subtitle(note).trail(Trail::None));
         opens.push(None);
-    }
-    if let Some(note) = fmt::snapshot_note(l, &i.snapshot) {
-        rows.push(Row::new(fmt::snapshot(l, &i.snapshot)).icon(ORANGE, Icon::Layers).subtitle(note).trail(Trail::Arrow));
-        opens.push(Some(Action::Open(Screen::Update)));
-    }
-    if let Some((title, note)) = &next {
-        rows.push(Row::new(title).icon(ORANGE, Icon::Power).subtitle(note).trail(Trail::Arrow));
-        opens.push(Some(Action::Open(Screen::Slot)));
-    }
-    if cx.state.system_notice.is_some() {
-        let why = l.pick(texts::home::TAP_TO_SEE_WHY);
-        rows.push(Row::new(l.pick(texts::systems::SECOND_FAILED)).icon(RED, Icon::Systems).subtitle(why).trail(Trail::Arrow));
-        opens.push(Some(Action::Open(Screen::Systems)));
     }
     let card = widgets::device_card(&mut c, t, f, y, model_label(l, i), &sub, &rows);
     out.push(Hit { rect: card.rows[0], action: Action::Open(Screen::About) });
@@ -298,15 +269,6 @@ pub fn home(cx: &Ctx) -> Frame {
     if cx.state.raphael_boot_switch {
         rows.push(Row::new("Root").icon(PURPLE, Icon::Shield));
         opens.push(Action::Open(Screen::Root));
-    }
-    let starts = systems_value(cx);
-    if cx.state.offers(Screen::Systems) {
-        let row = Row::new(l.pick(texts::page::DUAL_BOOT)).icon(PURPLE, Icon::Systems);
-        rows.push(match &starts {
-            Some(value) => row.trail(Trail::Value(value)),
-            None => row,
-        });
-        opens.push(Action::Open(Screen::Systems));
     }
     if !rows.is_empty() {
         let first = widgets::list(&mut c, t, f, y, &rows);
@@ -1124,34 +1086,6 @@ pub fn calculator(cx: &Ctx) -> Frame {
     Frame::new(t, c, out, l.pick(CALCULATOR_TITLE), top)
 }
 
-/// What the home page says beside its entry to the systems: the one that
-/// starts, where a second system is installed, once they are read.
-fn systems_value(cx: &Ctx) -> Option<String> {
-    let l = cx.state.lang;
-    match &cx.state.systems {
-        Some(Ok(systems)) => Some(match (&systems.other, starting(systems)) {
-            (None, _) => l.pick(texts::home::NO_SECOND_SYSTEM).into(),
-            (Some(_), Who::Installed) => systems.installed.name.clone(),
-            (Some(other), Who::Other) => other.name.clone(),
-        }),
-        _ => None,
-    }
-}
-
-/// What the advanced page says beside its system update entry: a download
-/// under way, a newer system found, or where an update the system installed
-/// stands.
-#[cfg(feature = "ab")]
-fn update_value(cx: &Ctx) -> &'static str {
-    let (s, l) = (cx.state, cx.state.lang);
-    if s.downloading() {
-        return l.pick(texts::update::DOWNLOADING);
-    }
-    if s.newest().is_some_and(|r| cx.info.os_version.as_deref() != Some(r.version.as_str())) {
-        return l.pick(texts::update::NEW_VERSION);
-    }
-    fmt::update_value(l, &s.update)
-}
 
 /// Preferences, opening with the stock「显示与亮度」theme previews.
 pub fn settings(cx: &Ctx) -> Frame {
@@ -1418,7 +1352,7 @@ fn skyward_value(cx: &Ctx) -> Option<&'static str> {
         return Some(l.pick(texts::skyward_update::UPDATING));
     }
     match (s.skyward_newest(), &s.skyward_job) {
-        (_, Some(SkywardJob { outcome: Some(SkywardEnd::Updated(_)), .. })) => Some(l.pick(texts::skyward_update::UPDATED)),
+        (_, Some(SkywardJob { outcome: Some(SkywardEnd::Updated), .. })) => Some(l.pick(texts::skyward_update::UPDATED)),
         (Some(n), _) if n.newer && n.build.is_some() => Some(l.pick(texts::update::NEW_VERSION)),
         _ => None,
     }
@@ -1479,7 +1413,7 @@ pub fn mount(cx: &Ctx) -> Frame {
                 Some(failure) => widgets::footnote(&mut c, t, f, y, &fmt::mount_failure(l, failure)),
                 None => y,
             };
-            let about = mount_description(s, cx.info.slot.map(|slot| slot.letter()));
+            let about = mount_description(s);
             widgets::footnote(&mut c, t, f, y, &about)
         }
     };
@@ -1518,7 +1452,7 @@ fn mount_card(cx: &Ctx, canvas: &mut Canvas, top: f32, mounts: &[(usize, &crate:
     card.bottom
 }
 
-fn mount_description(state: &State, slot: Option<&str>) -> String {
+fn mount_description(state: &State) -> String {
     let lang = state.lang;
     if state.raphael_retrofit {
         return lang.pick(crate::texts::ext::MOUNT_LOGICAL_NOTE).into();
@@ -1526,7 +1460,7 @@ fn mount_description(state: &State, slot: Option<&str>) -> String {
     if state.raphael_layout == Some(false) {
         return lang.pick(crate::texts::ext::MOUNT_STATIC_NOTE).into();
     }
-    slot.map_or_else(|| lang.pick(texts::mount::SHOWS).into(), |slot| texts::mount::shows_slot(lang, slot))
+    lang.pick(texts::mount::SHOWS).into()
 }
 
 /// Who made the recovery, as the About page names them under its version.
@@ -1667,10 +1601,6 @@ pub fn specs(cx: &Ctx) -> Frame {
     ]);
 
     let mut boot = Vec::new();
-    if let Some(s) = i.slot {
-        boot.push((l.pick(texts::slot::CURRENT), s.letter().to_string()));
-        boot.push((l.pick(texts::page::UPDATE), fmt::snapshot(l, &i.snapshot).to_string()));
-    }
     if let Some(unlocked) = i.boot.unlocked {
         let state = if unlocked { texts::specs::UNLOCKED } else { texts::specs::LOCKED };
         boot.push(("Bootloader", l.pick(state).to_string()));
@@ -1899,18 +1829,6 @@ pub fn reboot(cx: &Ctx) -> Frame {
     let picks: Vec<Action> = (0..TARGETS.len()).map(Action::RebootTarget).collect();
     out.extend(hits(&targets.rows, &picks));
     y = targets.bottom;
-    if cfg!(feature = "ab") && let Some(slot) = cx.info.slot {
-        let next = match &s.boot_slots {
-            Some(Ok(slots)) if slots.active == slot => texts::reboot::current(l, slot.letter()),
-            Some(Ok(slots)) => slots.active.letter().to_string(),
-            Some(Err(_)) => l.pick(texts::common::UNREADABLE).to_string(),
-            None => String::new(),
-        };
-        y = widgets::section(&mut c, t, f, y, l.pick(texts::slot::TITLE));
-        let slots = widgets::list(&mut c, t, f, y, &[Row::new(l.pick(texts::reboot::NEXT_BOOT)).trail(Trail::Value(&next))]);
-        out.extend(hits(&slots.rows, &[Action::Open(Screen::Slot)]));
-        y = slots.bottom;
-    }
     if s.raphael_boot_switch {
         let entry = widgets::list(&mut c, t, f, y + t.m.card_gap, &[Row::new(boot_switch_title(l))]);
         out.extend(hits(&entry.rows, &[Action::Open(Screen::BootSwitch)]));
@@ -2265,13 +2183,20 @@ fn boot_switch(cx: &Ctx) -> Frame {
             l.pick(crate::texts::ext::NO_BOOT_PROFILES)));
     }
     if let Some(profile) = s.boot_target.and_then(|i| catalog.profiles.get(i)) {
-        let warning = if profile.with_dtbo {
+        let is_current = catalog.current.as_ref() == Some(&profile.name);
+        let warning = if is_current {
+            l.among("镜像一致时将直接启动当前系统。", "映像相符時將直接啟動目前的系統。", "If the images match, Recovery boots the current system directly.")
+        } else if profile.with_dtbo {
             l.pick(crate::texts::ext::OVERWRITE_BOOT_DTBO)
         } else {
             l.pick(crate::texts::ext::OVERWRITE_BOOT_ONLY)
         };
         y = widgets::footnote(&mut c, t, f, y, warning);
-        let (label, danger) = confirm_label(Confirm::BootSwitch, s);
+        let (label, danger) = if is_current {
+            (l.among("滑动启动当前系统", "滑動啟動目前的系統", "Slide to boot the current system"), false)
+        } else {
+            confirm_label(Confirm::BootSwitch, s)
+        };
         let track = widgets::confirm(&mut c, t, f, y + t.m.card_gap, label, danger, s.confirm);
         out.push(Hit { rect: track, action: Action::Confirm(Confirm::BootSwitch) });
         y = track.y + track.h;
@@ -2363,9 +2288,6 @@ pub fn install(cx: &Ctx) -> Frame {
     if let Some(p) = &i.security_patch {
         facts.push((l.pick(texts::install::SECURITY_PATCH), fmt::patch(l, p)));
     }
-    if let Some(s) = i.slot {
-        facts.push((l.pick(texts::slot::CURRENT), texts::install::slot_detail(l, s.letter(), s.other().letter())));
-    }
     let ways = l.pick(texts::install::WAYS);
     let y = if facts.is_empty() {
         widgets::section_first(&mut c, t, f, top, ways)
@@ -2375,9 +2297,6 @@ pub fn install(cx: &Ctx) -> Frame {
         widgets::section(&mut c, t, f, y, ways)
     };
     let mut rows = Vec::new();
-    if let Some(note) = fmt::snapshot_note(l, &i.snapshot) {
-        rows.push(Row::new(fmt::snapshot(l, &i.snapshot)).icon(ORANGE, Icon::Layers).subtitle(note).trail(Trail::None));
-    }
     // Internal storage opens with the data partition, which the decrypt
     // page opens or tells why it does not.
     let data = &cx.state.data;
@@ -2407,13 +2326,6 @@ pub fn install(cx: &Ctx) -> Frame {
     if cx.state.raphael_boot_switch {
         y = auto_patch_rows(&mut c, cx, y, &mut out);
     }
-    if cfg!(feature = "ab") && cx.state.recovery_partitions {
-        y = widgets::section(&mut c, t, f, y, l.pick(texts::common::OPTIONS));
-        let row = Row::new(l.pick(texts::install::FLASH_SKYWARD_AGAIN)).trail(Trail::Switch(cx.state.keep_recovery));
-        let options = widgets::list(&mut c, t, f, y, &[row]);
-        out.extend(hits(&options.rows, &[Action::Toggle(Switch::KeepRecovery)]));
-        y = widgets::footnote(&mut c, t, f, options.bottom, l.pick(texts::install::FLASH_SKYWARD_AGAIN_NOTE));
-    }
     Frame::new(t, fit(c, t, y), out, l.pick(texts::page::INSTALL), top)
 }
 
@@ -2436,10 +2348,10 @@ fn install_description(state: &State) -> &'static str {
     if state.raphael_layout == Some(false) {
         return state.lang.pick(crate::texts::ext::STATIC_LAYOUT_INSTALL_NOTE);
     }
-    state.lang.pick(match (state.raphael_retrofit, state.dual_boot) {
-        (true, _) => texts::install::WHAT_RAPHAEL_RETROFIT,
-        (false, true) => texts::install::WHAT_WITH_SECOND_SYSTEM,
-        (false, false) => texts::install::WHAT,
+    state.lang.pick(if state.raphael_retrofit {
+        texts::install::WHAT_RAPHAEL_RETROFIT
+    } else {
+        crate::texts::ext::STATIC_LAYOUT_INSTALL_NOTE
     })
 }
 
@@ -2468,48 +2380,6 @@ fn percent(share: f32) -> u32 {
     (share * 100.0).floor() as u32
 }
 
-/// Where an update stands, and the share of its step done when known.
-fn update_stage(l: Lang, stage: Option<&Stage>) -> (String, Option<f32>) {
-    match stage {
-        Some(Stage::Writing { done, total }) => {
-            let s = share(*done, *total);
-            (texts::installing::update_writing(l, percent(s)), Some(s))
-        }
-        Some(Stage::Verifying { index, count, partition }) => {
-            (texts::installing::update_verifying(l, partition, index + 1, count), Some(*index as f32 / *count as f32))
-        }
-        Some(Stage::Finishing) => (l.pick(texts::installing::UPDATE_FINISHING).into(), None),
-        Some(Stage::Reflashing { done, total }) => (l.pick(texts::installing::REFLASHING).into(), Some(*done as f32 / *total as f32)),
-        Some(
-            Stage::Resizing | Stage::Flashing { .. } | Stage::Script { .. } | Stage::Signature { .. } | Stage::Allocating { .. } | Stage::Root { .. } | Stage::Storing,
-        )
-        | None => {
-            (l.pick(texts::installing::GETTING_READY).into(), None)
-        }
-    }
-}
-
-/// Where installing a system beside the installed one stands, and the share
-/// of its step done when known.
-fn system_stage(l: Lang, stage: Option<&Stage>) -> (String, Option<f32>) {
-    match stage {
-        Some(Stage::Allocating { done, total }) => {
-            let s = share(*done, *total);
-            (texts::installing::system_allocating(l, percent(s)), Some(s))
-        }
-        Some(Stage::Root { done, total }) => {
-            let s = share(*done, *total);
-            let said = match done * 2 <= *total {
-                true => texts::installing::system_writing(l, percent(s)),
-                false => texts::installing::system_verifying(l, percent(s)),
-            };
-            (said, Some(s))
-        }
-        Some(Stage::Storing) => (l.pick(texts::installing::SYSTEM_STORING).into(), None),
-        _ => (l.pick(texts::installing::GETTING_READY).into(), None),
-    }
-}
-
 /// What the card says while an install script runs, and how far it is: the
 /// last line the script showed and how far it says it is, then Skyward
 /// going back into the recovery partitions it wrote over.
@@ -2517,30 +2387,8 @@ fn script_stage<'a>(l: Lang, stage: Option<&Stage>, said: &'a [String]) -> (&'a 
     let running = l.pick(texts::installing::RUNNING_SCRIPT);
     let last = said.iter().rev().map(|line| line.trim()).find(|line| !line.is_empty()).unwrap_or(running);
     match stage {
-        Some(Stage::Reflashing { done, total }) => (l.pick(texts::installing::REFLASHING), Some(*done as f32 / *total as f32)),
         Some(Stage::Script { thousandths }) => (last, Some(f32::from(*thousandths) / 1000.0)),
         _ => (last, None),
-    }
-}
-
-/// How Skyward went back into the recovery partitions the install wrote
-/// over, where it did.
-fn reflashed(c: &mut Canvas, cx: &Ctx, y: f32) -> f32 {
-    let (t, f, l) = (cx.t, cx.f, cx.state.lang);
-    match &cx.state.reflash {
-        None => y,
-        Some(Reflash::Written(written)) => {
-            let said = match written.as_slice() {
-                [slot] => texts::installing::reflashed_one(l, slot.letter()),
-                [a, b] => texts::installing::reflashed_two(l, a.letter(), b.letter()),
-                other => unreachable!("a phone has two slots, and Skyward went back into {other:?}"),
-            };
-            widgets::footnote(c, t, f, y, &said)
-        }
-        Some(Reflash::Failed(why)) => {
-            let y = widgets::footnote(c, t, f, y, l.pick(texts::installing::REFLASH_FAILED));
-            widgets::footnote(c, t, f, y, why)
-        }
     }
 }
 
@@ -2556,22 +2404,10 @@ fn script_output(c: &mut Canvas, cx: &Ctx, y: f32, rows: &mut Option<Rows>) -> f
     y
 }
 
-/// The slots an image can be flashed to, each by its letter where the
-/// slot the phone runs from is known.
-fn pick_title(l: Lang, pick: Pick, current: Option<Slot>) -> String {
-    match (pick, current) {
-        (Pick::Current, Some(slot)) => texts::flash::current_slot(l, slot.letter()),
-        (Pick::Current, None) => l.pick(texts::slot::CURRENT).into(),
-        (Pick::Other, Some(slot)) => texts::flash::other_slot(l, slot.other().letter()),
-        (Pick::Other, None) => l.pick(texts::flash::OTHER_SLOT_UNNAMED).into(),
-        (Pick::Both, _) => l.pick(texts::flash::BOTH_SLOTS).into(),
-    }
-}
-
 /// Installing a package step by step: receiving what the computer sends
 /// with `adb sideload`, or reading the file chosen, then installing it.
 pub fn installing(cx: &Ctx) -> Frame {
-    let (t, f, s, i, l) = (cx.t, cx.f, cx.state, cx.info, cx.state.lang);
+    let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
     let mut c = long_page(cx);
     let (mut out, mut rows) = (Vec::new(), None);
     let top = t.m.content_top;
@@ -2654,33 +2490,13 @@ pub fn installing(cx: &Ctx) -> Frame {
             let parts = widgets::list(&mut c, t, f, y, &rows);
             let choose: Vec<Action> = (0..choice.partitions.len()).map(Action::FlashPartition).collect();
             out.extend(hits(&parts.rows, &choose));
-            // A partition the phone has in each slot goes to the slots
-            // picked, and a logical one to the slot the phone runs from,
-            // which is shown with nothing to pick; super is in no slot.
-            let Some(partition) = choice.partition else {
+            if choice.partition.is_none() {
                 let note = l.pick(crate::texts::ext::CHOOSE_IMAGE_PART_NOTE);
                 let bottom = widgets::footnote(&mut c, t, f, parts.bottom, note);
                 return Frame::new(t, fit(c, t, bottom), out, install_title(l, s.source), top);
             };
-            let bottom = match choice.partitions[partition].place {
-                FlashPlace::Slotted => {
-                    let y = widgets::section(&mut c, t, f, parts.bottom, l.pick(texts::slot::TITLE));
-                    let titles = Pick::ALL.map(|p| pick_title(l, p, i.slot));
-                    let rows: Vec<Row> =
-                        Pick::ALL.iter().zip(&titles).map(|(p, title)| Row::new(title).trail(Trail::Check(*p == choice.pick))).collect();
-                    let picks = widgets::list(&mut c, t, f, y, &rows);
-                    out.extend(hits(&picks.rows, &Pick::ALL.map(Action::FlashSlots)));
-                    picks.bottom
-                }
-                FlashPlace::Logical => {
-                    let y = widgets::section(&mut c, t, f, parts.bottom, l.pick(texts::slot::TITLE));
-                    let title = pick_title(l, Pick::Current, i.slot);
-                    widgets::list(&mut c, t, f, y, &[Row::new(&title).trail(Trail::Check(true))]).bottom
-                }
-                FlashPlace::Single | FlashPlace::RetrofitLogical => parts.bottom,
-            };
             let (label, danger) = confirm_label(Confirm::Flash, cx.state);
-            let track = widgets::confirm(&mut c, t, f, bottom + t.m.dp(28.0), label, danger, s.confirm);
+            let track = widgets::confirm(&mut c, t, f, parts.bottom + t.m.dp(28.0), label, danger, s.confirm);
             out.push(Hit { rect: track, action: Action::Confirm(Confirm::Flash) });
             let note = l.pick(match s.source {
                 Source::Computer => texts::flash::OVERWRITES_ENDS_SIDELOAD,
@@ -2688,52 +2504,6 @@ pub fn installing(cx: &Ctx) -> Frame {
                 Source::File(_) | Source::Opened { .. } | Source::Asked { .. } => texts::flash::OVERWRITES,
             });
             widgets::footnote(&mut c, t, f, track.y + track.h, note)
-        }
-        Install::Confirming { version, wipe } => {
-            use texts::installing::confirm;
-            let (title, color, icon, detail, which) = if *wipe {
-                let detail = match (version, s.cache_partition) {
-                    (Some(v), true) => confirm::version_resets_with_cache(l, v),
-                    (Some(v), false) => confirm::version_resets(l, v),
-                    (None, true) => l.pick(confirm::UPDATE_RESETS_WITH_CACHE).into(),
-                    (None, false) => l.pick(confirm::UPDATE_RESETS).into(),
-                };
-                (l.pick(confirm::WIPE_NEEDED).to_string(), ORANGE, Icon::Wipe, detail, Confirm::InstallWipe)
-            } else {
-                let title = match version {
-                    Some(v) => confirm::version(l, v),
-                    None => l.pick(confirm::UPDATE).into(),
-                };
-                let detail = match i.slot.map(|s| s.other().letter()) {
-                    Some(slot) => confirm::to_slot(l, slot),
-                    None => l.pick(confirm::STARTS_AFTER_REBOOT).into(),
-                };
-                (title, GREEN, Icon::Install, detail, Confirm::Install)
-            };
-            let y = widgets::list(&mut c, t, f, top, &[standing(&title, color, icon, &detail)]).bottom;
-            let (label, danger) = confirm_label(which, cx.state);
-            let track = widgets::confirm(&mut c, t, f, y + t.m.dp(28.0), label, danger, s.confirm);
-            out.push(Hit { rect: track, action: Action::Confirm(which) });
-            widgets::footnote(&mut c, t, f, track.y + track.h, l.pick(texts::installing::CANCEL_WRITES_NOTHING))
-        }
-        Install::Updating { version, stage, overwriting } => {
-            let title = match version {
-                Some(v) => texts::installing::named(l, v),
-                None => l.pick(texts::installing::UPDATE).into(),
-            };
-            let (detail, done) = update_stage(l, stage.as_ref());
-            let y = widgets::progress_card(&mut c, t, f, top, &title, &detail, done);
-            let until = until_installed(l, s.source);
-            let note = match i.slot.map(|s| s.other().letter()) {
-                Some(slot) => texts::installing::until_and_slot(l, until, slot),
-                None => until.to_string(),
-            };
-            let y = widgets::footnote(&mut c, t, f, y, &note);
-            if *overwriting {
-                widgets::footnote(&mut c, t, f, y, l.pick(texts::installing::OVERWRITING))
-            } else {
-                y
-            }
         }
         Install::Flashing { partition, stage } => {
             let (detail, done) = match stage {
@@ -2755,34 +2525,6 @@ pub fn installing(cx: &Ctx) -> Frame {
             });
             widgets::footnote(&mut c, t, f, y, keep)
         }
-        Install::SystemChoosing(choice) => {
-            let detail = texts::installing::as_second_system(l, &choice.version);
-            let y = widgets::list(&mut c, t, f, top, &[standing(&choice.name, PURPLE, Icon::Systems, &detail)]).bottom;
-            let y = widgets::section(&mut c, t, f, y, l.pick(texts::installing::ROOM));
-            let sizes: Vec<String> = choice.sizes.iter().map(|&b| fmt::bytes(b)).collect();
-            let least = l.pick(texts::installing::LEAST_ROOM);
-            let rows: Vec<Row> = sizes
-                .iter()
-                .enumerate()
-                .map(|(k, size)| {
-                    let row = Row::new(size).trail(Trail::Check(k == choice.size));
-                    if k == 0 { row.subtitle(least) } else { row }
-                })
-                .collect();
-            let list = widgets::list(&mut c, t, f, y, &rows);
-            let picks: Vec<Action> = (0..choice.sizes.len()).map(Action::SystemSize).collect();
-            out.extend(hits(&list.rows, &picks));
-            let y = widgets::footnote(&mut c, t, f, list.bottom, l.pick(texts::installing::ROOM_NOTE));
-            let (label, danger) = confirm_label(Confirm::InstallSystem, cx.state);
-            let track = widgets::confirm(&mut c, t, f, y + t.m.dp(24.0), label, danger, s.confirm);
-            out.push(Hit { rect: track, action: Action::Confirm(Confirm::InstallSystem) });
-            widgets::footnote(&mut c, t, f, track.y + track.h, l.pick(texts::installing::CANCEL_WRITES_NOTHING))
-        }
-        Install::Systeming { name, stage } => {
-            let (detail, done) = system_stage(l, stage.as_ref());
-            let y = widgets::progress_card(&mut c, t, f, top, &texts::installing::named(l, name), &detail, done);
-            widgets::footnote(&mut c, t, f, y, until_installed(l, s.source))
-        }
         Install::ConfirmingScript { dynamic, cust_pool } => {
             let name = s.package_name.as_deref().unwrap_or(l.pick(texts::installing::FLASHABLE_ZIP));
             let detail = l.pick(texts::installing::SCRIPT_WARNING);
@@ -2802,9 +2544,6 @@ pub fn installing(cx: &Ctx) -> Frame {
                 y = widgets::footnote(&mut c, t, f, y, note);
             } else if *dynamic && s.raphael_retrofit {
                 let note = l.pick(crate::texts::ext::LEAVE_THREE_POOL_NOTE);
-                y = widgets::footnote(&mut c, t, f, y, note);
-            }
-            if let Some(note) = fmt::snapshot_script_note(l, &i.snapshot) {
                 y = widgets::footnote(&mut c, t, f, y, note);
             }
             let (label, danger) = confirm_label(Confirm::RunScript, cx.state);
@@ -2919,22 +2658,8 @@ fn finished(
     let done = l.pick(installed::INSTALLED);
     let nothing_written = l.pick(installed::NOTHING_WRITTEN);
     match outcome {
-        Outcome::Installed { slot, .. } => {
-            let detail = installed::to_slot(l, slot.letter());
-            let y = widgets::list(c, t, f, top, &[standing(done, GREEN, Icon::Install, &detail)]).bottom;
-            let next = widgets::list(c, t, f, y + gap, &[restart]);
-            out.extend(hits(&next.rows, &[Action::RebootTo(Target::System)]));
-            let y = reflashed(c, cx, next.bottom);
-            let y = if cx.state.offers_post_install_wipe() { post_install_wipe(c, cx, y, out) } else { y };
-            afterwards_of(c, cx, y, true)
-        }
-        Outcome::Flashed { partition, slots } => {
-            let detail = match slots.as_slice() {
-                [] => installed::flashed_whole(l, partition),
-                [slot] => installed::flashed_one(l, partition, slot.letter()),
-                [a, b] => installed::flashed_two(l, partition, a.letter(), b.letter()),
-                other => unreachable!("a phone has two slots, and the image went to {other:?}"),
-            };
+        Outcome::Flashed { partition } => {
+            let detail = installed::flashed_whole(l, partition);
             let y = widgets::list(c, t, f, top, &[standing(l.pick(installed::FLASHED), GREEN, Icon::Install, &detail)]).bottom;
             let mut rows = vec![restart];
             let mut acts = vec![Action::RebootTo(Target::System)];
@@ -2953,17 +2678,9 @@ fn finished(
             let y = widgets::list(c, t, f, top, &[standing(done, GREEN, Icon::Install, ran)]).bottom;
             let next = widgets::list(c, t, f, y + gap, &[restart, again]);
             out.extend(hits(&next.rows, &[Action::RebootTo(Target::System), another]));
-            let y = reflashed(c, cx, next.bottom);
-            let y = if cx.state.offers_post_install_wipe() { post_install_wipe(c, cx, y, out) } else { y };
+            let y = if cx.state.offers_post_install_wipe() { post_install_wipe(c, cx, next.bottom, out) } else { next.bottom };
             let y = afterwards_of(c, cx, y, true);
             script_output(c, cx, y, rows)
-        }
-        Outcome::SystemInstalled { name } => {
-            let detail = installed::second_system(l, name);
-            let y = widgets::list(c, t, f, top, &[standing(done, GREEN, Icon::Systems, &detail)]).bottom;
-            let next = widgets::list(c, t, f, y + gap, &[Row::new(l.pick(texts::page::DUAL_BOOT)).icon(PURPLE, Icon::Systems)]);
-            out.extend(hits(&next.rows, &[Action::Open(Screen::Systems)]));
-            afterwards_of(c, cx, next.bottom, true)
         }
         Outcome::Cancelled => {
             let y = widgets::list(c, t, f, top, &[standing(l.pick(installed::CANCELLED), SLATE, Icon::Install, nothing_written)]).bottom;
@@ -2993,8 +2710,6 @@ fn finished(
             // The package is sent again, or installed or flashed again.
             let sent = matches!(source, Source::Computer | Source::Rescue);
             let warning = match (damage, sent) {
-                (Some(Damage::System), true) => l.pick(installed::damage::SYSTEM_SEND).into(),
-                (Some(Damage::System), false) => l.pick(installed::damage::SYSTEM_INSTALL).into(),
                 (Some(Damage::Partition(p)), true) => installed::damage::partition_send(l, p),
                 (Some(Damage::Partition(p)), false) => installed::damage::partition_flash(l, p),
                 (Some(Damage::Script), true) => l.pick(installed::damage::SCRIPT_SEND).into(),
@@ -3005,7 +2720,6 @@ fn finished(
             if let Some(d) = detail {
                 y = widgets::footnote(c, t, f, y, &d);
             }
-            let y = reflashed(c, cx, y);
             let y = afterwards_of(c, cx, y, false);
             script_output(c, cx, y, rows)
         }
@@ -3157,7 +2871,7 @@ pub fn backup(cx: &Ctx) -> Frame {
     let system = if !s.system_backup_available {
         l.pick(crate::texts::ext::BACKUP_SYS_AFTER_ROM)
     } else if s.raphael_retrofit { l.pick(crate::texts::ext::SUPER_BACKING_DEVS) }
-    else if s.stock_backup { "system, vendor" } else { fmt::snapshot_backup_note(l, &i.snapshot).unwrap_or(l.pick(texts::backup::SYSTEM_HOLDS)) };
+    else { "system, vendor" };
     let (data, media) = match s.data == Data::Open {
         true => (texts::backup::DATA_HOLDS, texts::backup::MEDIA_HOLDS),
         false => (texts::backup::DATA_HOLDS_LOCKED, texts::backup::MEDIA_HOLDS_LOCKED),
@@ -3317,9 +3031,6 @@ pub fn restore_backup(cx: &Ctx) -> Frame {
             ];
             if let Some(system) = &held.system {
                 facts.push((l.pick(texts::restore::SYSTEM_VERSION), system.clone()));
-            }
-            if let Some(slot) = held.slot {
-                facts.push((l.pick(texts::slot::TITLE), slot.letter().to_string()));
             }
             if let Some(dynamic) = held.raphael_layout {
                 facts.push((l.pick(crate::texts::ext::PARTITION_LAYOUT), if dynamic {
@@ -3652,18 +3363,10 @@ pub fn advanced(cx: &Ctx) -> Frame {
         rows.push(Row::new("AVB").icon(PURPLE, Icon::Shield));
         rows.push(Row::new("SELinux").icon(GREEN, Icon::Shield));
         actions.extend([Action::Open(Screen::Avb), Action::Open(Screen::Selinux)]);
-    } else if cfg!(feature = "ab") {
-        rows.push(Row::new(l.pick(texts::page::RELABEL)).icon(PURPLE, Icon::Shield));
-        actions.push(Action::Open(Screen::Relabel));
     }
     rows.push(Row::new(l.pick(texts::page::FILESYSTEMS)).icon(RED, Icon::Mount));
     rows.push(Row::new(l.pick(texts::page::LOGS)).icon(ORANGE, Icon::Log));
     actions.extend([Action::Open(Screen::Filesystems), Action::Open(Screen::Logs)]);
-    #[cfg(feature = "ab")]
-    {
-        rows.push(Row::new(l.pick(texts::page::UPDATE)).icon(GREEN, Icon::Layers).trail(Trail::Value(update_value(cx))));
-        actions.push(Action::Open(Screen::Update));
-    }
     let tools = widgets::list(&mut c, t, f, top, &rows);
     let mut out = hits(&tools.rows, &actions);
     let mut bottom = tools.bottom;
@@ -3773,6 +3476,15 @@ fn gpt_restore(cx: &Ctx) -> Frame {
         "Recover Data space after repartitioning for Mindows, HaikOS, or similar systems.",
     ));
     match &s.gpt_restore {
+        Some(Ok(info)) if info.already_stock => {
+            let message = lang.among("分区表无误", "分割區表無誤", "Partition table is correct");
+            bottom = widgets::paragraph_card(&mut canvas, t, f, bottom + t.m.card_gap, message);
+            let home = widgets::list(&mut canvas, t, f, bottom + t.m.card_gap, &[
+                Row::new(lang.pick(texts::afterwards::BACK_HOME)).trail(Trail::None),
+            ]);
+            actions.extend(hits(&home.rows, &[Action::Dismiss]));
+            bottom = home.bottom;
+        }
         Some(Ok(info)) => {
             let detected = info.detected.map_or_else(|| lang.among("未识别", "未辨識", "Unknown").into(), |size| format!("{size} GB"));
             let physical = fmt::file_size(info.bytes);
@@ -4177,139 +3889,6 @@ fn layout_progress(cx: &Ctx, work: &crate::app::PartWork) -> Frame {
     Frame::new(theme, fit(canvas, theme, bottom), actions, title, top)
 }
 
-/// The system on the phone now; the newest system the phone maker's
-/// server knows, and downloading its full package to install it; and
-/// where an update the system installed stands, merging it into the slot it
-/// went to: how far a merge under way has come, and a swipe to merge one
-/// that waits there for the system to start it.
-pub fn update(cx: &Ctx) -> Frame {
-    let (t, f, s, i, l) = (cx.t, cx.f, cx.state, cx.info, cx.state.lang);
-    let mut c = long_page(cx);
-    let top = t.m.content_top;
-    let mut out = Vec::new();
-    if let Standing::Merging(done) = s.update {
-        let share = done as f32;
-        let detail = texts::common::share_done(l, percent(share));
-        let y = widgets::progress_card(&mut c, t, f, top, l.pick(texts::snapshot::MERGING), &detail, Some(share));
-        let y = widgets::footnote(&mut c, t, f, y, l.pick(texts::update::MERGING_NOTE));
-        return Frame::new(t, fit(c, t, y), out, l.pick(texts::page::UPDATE), top);
-    }
-    let mut y = top;
-    if let Some(v) = &i.os_version {
-        y = widgets::section_first(&mut c, t, f, y, l.pick(texts::common::THIS_PHONE));
-        y = widgets::info_card(&mut c, t, f, y, &[(l.pick(texts::update::CURRENT_VERSION), v.clone())]);
-    }
-    if s.update_server {
-        let online_update = l.pick(texts::update::ONLINE);
-        y = if y == top { widgets::section_first(&mut c, t, f, y, online_update) } else { widgets::section(&mut c, t, f, y, online_update) };
-        y = online(&mut c, cx, y, &mut out);
-    }
-    let next = match &s.boot_slots {
-        Some(Ok(slots)) => Some(slots.active),
-        _ => None,
-    };
-    let (title, detail) = fmt::update(l, &s.update, next);
-    let color = match s.update {
-        Standing::None => SLATE,
-        Standing::Merged => GREEN,
-        Standing::Failed(_) | Standing::Unknown => RED,
-        _ => ORANGE,
-    };
-    let mut row = Row::new(title).icon(color, Icon::Layers).trail(Trail::None);
-    if let Some(detail) = &detail {
-        row = row.subtitle(detail);
-    }
-    let merging = l.pick(texts::update::MERGING);
-    y = if y == top { widgets::section_first(&mut c, t, f, y, merging) } else { widgets::section(&mut c, t, f, y, merging) };
-    y = widgets::list(&mut c, t, f, y, &[row]).bottom;
-    if s.update == Standing::Waiting {
-        let (label, danger) = confirm_label(Confirm::Merge, cx.state);
-        let track = widgets::confirm(&mut c, t, f, y + t.m.dp(28.0), label, danger, s.confirm);
-        out.push(Hit { rect: track, action: Action::Confirm(Confirm::Merge) });
-        y = widgets::footnote(&mut c, t, f, track.y + track.h, l.pick(texts::update::CANT_GO_BACK));
-    }
-    Frame::new(t, fit(c, t, y), out, l.pick(texts::page::UPDATE), top)
-}
-
-/// Asking the update server for the newest system, then its full package:
-/// downloading it, how far that has come, and installing it once it is
-/// whole; then what to note before installing it.
-fn online(c: &mut Canvas, cx: &Ctx, y: f32, out: &mut Vec<Hit>) -> f32 {
-    let (t, f, s, i, l) = (cx.t, cx.f, cx.state, cx.info, cx.state.lang);
-    let release = match &s.check {
-        Check::Asking => return widgets::list(c, t, f, y, &[Row::new(l.pick(texts::update::CHECKING)).trail(Trail::None)]).bottom,
-        Check::Answered(Some(r)) => r,
-        other => {
-            let mut row = Row::new(l.pick(texts::update::CHECK));
-            if !s.online() {
-                row = row.subtitle(l.pick(texts::update::WLAN_FIRST));
-            }
-            let check = widgets::list(c, t, f, y, &[row]);
-            out.extend(hits(&check.rows, &[Action::CheckUpdate]));
-            return match other {
-                Check::Failed(why) => widgets::footnote(c, t, f, check.bottom, &fmt::unanswered(l, why)),
-                Check::Answered(None) => widgets::footnote(c, t, f, check.bottom, l.pick(texts::update::NONE_KNOWN)),
-                _ => check.bottom,
-            };
-        }
-    };
-    let newer = i.os_version.as_deref() != Some(release.version.as_str());
-    let title = if newer { texts::update::new_version_named(l, &release.version) } else { l.pick(texts::update::UP_TO_DATE).to_string() };
-    let size = match release.length {
-        Some(length) => fmt::file_size(length),
-        None => fmt::package_size(&release.size),
-    };
-    let package = texts::update::full_package(l, size);
-    let mut y = widgets::list(c, t, f, y, &[Row::new(&title).icon(GREEN, Icon::Layers).subtitle(&package).trail(Trail::None)]).bottom;
-    match (&s.download, s.have) {
-        (Some(job), _) if job.outcome.is_none() => {
-            let (heading, detail, share) = match job.progress {
-                None => (l.pick(texts::installing::GETTING_READY), String::new(), None),
-                Some(p) => downloaded(l, p, job.rate),
-            };
-            y = widgets::progress_card(c, t, f, y + t.m.card_gap, heading, &detail, share);
-            let label = l.pick(if job.stopping { texts::update::PAUSING } else { texts::update::PAUSE });
-            let stop = widgets::list(c, t, f, y + t.m.card_gap, &[Row::new(label).trail(Trail::None)]);
-            if !job.stopping {
-                out.extend(hits(&stop.rows, &[Action::StopDownload]));
-            }
-            y = stop.bottom;
-        }
-        (_, Have::Whole(_)) => {
-            let row = Row::new(l.pick(texts::page::INSTALL)).subtitle(l.pick(texts::update::DOWNLOADED_TO_STORAGE));
-            let install = widgets::list(c, t, f, y + t.m.card_gap, &[row]);
-            out.extend(hits(&install.rows, &[Action::InstallDownloaded]));
-            y = install.bottom;
-        }
-        (job, have) => {
-            match job.as_ref().and_then(|j| j.outcome.as_ref()) {
-                Some(DownloadEnd::Failed(why)) => y = widgets::footnote(c, t, f, y, &fmt::download_failure(l, why)),
-                Some(DownloadEnd::Stopped) => y = widgets::footnote(c, t, f, y, l.pick(texts::update::PAUSED)),
-                _ => {}
-            }
-            let title = l.pick(if matches!(have, Have::Part(_)) { texts::update::RESUME } else { texts::update::DOWNLOAD });
-            let had = match have {
-                Have::Part(done) => Some(texts::update::downloaded(l, fmt::file_size(done))),
-                _ => None,
-            };
-            let sub = if !s.data.storage_open() {
-                Some(l.pick(texts::decrypt::NEEDED))
-            } else if !s.online() {
-                Some(l.pick(texts::update::WLAN_FIRST))
-            } else {
-                had.as_deref()
-            };
-            let row = Row::new(title);
-            let download = widgets::list(c, t, f, y + t.m.card_gap, &[sub.map_or(row, |sub| row.subtitle(sub))]);
-            out.extend(hits(&download.rows, &[Action::Download]));
-            y = download.bottom;
-        }
-    }
-    let saved = texts::update::saved_in(l, DOWNLOADS);
-    let points = [l.pick(texts::update::KEEPS_DATA), saved.as_str(), l.pick(texts::update::RESUMABLE), l.pick(texts::update::OPTIMIZES)];
-    widgets::notes(c, t, f, y + t.m.card_gap, l.pick(texts::common::NOTES), &points)
-}
-
 /// What a progress card says of a download, and the share of it done:
 /// what an earlier download left being checked, or the rest coming at
 /// `rate` bytes a second.
@@ -4335,14 +3914,10 @@ pub fn skyward_update(cx: &Ctx) -> Frame {
     let y = widgets::info_card(&mut c, t, f, y, &[(l.pick(texts::update::CURRENT_VERSION), VERSION.to_string())]);
     let y = widgets::section(&mut c, t, f, y, l.pick(texts::update::ONLINE));
     let y = skyward_online(&mut c, cx, y, &mut out);
-    let destination = if cx.state.raphael_retrofit || cx.state.raphael_layout.is_some() {
-        match l {
-            Lang::Hans => "更新将写入本机的 Recovery 分区。",
-            Lang::Hant => "更新將寫入本機的 Recovery 分割區。",
-            _ => "The update is written to this phone's recovery partition.",
-        }
-    } else {
-        l.pick(texts::skyward_update::BOTH_SLOTS)
+    let destination = match l {
+        Lang::Hans => "更新将写入本机的 Recovery 分区。",
+        Lang::Hant => "更新將寫入本機的 Recovery 分割區。",
+        _ => "The update is written to this phone's recovery partition.",
     };
     let points = [l.pick(texts::skyward_update::FROM_GITHUB), destination, l.pick(texts::skyward_update::REBOOT_TO_USE)];
     let y = widgets::notes(&mut c, t, f, y + t.m.card_gap, l.pick(texts::common::NOTES), &points);
@@ -4417,16 +3992,11 @@ fn skyward_online(c: &mut Canvas, cx: &Ctx, y: f32, out: &mut Vec<Hit>) -> f32 {
             }
             stop.bottom
         }
-        Some(SkywardJob { outcome: Some(SkywardEnd::Updated(slots)), .. }) => {
-            let detail = match slots.as_slice() {
-                [] => match l {
-                    Lang::Hans => format!("已将 {version} 写入 Recovery 分区并校验。"),
-                    Lang::Hant => format!("已將 {version} 寫入 Recovery 分割區並驗證。"),
-                    _ => format!("Wrote and verified {version} in the recovery partition."),
-                },
-                [slot] => texts::skyward_update::in_one(l, version, slot.letter()),
-                [a, b] => texts::skyward_update::in_two(l, version, a.letter(), b.letter()),
-                other => unreachable!("a phone has two slots, and Skyward went into {other:?}"),
+        Some(SkywardJob { outcome: Some(SkywardEnd::Updated), .. }) => {
+            let detail = match l {
+                Lang::Hans => format!("已将 {version} 写入 Recovery 分区并校验。"),
+                Lang::Hant => format!("已將 {version} 寫入 Recovery 分割區並驗證。"),
+                _ => format!("Wrote and verified {version} in the recovery partition."),
             };
             let y = widgets::list(c, t, f, y + gap, &[standing(l.pick(texts::skyward_update::SUCCEEDED), GREEN, Icon::Install, &detail)]).bottom;
             let restart = widgets::list(c, t, f, y + gap, &[Row::new(l.pick(texts::installed::REBOOT_TO_RECOVERY)).icon(ORANGE, Icon::Power)]);
@@ -4442,21 +4012,16 @@ fn skyward_online(c: &mut Canvas, cx: &Ctx, y: f32, out: &mut Vec<Hit>) -> f32 {
                     y = widgets::footnote(c, t, f, y, l.pick(texts::skyward_update::NOT_WRITTEN));
                     y = widgets::footnote(c, t, f, y, why);
                 }
-                Some(SkywardEnd::WriteFailed(slots, why)) => {
-                    let warning = match slots.as_slice() {
-                        [] => match l {
-                            Lang::Hans => "Recovery 分区写入未完成。",
-                            Lang::Hant => "Recovery 分割區寫入未完成。",
-                            _ => "Writing the recovery partition did not finish.",
-                        }.to_string(),
-                        [slot] => texts::skyward_update::partly_one(l, slot.letter()),
-                        [a, b] => texts::skyward_update::partly_two(l, a.letter(), b.letter()),
-                        other => unreachable!("a phone has two slots, and Skyward was written to {other:?}"),
+                Some(SkywardEnd::WriteFailed(why)) => {
+                    let warning = match l {
+                        Lang::Hans => "Recovery 分区写入未完成。",
+                        Lang::Hant => "Recovery 分割區寫入未完成。",
+                        _ => "Writing the recovery partition did not finish.",
                     };
-                    y = widgets::footnote(c, t, f, y, &warning);
+                    y = widgets::footnote(c, t, f, y, warning);
                     y = widgets::footnote(c, t, f, y, why);
                 }
-                Some(SkywardEnd::Updated(_)) => unreachable!("an update that went in shows how it did"),
+                Some(SkywardEnd::Updated) => unreachable!("an update that went in shows how it did"),
                 None => {}
             }
             let mut row = Row::new(l.pick(texts::skyward_update::DOWNLOAD_AND_UPDATE));
@@ -5329,181 +4894,6 @@ pub fn font_license(cx: &Ctx) -> Frame {
     Frame::new(t, fit(c, t, bottom), Vec::new(), l.pick(texts::page::FONTS), top)
 }
 
-/// Which slot the phone starts from next, as the boot control holds it,
-/// and what it holds of each; picking the other and swiping switches.
-/// While an update is in flight the slot stays as the update set it.
-pub fn slot(cx: &Ctx) -> Frame {
-    let (t, f, s, i, l) = (cx.t, cx.f, cx.state, cx.info, cx.state.lang);
-    let mut c = page(cx);
-    let mut out = Vec::new();
-    let top = t.m.content_top;
-    let title = l.pick(texts::slot::BOOT_SLOT);
-    let Some(current) = i.slot else {
-        widgets::list(&mut c, t, f, top, &[Row::new(l.pick(texts::slot::NO_SLOTS)).trail(Trail::None)]);
-        return Frame::new(t, c, out, title, top);
-    };
-    let slots = match &s.boot_slots {
-        Some(Ok(slots)) => *slots,
-        Some(Err(why)) => {
-            let list = widgets::list(&mut c, t, f, top, &[Row::new(l.pick(texts::slot::UNREADABLE)).trail(Trail::None)]);
-            widgets::footnote(&mut c, t, f, list.bottom, why);
-            return Frame::new(t, c, out, title, top);
-        }
-        None => return Frame::new(t, c, out, title, top),
-    };
-    let chosen = s.next_slot.unwrap_or(slots.active);
-    let y = widgets::section_first(&mut c, t, f, top, l.pick(texts::reboot::NEXT_BOOT));
-    let titles = [Slot::A, Slot::B].map(|slot| texts::slot::named(l, slot.letter()));
-    let subs = [Slot::A, Slot::B].map(|slot| {
-        let k = slot.number() as usize;
-        l.pick(match (slot == current, slots.bootable[k], slots.successful[k]) {
-            (true, false, _) => texts::slot::RUNNING_UNBOOTABLE,
-            (true, true, false) => texts::slot::RUNNING_UNSTARTED,
-            (true, true, true) => texts::slot::RUNNING,
-            (false, false, _) => texts::slot::OTHER_UNBOOTABLE,
-            (false, true, false) => texts::slot::OTHER_UNSTARTED,
-            (false, true, true) => texts::slot::OTHER,
-        })
-    });
-    let rows: Vec<Row> =
-        [Slot::A, Slot::B].iter().enumerate().map(|(k, &slot)| Row::new(&titles[k]).subtitle(subs[k]).trail(Trail::Check(slot == chosen))).collect();
-    let list = widgets::list(&mut c, t, f, y, &rows);
-    out.extend(hits(&list.rows, &[Slot::A, Slot::B].map(Action::PickSlot)));
-    if let Some(note) = fmt::snapshot_slot_note(l, &i.snapshot) {
-        widgets::footnote(&mut c, t, f, list.bottom, note);
-        return Frame::new(t, c, out, title, top);
-    }
-    let y = widgets::footnote(&mut c, t, f, list.bottom, l.pick(texts::slot::SWITCH_NOTE));
-    let (label, danger) = confirm_label(Confirm::Slot, cx.state);
-    let track = widgets::confirm(&mut c, t, f, y + t.m.dp(24.0), label, danger, s.confirm);
-    out.push(Hit { rect: track, action: Action::Confirm(Confirm::Slot) });
-    Frame::new(t, c, out, title, top)
-}
-
-/// The two systems as big cards one over the other, laid out as the boot
-/// slot page lays out its slots: the main system, in the phone's own
-/// partitions, and the second, whose files lie in the data partition, or
-/// the place to install one, the one that starts next checked. Picking the
-/// other and swiping writes its boot images into the slot that starts
-/// next, and restarts into it. Under them, the second system, and removing
-/// it.
-pub fn systems(cx: &Ctx) -> Frame {
-    let (t, f, s, i, l) = (cx.t, cx.f, cx.state, cx.info, cx.state.lang);
-    let mut c = long_page(cx);
-    let mut out = Vec::new();
-    let top = t.m.content_top;
-    let title = l.pick(texts::page::DUAL_BOOT);
-    // While the boot partitions are written, or the second system removed,
-    // the page only says so: of a switch the system asked for, perhaps
-    // before the systems are read.
-    if let Some(work) = s.systems_work {
-        let (heading, detail) = match work {
-            SystemsWork::Switching(to) => {
-                let name = match (&s.systems, to) {
-                    (Some(Ok(systems)), Who::Installed) => Some(systems.installed.name.as_str()),
-                    (Some(Ok(systems)), Who::Other) => systems.other.as_ref().map(|o| o.name.as_str()),
-                    _ => None,
-                };
-                let heading = match name {
-                    Some(name) => texts::systems::switching_to(l, name),
-                    None => l.pick(texts::systems::SWITCHING).to_string(),
-                };
-                (heading, l.pick(texts::systems::WRITING_BOOT_IMAGES))
-            }
-            SystemsWork::Removing => (l.pick(texts::systems::REMOVING).to_string(), l.pick(texts::systems::GIVING_ROOM_BACK)),
-        };
-        let y = widgets::progress_card(&mut c, t, f, top, &heading, detail, None);
-        let y = widgets::footnote(&mut c, t, f, y, l.pick(texts::systems::KEEP_POWER));
-        return Frame::new(t, fit(c, t, y), out, title, top);
-    }
-    let systems = match &s.systems {
-        Some(Ok(systems)) => systems,
-        Some(Err(why)) => {
-            let list = widgets::list(&mut c, t, f, top, &[Row::new(l.pick(texts::systems::UNREADABLE)).trail(Trail::None)]);
-            let y = widgets::footnote(&mut c, t, f, list.bottom, why);
-            return Frame::new(t, fit(c, t, y), out, title, top);
-        }
-        None => return Frame::new(t, fit(c, t, top), out, title, top),
-    };
-    let starts = starting(systems);
-    let chosen = s.system_pick.unwrap_or(starts);
-    let second_role = l.pick(texts::systems::SECOND);
-    // Boot partitions that hold a second system's image nothing is kept of
-    // start neither system the page knows.
-    let main = SystemCard {
-        role: l.pick(texts::systems::MAIN),
-        name: &systems.installed.name,
-        detail: systems.installed.version.as_deref().unwrap_or_default(),
-        mark: SystemMark::Check(chosen == Who::Installed && systems.held != Held::Unrecorded),
-    };
-    let second = match &systems.other {
-        Some(other) => SystemCard { role: second_role, name: &other.name, detail: &other.version, mark: SystemMark::Check(chosen == Who::Other) },
-        None => SystemCard {
-            role: second_role,
-            name: l.pick(texts::systems::INSTALL),
-            detail: l.pick(texts::systems::CHOOSE_PACKAGE),
-            mark: SystemMark::Opens,
-        },
-    };
-    let y = widgets::section_first(&mut c, t, f, top, l.pick(texts::reboot::NEXT_BOOT));
-    let shown = widgets::system_cards(&mut c, t, f, y, &[main, second]);
-    let second_opens = match systems.other {
-        Some(_) => Action::PickSystem(Who::Other),
-        None => Action::Open(Screen::Install),
-    };
-    out.extend(hits(&shown.rows, &[Action::PickSystem(Who::Installed), second_opens]));
-    let mut y = shown.bottom + t.m.dp(12.0);
-    if let Some(why) = &s.system_notice {
-        y = widgets::info_card(&mut c, t, f, y, &[(l.pick(texts::systems::SECOND_FAILED), why.clone())]);
-    }
-    if chosen != starts {
-        match (chosen, fmt::snapshot_system_note(l, &i.snapshot)) {
-            (Who::Other, Some(note)) => y = widgets::footnote(&mut c, t, f, y, note),
-            _ => {
-                let (label, danger) = confirm_label(Confirm::SwitchSystem, s);
-                let track = widgets::confirm(&mut c, t, f, y + t.m.dp(12.0), label, danger, s.confirm);
-                out.push(Hit { rect: track, action: Action::Confirm(Confirm::SwitchSystem) });
-                y = track.y + track.h;
-            }
-        }
-    }
-    y = widgets::footnote(&mut c, t, f, y, l.pick(texts::systems::WHAT));
-    match systems.held {
-        Held::Recorded => {}
-        Held::Rewritten => y = widgets::footnote(&mut c, t, f, y, l.pick(texts::systems::REWRITTEN)),
-        Held::Unrecorded => y = widgets::footnote(&mut c, t, f, y, l.pick(texts::systems::UNRECORDED)),
-    }
-    if systems.other.is_some() && systems.changed {
-        y = widgets::footnote(&mut c, t, f, y, l.pick(texts::systems::CHANGED));
-    }
-    if let Some(other) = &systems.other {
-        y = widgets::section(&mut c, t, f, y, second_role);
-        let size = fmt::bytes(other.size);
-        let facts = widgets::list(&mut c, t, f, y, &[Row::new(l.pick(texts::systems::SPACE_USED)).trail(Trail::Text(&size))]);
-        let mounted = matches!(s.data, Data::Open | Data::Locked { .. });
-        let remove = Row::new(l.pick(texts::systems::REMOVE)).tint(t.pal.danger);
-        let (remove, act) = match mounted {
-            true => (remove.trail(Trail::None), Action::AskDelete),
-            false => (remove.subtitle(l.pick(texts::decrypt::NEEDED)), Action::Open(Screen::Decrypt)),
-        };
-        let removing = widgets::list(&mut c, t, f, facts.bottom + t.m.card_gap, &[remove]);
-        out.extend(hits(&removing.rows, &[act]));
-        y = removing.bottom;
-        if s.asking_delete && mounted {
-            let ask = l.pick(match starts {
-                Who::Other => texts::systems::ASK_REMOVE_RUNNING,
-                Who::Installed => texts::systems::ASK_REMOVE,
-            });
-            let y2 = widgets::footnote(&mut c, t, f, y, ask);
-            let (label, danger) = confirm_label(Confirm::RemoveSystem, s);
-            let track = widgets::confirm(&mut c, t, f, y2 + t.m.dp(24.0), label, danger, s.confirm);
-            out.push(Hit { rect: track, action: Action::Confirm(Confirm::RemoveSystem) });
-            y = track.y + track.h;
-        }
-    }
-    Frame::new(t, fit(c, t, y), out, title, top)
-}
-
 /// The phone's own fastbootd serving the computer: whether it runs, how far
 /// the computer has the port, and where to go from here, chosen with the
 /// keys and lit where they are.
@@ -5517,15 +4907,11 @@ pub fn fastboot(cx: &Ctx) -> Frame {
         UsbLink::Connecting => texts::fastboot::CONNECTING,
         UsbLink::Unplugged => texts::fastboot::NO_COMPUTER,
     });
-    let slot = i.slot.map(|s| s.letter());
-    let mut facts = vec![
+    let facts = vec![
         Row::new("fastbootd").trail(Trail::Text(running)),
         Row::new("USB").trail(Trail::Text(link)),
         Row::new(l.pick(texts::specs::CODENAME)).trail(Trail::Text(&i.codename)),
     ];
-    if let Some(letter) = slot {
-        facts.push(Row::new(l.pick(texts::slot::CURRENT)).trail(Trail::Text(letter)));
-    }
     let y = widgets::section_first(&mut c, t, f, top, l.pick(texts::fastboot::STATUS));
     let state = widgets::list(&mut c, t, f, y, &facts);
     let y = widgets::footnote(&mut c, t, f, state.bottom, l.pick(texts::fastboot::NOTE));
@@ -5681,13 +5067,13 @@ mod tests {
     #[test]
     fn the_mount_note_does_not_tell_standard_raphael_it_has_super() {
         let mut state = State { lang: Lang::En, raphael_layout: Some(false), ..State::default() };
-        let standard = mount_description(&state, None);
+        let standard = mount_description(&state);
         assert!(standard.contains("Static layout"));
         assert!(standard.contains("physical partitions"));
         assert!(!standard.contains("super"));
         state.raphael_layout = Some(true);
         state.raphael_retrofit = true;
-        assert!(mount_description(&state, None).contains("Logical partitions"));
+        assert!(mount_description(&state).contains("Logical partitions"));
     }
 
     #[test]
@@ -5703,7 +5089,7 @@ mod tests {
         assert_eq!(install_description(&state), Lang::En.pick(texts::install::WHAT_RAPHAEL_RETROFIT));
         state.raphael_layout = None;
         state.raphael_retrofit = false;
-        assert_eq!(install_description(&state), Lang::En.pick(texts::install::WHAT));
+        assert_eq!(install_description(&state), standard);
     }
 
     fn job(restore: bool, checks: bool) -> BackupJob {
@@ -5722,9 +5108,6 @@ mod tests {
         assert_eq!(script_stage(l, None, &[]), ("正在运行安装脚本", None));
         assert_eq!(script_stage(Lang::En, None, &[]), ("Running the install script", None));
         assert_eq!(script_stage(l, Some(&Stage::Script { thousandths: 250 }), &said), ("- Flashing boot", Some(0.25)), "past a blank line");
-        assert_eq!(script_stage(l, Some(&Stage::Reflashing { done: 1, total: 4 }), &said), ("正在重新刷入 Skyward", Some(0.25)));
-        assert_eq!(update_stage(Lang::En, Some(&Stage::Reflashing { done: 3, total: 4 })), ("Flashing Skyward again".to_string(), Some(0.75)));
-        assert_eq!(update_stage(Lang::Hant, Some(&Stage::Writing { done: 1, total: 4 })).0, "第 1 步，共 3 步：寫入新系統 25%");
     }
 
     #[test]

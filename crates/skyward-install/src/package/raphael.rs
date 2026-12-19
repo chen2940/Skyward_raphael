@@ -377,7 +377,7 @@ mod tests {
         let root = std::env::var_os("SKYWARD_RAPHAEL_ROM_DIR").context("set SKYWARD_RAPHAEL_ROM_DIR")?;
         let path = PathBuf::from(root).join("miui_RAPHAELS_V10.4.1.0.PFKCNXM_ff9fc7e2a8_9.0.zip");
         let open = || File::open(&path).map(BufReader::new);
-        assert!(matches!(super::super::identify_for(open()?, false)?, super::super::Package::Script));
+        assert!(matches!(super::super::identify(open()?)?, super::super::Package::Script));
         let (dynamic, script) = super::super::raphael_script(open()?)?;
         assert!(!dynamic);
         script.check_profile(false, true)?;
@@ -563,9 +563,7 @@ mod tests {
         let root = PathBuf::from(std::env::var_os("SKYWARD_RAPHAEL_ROM_DIR").expect("set SKYWARD_RAPHAEL_ROM_DIR"));
         let inspect = |name: &str| {
             let open = || BufReader::new(File::open(root.join(name)).unwrap());
-            for retrofit in [false, true] {
-                assert_eq!(super::super::identify_for(open(), retrofit).unwrap(), super::super::Package::Script, "{name}");
-            }
+            assert_eq!(super::super::identify(open()).unwrap(), super::super::Package::Script, "{name}");
             super::super::retrofit_script(open())
         };
         for name in ["Raphael_MIUI14_3.8_by_KameYuki.zip", "Raphael_HyperOS2_R8.7_KameYuki.zip", "Raphael_HyperOS4.0.0.16_V2.5_KameYuki.zip", "Raphael_ColorOS16.0.7.200.PLZ110_dynamic_Test16.zip"] {

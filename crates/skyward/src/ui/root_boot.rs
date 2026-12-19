@@ -247,7 +247,7 @@ impl Pages<'_> {
             require_storage_open: true,
             require_rom_ready: false,
             protect_old_userdata: false,
-            min_battery_40: true,
+            min_battery_40: false,
             mtp: MtpRelease::Stop,
         }, now)? {
             anyhow::bail!("{reason}");
@@ -256,7 +256,8 @@ impl Pages<'_> {
         let root = in_place(Place::Storage, skyward_ui::app::BOOT_TARGET_FOLDER);
         let profile = self.app.state.boot_catalog.profiles.iter().find(|p| p.name == target)
             .context("boot profile no longer listed")?.clone();
-        let worker = partwork::Worker::start(partwork::Task::BootSwitch { current: Box::new(self.cfg.clone()), root, target: profile })?;
+        let allow_write = self.app.state.boot_catalog.current.as_deref() != Some(target.as_str());
+        let worker = partwork::Worker::start(partwork::Task::BootSwitch { current: Box::new(self.cfg.clone()), root, target: profile, allow_write })?;
         self.app.part_work_started(PartKind::BootSwitch(target), false);
         self.part_worker = Some(worker);
         self.layout_restart_required = true;

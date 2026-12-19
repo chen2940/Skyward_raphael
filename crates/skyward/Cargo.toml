@@ -7,10 +7,6 @@ license.workspace = true
 [lints]
 workspace = true
 
-[features]
-default = ["ab"]
-ab = ["skyward-install/ab", "skyward-ui/ab", "skyward-info/ab", "skyward-vab/runtime", "dep:skyward-systems", "dep:skyward-programs", "dep:skyward-omapi", "dep:procfs"]
-
 [[bin]]
 name = "skyward"
 path = "src/main.rs"
@@ -20,10 +16,9 @@ anyhow = { workspace = true }
 clap = { version = "4.5.51", features = ["derive"] }
 skyward-config = { path = "../skyward-config" }
 skyward-block = { path = "../skyward-block" }
-skyward-vab = { path = "../skyward-vab", default-features = false }
 skyward-modules = { path = "../skyward-modules" }
-skyward-info = { path = "../skyward-info", default-features = false }
-skyward-install = { path = "../skyward-install", default-features = false }
+skyward-info = { path = "../skyward-info" }
+skyward-install = { path = "../skyward-install" }
 skyward-sys = { path = "../skyward-sys" }
 skyward-lp = { path = "../skyward-lp" }
 crc32fast = "1.5.0"
@@ -43,7 +38,7 @@ rusqlite = { version = "0.40.2", features = ["bundled"] }
 serde.workspace = true
 skyward-backup = { path = "../skyward-backup" }
 skyward-crypto = { path = "../skyward-crypto" }
-skyward-ui = { path = "../skyward-ui", default-features = false }
+skyward-ui = { path = "../skyward-ui" }
 hex = { workspace = true }
 libc = { workspace = true }
 sha2 = "0.10.9"
@@ -64,13 +59,9 @@ skyward-crypto = { path = "../skyward-crypto" }
 skyward-files = { path = "../skyward-files" }
 zip = { version = "9.1.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 libc = { workspace = true }
-procfs = { version = "0.18.0", default-features = false, optional = true }
 sha2 = "0.10.9"
-skyward-ui = { path = "../skyward-ui", default-features = false }
+skyward-ui = { path = "../skyward-ui" }
 skyward-mtp = { path = "../skyward-mtp" }
-skyward-omapi = { path = "../skyward-omapi", optional = true }
-skyward-programs = { path = "../skyward-programs", optional = true }
-skyward-systems = { path = "../skyward-systems", optional = true }
 skyward-net = { path = "../skyward-net" }
 tempfile = "3.27.0"
 ureq = { version = "=3.5.0", default-features = false }
