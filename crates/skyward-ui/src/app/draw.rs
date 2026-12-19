@@ -699,6 +699,10 @@ impl App {
         let level = view.title;
         let blur = if frame.hero.is_some() { 0.0 } else { (1.0 - level) * m.dp(TITLE_BLUR_DP) };
         draw_faded(out, small, 0.0, 0.0, t.pal.text, level, blur);
+        if let Some(popup) = &frame.popup {
+            out.lay(&popup.canvas, popup.x, popup.y, 1.0);
+            shine(out, Group::Fixed);
+        }
     }
 
     /// Where a page sliding in over the page left, or the page left

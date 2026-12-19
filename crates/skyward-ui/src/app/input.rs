@@ -107,7 +107,10 @@ impl App {
                 let on_dock = dock.filter(|&(_, top)| y >= top);
                 let button = self.frame.as_ref().and_then(|fr| fr.button).map(|(_, a)| (a, widgets::button_rect(&t)));
                 let timer = self.can_open_clock().then(|| self.clock_badges(&t).find(|(_, rect)| rect.contains(x, y))).flatten();
-                let hit = if let Some((tab, rect)) = timer {
+                let hit = if let Some(popup) = self.frame.as_ref().and_then(|frame| frame.popup.as_ref()) {
+                    Some(popup.hits.iter().find(|hit| hit.rect.contains(x, y))
+                        .map_or((popup.dismiss, back), |hit| (hit.action, hit.rect)))
+                } else if let Some((tab, rect)) = timer {
                     Some((Action::Clock(ClockAction::Open(tab)), rect))
                 } else if self.frame.as_ref().is_some_and(|fr| fr.back) && back.contains(x, y) {
                     Some((Action::Back, back))
@@ -176,6 +179,7 @@ impl App {
                             self.dirty = true;
                             Drag::Edge { start: x0, from_left, armed: false, x, cy: y0 - m.dp(CUE_LIFT_DP) }
                         }
+                        _ if dy.abs() > slop && self.state.auto_patch_menu => Drag::Idle,
                         _ if dy.abs() > slop => {
                             let history = self.frame.as_ref().and_then(|fr| fr.scrollback).filter(|(r, _)| r.contains(x0, y0 + scroll));
                             if let Some((_, pitch)) = history {
@@ -315,6 +319,9 @@ impl App {
         // the page, shows held down while the finger rests on it.
         let held = match self.drag {
             Drag::Press { action: Some(a @ (Action::Type(_) | Action::PickSecurity(_))), .. } => Some(a),
+            Drag::Press { action: Some(action), .. }
+                if self.frame.as_ref().and_then(|frame| frame.popup.as_ref())
+                    .is_some_and(|popup| popup.hits.iter().any(|hit| hit.action == action)) => Some(action),
             _ => None,
         };
         if held != self.state.held {

@@ -14,6 +14,7 @@ impl App {
     }
 
     pub(super) fn push(&mut self, screen: Screen) {
+        self.state.auto_patch_menu = false;
         self.stack.push((screen, 0.0, Focus::Unset));
         self.settle_page();
         self.refresh();
@@ -91,6 +92,9 @@ impl App {
     /// and in a place, until it reaches the place's top.
     pub(super) fn back(&mut self, now: u64) -> Vec<Effect> {
         let (l, mut fx) = (self.state.lang, Vec::new());
+        if self.screen() == Screen::Install && self.state.auto_patch_menu {
+            return self.act(Action::CloseAutoPatchMenu, now);
+        }
         if self.stack.len() <= 1 {
             return fx;
         }

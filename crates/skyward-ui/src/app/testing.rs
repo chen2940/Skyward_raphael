@@ -42,6 +42,11 @@ pub(super) fn info() -> DeviceInfo {
 pub(super) fn spot(app: &mut App, f: &Fonts, i: &DeviceInfo, action: Action) -> (f32, f32) {
     let (t, scroll) = (app.theme(), app.top().1);
     let fr = app.frame(f, i);
+    if let Some(popup) = &fr.popup
+        && let Some(hit) = popup.hits.iter().find(|hit| hit.action == action)
+    {
+        return hit.rect.centre();
+    }
     if let Some(h) = fr.hits.iter().find(|h| h.action == action) {
         let (x, y) = h.rect.centre();
         return (x, y - scroll);

@@ -1122,6 +1122,7 @@ pub enum Glyph {
     /// A circular arrow: read the page's data again.
     Refresh,
     Close,
+    More,
 }
 
 /// The centre and radius of the round button at the right end of the bar,
@@ -1156,6 +1157,11 @@ fn glyph_at(c: &mut Canvas, t: &Theme, glyph: Glyph, dx: f32, dy: f32, color: Rg
     let at = |x: f32, y: f32| (cx + m.dp(x), cy + m.dp(y));
     let mut stroke = |(x0, y0): (f32, f32), (x1, y1): (f32, f32)| c.line(x0, y0, x1, y1, sw, color);
     match glyph {
+        Glyph::More => {
+            for offset in [-7.0, 0.0, 7.0] {
+                c.fill_circle(cx, cy + m.dp(offset), m.dp(1.7), color);
+            }
+        }
         Glyph::Terminal => {
             stroke(at(-8.0, -6.0), at(-2.0, 0.0));
             stroke(at(-2.0, 0.0), at(-8.0, 6.0));
@@ -1866,7 +1872,7 @@ pub fn choices(c: &mut Canvas, t: &Theme, f: &Fonts, row: Rect, names: &[&str], 
 }
 
 /// The tick beside the choice taken, its ink centred on (`cx`, `cy`).
-fn tick(c: &mut Canvas, t: &Theme, cx: f32, cy: f32, color: Rgba) {
+pub(crate) fn tick(c: &mut Canvas, t: &Theme, cx: f32, cy: f32, color: Rgba) {
     let m = &t.m;
     let at = |dx: f32, dy: f32| (cx + m.dp(dx), cy + m.dp(dy));
     let (a, b, z) = (at(-5.0, 0.0), at(-1.17, 4.1), at(5.27, -3.83));

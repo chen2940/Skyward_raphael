@@ -5,8 +5,8 @@ use crate::app::{
     ADDABLE, BACKUP_PARTS, DATA_PART, DATA_PARTITION, EFS_PART, FASTBOOT_CHOICES, MEDIA_PART, SCREEN_OFF, SYSTEM_PART, TARGETS, TIME_ZONES, UTC, WIPES, installs, listed,
 };
 use crate::canvas::Canvas;
-use crate::app::{ArchiveAction, GPT_CAPACITIES, LineTarget, SystemKernel};
-use crate::color::Rgba;
+use crate::app::{ArchiveAction, GPT_CAPACITIES, LineTarget, Popup, SystemKernel};
+use crate::color::{over, Rgba};
 use crate::editor;
 use crate::files;
 use crate::fmt::{self, Verb};
@@ -2261,8 +2261,6 @@ fn partition_layout(cx: &Ctx) -> Frame {
     Frame::new(theme, fit(canvas, theme, bottom), actions, title, top)
 }
 
-/// Installing, opened from the home page: the system on the phone now, and
-/// where a package can come from.
 fn auto_patch_rows(c: &mut Canvas, cx: &Ctx, y: f32, out: &mut Vec<Hit>) -> f32 {
     let (s, l) = (cx.state, cx.state.lang);
     let y = widgets::section(c, cx.t, cx.f, y, l.pick(crate::texts::ext::PATCH_AFTER_INSTALL));
@@ -2277,6 +2275,22 @@ fn auto_patch_rows(c: &mut Canvas, cx: &Ctx, y: f32, out: &mut Vec<Hit>) -> f32 
     list.bottom
 }
 
+fn auto_patch_menu(cx: &Ctx) -> Popup {
+    let lang = cx.state.lang;
+    let selected = cx.state.root.patch_after_install;
+    let unavailable = format!("KernelSU · {}", lang.pick(crate::texts::ext::UNAVAILABLE));
+    let options = [
+        (lang.pick(crate::texts::ext::OFF), Some(Action::AutoPatchMagisk(false)), !selected),
+        ("Magisk", Some(Action::AutoPatchMagisk(true)), selected),
+        (unavailable.as_str(), None, false),
+    ];
+    options_menu(
+        cx, &[&options], Some(lang.pick(crate::texts::ext::PATCH_AFTER_INSTALL)), Action::CloseAutoPatchMenu,
+    )
+}
+
+/// Installing, opened from the home page: the system on the phone now, and
+/// where a package can come from.
 pub fn install(cx: &Ctx) -> Frame {
     let (t, f, i, l) = (cx.t, cx.f, cx.info, cx.state.lang);
     let mut c = long_page(cx);
@@ -2320,13 +2334,15 @@ pub fn install(cx: &Ctx) -> Frame {
     rows.push(Row::new(install_title(l, Source::Computer)).icon(GREEN, Icon::Usb).subtitle(sideload));
     let methods = widgets::list(&mut c, t, f, y, &rows);
     let from_usb = Action::Open(Screen::Choose(Place::UsbDrive));
-    let mut out = hits(&methods.rows[methods.rows.len() - 3..], &[from_storage, from_usb, Action::Sideload]);
+    let out = hits(&methods.rows[methods.rows.len() - 3..], &[from_storage, from_usb, Action::Sideload]);
     // A phone that can hold a second system installs one from here too.
-    let mut y = widgets::footnote(&mut c, t, f, methods.bottom, install_description(cx.state));
-    if cx.state.raphael_boot_switch {
-        y = auto_patch_rows(&mut c, cx, y, &mut out);
+    let y = widgets::footnote(&mut c, t, f, methods.bottom, install_description(cx.state));
+    let can_patch = cx.state.can_select_auto_patch();
+    Frame {
+        button: can_patch.then_some((widgets::Glyph::More, Action::AutoPatchMenu)),
+        popup: (can_patch && cx.state.auto_patch_menu).then(|| auto_patch_menu(cx)),
+        ..Frame::new(t, fit(c, t, y), out, l.pick(texts::page::INSTALL), top)
     }
-    Frame::new(t, fit(c, t, y), out, l.pick(texts::page::INSTALL), top)
 }
 
 /// How installing from `source` is named: on the install page, and as the
@@ -4394,6 +4410,76 @@ pub fn files(cx: &Ctx) -> Frame {
         _ => None,
     };
     Frame { dock, button, ..listing(cx, &s.files, root, path, absent, l.pick(texts::files::NONE), Action::OpenEntry, l.pick(texts::page::FILES)) }
+}
+
+type MenuItem<'a> = (&'a str, Option<Action>, bool);
+
+fn options_menu(cx: &Ctx, groups: &[&[MenuItem<'_>]], title: Option<&str>, dismiss: Action) -> Popup {
+    let (theme, fonts, state) = (cx.t, cx.f, cx.state);
+    let (metrics, palette) = (&theme.m, &theme.pal);
+    let button = widgets::button_rect(theme);
+    let right = button.x - metrics.dp(4.0);
+    let width = metrics.dp(if title.is_some() { 240.0 } else { 200.0 }).min(right - metrics.margin);
+    let pad = metrics.dp(8.0);
+    let gap = metrics.dp(16.0);
+    let radius = metrics.dp(24.0);
+    let title_height = if title.is_some() { metrics.dp(32.0) } else { 0.0 };
+    let row_count = groups.iter().map(|group| group.len()).sum::<usize>();
+    let spacing = pad * 2.0 + title_height + gap * (groups.len() - 1) as f32;
+    let row_height = metrics.dp(44.0).min((metrics.h as f32 - button.y - pad - spacing) / row_count as f32);
+    let height = spacing + row_height * row_count as f32;
+    let shadow = metrics.dp(30.0).ceil();
+    let inset = metrics.dp(20.0);
+    let x = (right - width - shadow).round() as i32;
+    let y = (button.y - shadow).round() as i32;
+    let mut canvas = Canvas::new((width + 2.0 * shadow).ceil() as u32, (height + 2.0 * shadow).ceil() as u32);
+    canvas.shadow_round_rect(shadow, shadow, width, height, radius, metrics.dp(8.0), palette.shadow);
+
+    let mut hits = Vec::with_capacity(row_count);
+    let mut labels = Vec::with_capacity(row_count);
+    let mut separators = Vec::new();
+    let mut top = shadow + pad + title_height;
+    for (index, group) in groups.iter().enumerate() {
+        if index != 0 {
+            separators.push(top + gap / 2.0);
+            top += gap;
+        }
+        for &(label, action, selected) in *group {
+            labels.push((label, top + row_height / 2.0, selected, action.is_some()));
+            if let Some(action) = action {
+                hits.push(Hit { rect: Rect::new(shadow + x as f32, top + y as f32, width, row_height), action });
+            }
+            top += row_height;
+        }
+    }
+    let held = hits.iter().find(|hit| state.held == Some(hit.action)).map(|hit| hit.rect);
+    canvas.fill_round_rect_graded(shadow, shadow, width, height, radius, &|at| {
+        let screen_y = at + y as f32;
+        if held.is_some_and(|row| screen_y >= row.y && screen_y < row.y + row.h) {
+            over(palette.row_press, palette.popup)
+        } else {
+            palette.popup
+        }
+    });
+    for at in separators {
+        canvas.fill_rect(shadow + inset, at, width - 2.0 * inset, 1.0, palette.text.with_alpha(32));
+    }
+    if let Some(title) = title {
+        let center = shadow + pad + title_height / 2.0;
+        canvas.text_vc(&fonts.heading, title, shadow + inset, center, metrics.dp(14.0), palette.subtitle, Some(width - 2.0 * inset));
+    }
+    for (label, center, selected, enabled) in labels {
+        let (size, ink, max_width) = if enabled {
+            (16.0, if selected { palette.accent } else { palette.text }, width - metrics.dp(58.0))
+        } else {
+            (14.0, palette.subtitle, width - 2.0 * inset)
+        };
+        canvas.text_vc(&fonts.heading, label, shadow + inset, center, metrics.dp(size), ink, Some(max_width));
+        if selected {
+            widgets::tick(&mut canvas, theme, shadow + width - metrics.dp(30.0), center, palette.accent);
+        }
+    }
+    Popup { canvas, x, y, hits, dismiss }
 }
 
 /// A place's folders and the files in them that can be installed, to

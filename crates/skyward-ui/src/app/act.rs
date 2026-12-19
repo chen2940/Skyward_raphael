@@ -26,8 +26,20 @@ impl App {
                 }
                 return self.arrive_at(s);
             }
+            Action::AutoPatchMenu | Action::CloseAutoPatchMenu => {
+                if self.screen() == Screen::Install {
+                    self.state.auto_patch_menu = action == Action::AutoPatchMenu
+                        && !self.state.auto_patch_menu && self.state.can_select_auto_patch();
+                    self.top_mut().2 = Focus::Unset;
+                    self.refresh();
+                }
+            }
             Action::AutoPatchMagisk(enabled) => {
-                if matches!(self.screen(), Screen::Root | Screen::Install) && self.state.can_select_auto_patch() {
+                let screen = self.screen();
+                if (screen == Screen::Root || (screen == Screen::Install && self.state.auto_patch_menu))
+                    && self.state.can_select_auto_patch()
+                {
+                    self.state.auto_patch_menu = false;
                     self.state.root.patch_after_install = enabled;
                     self.refresh();
                 }

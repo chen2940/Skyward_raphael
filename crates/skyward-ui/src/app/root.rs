@@ -166,23 +166,57 @@ mod tests {
     }
 
     #[test]
-    fn auto_patch_can_be_selected_before_a_rom_is_present() {
-        let (f, i) = (fonts(), info());
-        let mut app = App::new(Screen::Install, W, H, PPD);
+    fn install_auto_patch_menu_can_be_used_before_a_rom_is_present() {
+        let (fonts, device) = (fonts(), info());
+        let mut app = opened(Screen::Install, &fonts, &device);
         let magisk = Action::AutoPatchMagisk(true);
-        assert!(!app.frame(&f, &i).hits.iter().any(|hit| hit.action == magisk));
+        let off = Action::AutoPatchMagisk(false);
+        assert!(app.frame(&fonts, &device).button.is_none());
         app.state.raphael_boot_switch = true;
         app.state.root.target = RootTarget::Unsupported;
         app.refresh();
-        assert!(app.frame(&f, &i).hits.iter().any(|hit| hit.action == magisk));
-        app.act(magisk, 0);
+        let frame = app.frame(&fonts, &device);
+        assert_eq!(frame.button, Some((widgets::Glyph::More, Action::AutoPatchMenu)));
+        assert!(frame.hits.iter().all(|hit| !matches!(hit.action, Action::AutoPatchMagisk(_))));
+        assert!(frame.popup.is_none());
+
+        tap_button(&mut app, &fonts, &device, 0);
+        let popup = app.frame(&fonts, &device).popup.as_ref().unwrap();
+        assert_eq!(popup.hits.iter().map(|hit| hit.action).collect::<Vec<_>>(), [off, magisk]);
+        assert!(tap(&mut app, &fonts, &device, magisk).is_empty());
         assert!(app.state.root.patch_after_install);
+        assert!(app.frame(&fonts, &device).popup.is_none());
+
+        tap_button(&mut app, &fonts, &device, 0);
+        let (_, y) = spot(&mut app, &fonts, &device, Action::Sideload);
+        assert!(app.touch(Touch::Down(24.0 * PPD, y), &fonts, 0).is_empty());
+        assert!(app.touch(Touch::Up, &fonts, 0).is_empty());
+        assert!(app.frame(&fonts, &device).popup.is_none());
+        assert_eq!(app.screen(), Screen::Install);
+
+        tap_button(&mut app, &fonts, &device, 0);
+        app.act(Action::Back, 0);
+        assert_eq!(app.screen(), Screen::Install);
+        assert!(app.frame(&fonts, &device).popup.is_none());
+
+        tap_button(&mut app, &fonts, &device, 0);
         app.state.install = Install::PatchingBoot;
-        app.act(Action::AutoPatchMagisk(false), 0);
+        app.act(off, 0);
         assert!(app.state.root.patch_after_install);
+        app.refresh();
+        let frame = app.frame(&fonts, &device);
+        assert!(frame.button.is_none());
+        assert!(frame.popup.is_none());
+
         app.state.install = Install::Idle;
-        app.act(Action::AutoPatchMagisk(false), 0);
+        app.refresh();
+        assert!(app.frame(&fonts, &device).popup.is_none());
+        tap_button(&mut app, &fonts, &device, 0);
+        tap(&mut app, &fonts, &device, off);
         assert!(!app.state.root.patch_after_install);
+        assert!(app.frame(&fonts, &device).popup.is_none());
+        app.act(Action::Back, 0);
+        assert_eq!(app.screen(), Screen::Home);
     }
 
     #[test]

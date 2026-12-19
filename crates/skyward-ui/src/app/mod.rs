@@ -272,6 +272,8 @@ impl LayoutCapacity {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Action {
     Open(Screen),
+    AutoPatchMenu,
+    CloseAutoPatchMenu,
     AutoPatchMagisk(bool),
     ReadRoot,
     SyncRoot(RootProvider),
@@ -1695,6 +1697,9 @@ impl App {
 
     /// The page's readings changed (battery, storage): render it again.
     pub fn refresh(&mut self) {
+        if self.state.auto_patch_menu && !self.state.can_select_auto_patch() {
+            self.state.auto_patch_menu = false;
+        }
         self.frame = None;
         self.stale.clear();
         self.spots = None;

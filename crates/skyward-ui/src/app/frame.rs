@@ -62,6 +62,15 @@ pub struct Frame {
     /// The round button at the right end of the bar: what it shows, and
     /// what touching it does.
     pub button: Option<(widgets::Glyph, Action)>,
+    pub(crate) popup: Option<Popup>,
+}
+
+pub(crate) struct Popup {
+    pub canvas: Canvas,
+    pub x: i32,
+    pub y: i32,
+    pub hits: Vec<Hit>,
+    pub dismiss: Action,
 }
 
 /// A strip held at the bottom of the screen over the page, such as the
@@ -226,6 +235,7 @@ impl Frame {
             caret: None,
             edit_lines: Vec::new(),
             button: None,
+            popup: None,
         }
     }
 
