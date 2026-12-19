@@ -159,9 +159,9 @@ impl App {
                 // A row of the page darkens behind its words a moment after
                 // the finger lands on it, if the finger stays.
                 let row = hit
-                    .filter(|&(a, r)| self.frame.as_ref().is_some_and(|fr| fr.hits.contains(&Hit { rect: r, action: a })))
-                    .filter(|&(a, r)| row_wide(&t, r) && !matches!(a, Action::Open(Screen::Search) | Action::Confirm(_) | Action::TypeInto(_)))
-                    .map(|(_, r)| r);
+                    .map(|(action, rect)| Hit { rect, action })
+                    .filter(|hit| self.frame.as_ref().is_some_and(|frame| frame.hits.contains(hit)))
+                    .filter(|hit| row_wide(&t, hit.rect) && !matches!(hit.action, Action::Open(Screen::Search) | Action::Confirm(_) | Action::TypeInto(_)));
                 self.drag = match hit {
                     Some((Action::Slider(which), track)) => {
                         self.set_slider(which, track, x);
@@ -177,8 +177,8 @@ impl App {
                         Drag::Pattern
                     }
                     _ => {
-                        if let Some(rect) = row {
-                            self.row_press = Some(RowPress { rect, rise: now + ROW_PRESS_DELAY_MS, fall: None });
+                        if let Some(hit) = row {
+                            self.row_press = Some(RowPress { hit, rise: now + ROW_PRESS_DELAY_MS, fall: None });
                             self.row_art = None;
                         }
                         Drag::Press { x, y, action, edge: at_edge, at: now }

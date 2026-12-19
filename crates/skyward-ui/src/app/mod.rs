@@ -1048,7 +1048,7 @@ impl Morph {
 /// fading back.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct RowPress {
-    rect: Rect,
+    hit: Hit,
     rise: u64,
     fall: Option<u64>,
 }

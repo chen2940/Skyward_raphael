@@ -335,7 +335,12 @@ impl App {
     fn compose_page(&mut self, out: &mut Canvas, f: &Fonts, info: &DeviceInfo, clock: &str, now: u64) {
         // A page opened is drawn from its left edge as it slides in.
         let opening = self.turn.as_ref().is_some_and(|t| !t.back);
-        self.render(f, info, if opening { 0 } else { self.w });
+        let row_press = self.row_press;
+        let frame = self.render(f, info, if opening { 0 } else { self.w });
+        if row_press.is_some_and(|press| !frame.hits.contains(&press.hit)) {
+            self.row_press = None;
+            self.row_art = None;
+        }
         let screen = self.screen();
         let scroll = self.top().1;
         let offset = (scroll + self.overscroll(now)).round();
@@ -401,7 +406,7 @@ impl App {
         // before then never waits for it.
         if !hidden && let (Some(press), None) = (self.row_press.filter(|p| now >= p.rise), &self.row_art) {
             let page = &self.frame.as_ref().expect("rendered above").canvas;
-            let (x, y, w, h) = row_part(press.rect, page);
+            let (x, y, w, h) = row_part(press.hit.rect, page);
             let pressed = t.pressed();
             let band = Band { rows: (y, y + h), cols: (x, x + w) };
             let cx = Ctx { t: &pressed, f, info, state: &self.state, term: self.term.as_ref(), band: Some(band) };
@@ -509,7 +514,7 @@ impl App {
         // laid over the page.
         let press_row = |out: &mut Canvas| {
             if let (Some(press), Some((was, is))) = (self.row_press, &self.row_art) {
-                let (x, y, _, _) = row_part(press.rect, &frame.canvas);
+                let (x, y, _, _) = row_part(press.hit.rect, &frame.canvas);
                 out.relay(was, is, x as i32, y as i32 - offset as i32, view.row);
             }
         };

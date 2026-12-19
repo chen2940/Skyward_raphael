@@ -526,6 +526,48 @@ mod tests {
     }
 
     #[test]
+    fn aera_page_replacement_drops_the_old_button_highlight() {
+        use crate::app::{AeraButton, AeraButtonStyle, AeraIcon, AeraPage, AeraRow, AeraTone};
+        let mut app = App::new(Screen::Tools, W, H, PPD);
+        app.state.allow_aera_plugins = true;
+        app.data_waiting(None);
+        let (fonts, device) = (fonts(), info());
+        let mut canvas = crate::Canvas::new(W, H);
+        app.open_aera(AeraPage {
+            title: "System information".into(),
+            rows: (1..=32).map(|id| AeraRow::Metric {
+                id,
+                title: format!("Metric {id}"),
+                value: "Ready".into(),
+                tone: AeraTone::Normal,
+            }).collect(),
+            buttons: vec![AeraButton {
+                id: 101,
+                title: "Live monitor".into(),
+                detail: String::new(),
+                style: AeraButtonStyle::Primary,
+                disabled: false,
+                icon: AeraIcon::Default,
+                tile: false,
+            }],
+            ..Default::default()
+        });
+        app.compose(&mut canvas, &fonts, &device, "12:00", 1000);
+        app.top_mut().1 = app.max_scroll();
+        app.compose(&mut canvas, &fonts, &device, "12:00", 2000);
+        let action = Action::AeraButton(101);
+        let (x, y) = spot(&mut app, &fonts, &device, action);
+        assert!(y < H as f32);
+        app.touch(Touch::Down(x, y), &fonts, 2010);
+        assert!(app.row_press.is_some());
+        assert!(app.touch(Touch::Up, &fonts, 2020).contains(&Effect::AeraButton(101)));
+
+        app.aera_page(AeraPage { title: "Live monitor".into(), ..Default::default() });
+        app.compose(&mut canvas, &fonts, &device, "12:00", 2030);
+        assert!(app.row_press.is_none());
+    }
+
+    #[test]
     fn aera_text_input_file_picker_and_operation_modals_round_trip() {
         use crate::app::{
             AeraAction, AeraEffect, AeraFilePicker, AeraFilePickerEntry, AeraInputFlags,
