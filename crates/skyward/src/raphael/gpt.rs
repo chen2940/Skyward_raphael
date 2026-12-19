@@ -426,13 +426,9 @@ pub(crate) fn plan_static_switch(original: &[Gpt; 2]) -> Result<Option<[Gpt; 2]>
 }
 
 pub(crate) fn stock_capacity(bytes: u64) -> Option<u16> {
-    match bytes / 1_000_000_000 {
-        54..=64 => Some(64),
-        113..=128 => Some(128),
-        231..=256 => Some(256),
-        478..=512 => Some(512),
-        _ => None,
-    }
+    [64, 128, 256, 512]
+        .into_iter()
+        .find(|&capacity| stock_capacity_matches(bytes, capacity))
 }
 
 pub(crate) fn stock_capacity_matches(bytes: u64, capacity: u16) -> bool {
@@ -584,6 +580,27 @@ mod tests {
             table.write_copy(file, false).unwrap();
         }
         ([data_file, os_file], [data, os])
+    }
+
+    #[test]
+    fn stock_capacity_detection_matches_manual_validation_at_capacity_boundaries() {
+        let capacities = [64, 128, 256, 512];
+        for capacity in capacities {
+            let nominal = u64::from(capacity) * 1_000_000_000;
+            let minimum = nominal * 83 / 100;
+            for (bytes, expected) in [
+                (minimum - 1, None),
+                (minimum, Some(capacity)),
+                (nominal, Some(capacity)),
+                (nominal + 1, None),
+            ] {
+                assert_eq!(stock_capacity(bytes), expected, "{bytes} bytes");
+                for choice in capacities {
+                    assert_eq!(stock_capacity_matches(bytes, choice), expected == Some(choice));
+                }
+            }
+        }
+        assert_eq!(stock_capacity(450_000_000_000), Some(512));
     }
 
     #[test]
