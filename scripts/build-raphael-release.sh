@@ -58,10 +58,13 @@ cargo ndk -t arm64-v8a --platform 30 build --locked --release -p skyward --no-de
 
 mkdir -p -- "$(dirname -- "$out")"
 stage=$(mktemp -d "$(dirname -- "$out")/.raphael-release.XXXXXXXX")
-trap 'rm -f -- "$stage/recovery.img" "$stage/VERSION" "$stage/BUILD_NUMBER" "$stage/SHA256SUMS"; rmdir -- "$stage"' EXIT
+trap 'rm -f -- "$stage/recovery.img" "$stage/VERSION" "$stage/BUILD_NUMBER" "$stage/SHA256SUMS" "$stage/sepolicy" "$stage/raphael-wlan-sepolicy"; rmdir -- "$stage"' EXIT
 packer="$CARGO_TARGET_DIR/release/skyward-pack"
 binary="$CARGO_TARGET_DIR/aarch64-linux-android/release/skyward"
 jail="$browser/skyward-aera-browser-jail"
+cc -std=c11 -O2 -Wall -Wextra -Werror scripts/raphael-wlan-sepolicy.c \
+    -Wl,-Bstatic -lsepol -Wl,-Bdynamic -o "$stage/raphael-wlan-sepolicy"
+"$packer" cat "$reference" sepolicy | "$stage/raphael-wlan-sepolicy" > "$stage/sepolicy"
 local_options=()
 if [[ -n ${SKYWARD_RAPHAEL_TEST_GPU_FIRMWARE:-} ]]; then
     [[ $revision == test* ]] || { echo 'GPU firmware override is only for local test images' >&2; exit 2; }
@@ -71,12 +74,14 @@ if [[ -n ${SKYWARD_RAPHAEL_TEST_ROM_BOOT:-} ]]; then
     [[ $revision == test* ]] || { echo 'ROM boot override is only for local test images' >&2; exit 2; }
     local_options+=(--test-rom-boot "$SKYWARD_RAPHAEL_TEST_ROM_BOOT")
 fi
-"$packer" raphael-release --reference "$reference" --binary "$binary" \
+"$packer" raphael-release --reference "$reference" --sepolicy "$stage/sepolicy" --binary "$binary" \
     --aera-browser-jail "$jail" --tinyplay "$tinyplay" --version "$SKYWARD_BUILD_VERSION" --build-number "$build_number" --out "$stage/recovery.img" "${local_options[@]}"
 python3 scripts/check-raphael-helium-image.py "$stage/recovery.img" --ota-packer "$packer"
 "$packer" cat "$stage/recovery.img" system/bin/recovery | cmp - "$binary"
 "$packer" cat "$stage/recovery.img" system/bin/skyward-aera-browser-jail | cmp - "$jail"
 "$packer" cat "$stage/recovery.img" system/bin/skyward-tinyplay | cmp - "$tinyplay"
+"$packer" cat "$stage/recovery.img" sepolicy | cmp - "$stage/sepolicy"
+rm -- "$stage/sepolicy" "$stage/raphael-wlan-sepolicy"
 if [[ -n ${SKYWARD_RAPHAEL_TEST_GPU_FIRMWARE:-} ]]; then
     "$packer" cat "$stage/recovery.img" system/etc/firmware/a630_sqe.fw | cmp - "$SKYWARD_RAPHAEL_TEST_GPU_FIRMWARE"
 fi
