@@ -3,6 +3,7 @@ use crate::{ATTR_READONLY, BlockDevice, Extent, Geometry, Group, Metadata};
 use anyhow::{Context, Result, ensure};
 
 const MIB: u64 = 1 << 20;
+const ALIGNMENT_768_KIB: u32 = 768 * 1024;
 pub const LEGACY_CAPACITIES: [u64; 2] = [3584 * MIB, 1536 * MIB];
 pub const EXPANDED_CAPACITIES: [u64; 2] = [6144 * MIB, 5120 * MIB];
 pub const CUST_POOL_CAPACITIES: [u64; 3] = [LEGACY_CAPACITIES[0], LEGACY_CAPACITIES[1], 1024 * MIB];
@@ -67,7 +68,8 @@ fn validate_cust_pool_backings(current: &Metadata, expected: &Metadata) -> Resul
             && actual.first_logical_sector == expected.first_logical_sector
             && actual.alignment_offset == expected.alignment_offset
             && actual.size == expected.size
-            && (actual.alignment == expected.alignment || (actual.alignment == 8192 && u64::from(expected.alignment) == MIB)),
+            && (actual.alignment == expected.alignment
+                || (matches!(actual.alignment, 8192 | ALIGNMENT_768_KIB) && u64::from(expected.alignment) == MIB)),
             "unexpected Raphael LP backing {actual:?}; template expects {expected:?}");
     }
     Ok(count)
@@ -281,7 +283,7 @@ mod tests {
     use crate::Partition;
 
     #[test]
-    fn cust_pool_accepts_the_live_eight_kib_alignment_without_changing_extents() -> Result<()> {
+    fn cust_pool_accepts_live_legacy_alignments_without_changing_extents() -> Result<()> {
         let template = empty_cust_pool()?;
         let secondary = template.clone();
         let mut primary = template.clone();
@@ -299,6 +301,10 @@ mod tests {
                 extents: spans.iter().map(|&(device, sector, sectors)| Extent::Linear { sectors, device, sector }).collect() });
         }
         let plan = |primary: &Metadata| cust_pool_ota_changes(primary, &secondary, &template, CUST_POOL_CAPACITIES);
+        assert_eq!(plan(&primary)?, [None, None]);
+        for device in &mut primary.block_devices {
+            device.alignment = 786_432;
+        }
         assert_eq!(plan(&primary)?, [None, None]);
 
         let mut invalid = primary.clone();
@@ -328,6 +334,8 @@ mod tests {
 
         let secondary = crate::read_from(&file, 1)?;
         let mut primary = secondary.clone();
+        primary.block_devices[0].alignment = 786_432;
+        primary.block_devices[1].alignment = 8192;
         for (device, name) in ["system", "vendor"].into_iter().enumerate() {
             primary.partitions.push(Partition { name: name.into(), attributes: ATTR_READONLY, group: 0,
                 extents: vec![Extent::Linear { sectors: 2048, device, sector: 2048 }] });
@@ -345,6 +353,9 @@ mod tests {
 
         let mut wrong_template = template.clone();
         wrong_template.block_devices[2].alignment_offset = 4096;
+        assert!(cust_pool_ota_changes(&primary, &secondary, &wrong_template, CUST_POOL_CAPACITIES).is_err());
+        wrong_template = template.clone();
+        wrong_template.block_devices[0].alignment = 786_432;
         assert!(cust_pool_ota_changes(&primary, &secondary, &wrong_template, CUST_POOL_CAPACITIES).is_err());
         let mut expanded = CUST_POOL_CAPACITIES;
         expanded[2] = EXPANDED_CUST_BYTES;
@@ -377,6 +388,7 @@ mod tests {
         capacities[2] = EXPANDED_CUST_BYTES;
         let secondary = empty_cust_pool()?;
         let mut primary = secondary.clone();
+        primary.block_devices[0].alignment = 786_432;
         let partitions = [("system".to_string(), 2 << 30), ("vendor".to_string(), 1 << 30)];
         for (device, (name, _)) in partitions.iter().enumerate() {
             primary.partitions.push(Partition { name: name.clone(), attributes: ATTR_READONLY, group: 0,
@@ -387,7 +399,9 @@ mod tests {
         };
         let unused = plan(&primary, &secondary, &partitions)?;
         assert!(!unused.clear_cust_header);
-        assert_eq!(unused.tables[0].as_ref().unwrap().partitions, primary.partitions);
+        let mut without_cust = primary.clone();
+        without_cust.block_devices.pop();
+        assert_eq!(unused.tables[0].as_ref(), Some(&without_cust));
         assert!(is_empty_layout(unused.tables[1].as_ref().unwrap(), LEGACY_CAPACITIES));
 
         primary.partitions[0].extents.push(Extent::Linear { sectors: 2048, device: 2, sector: 2048 });
