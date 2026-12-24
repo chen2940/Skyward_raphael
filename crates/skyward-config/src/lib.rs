@@ -58,6 +58,9 @@ pub mod ramdisk {
     pub const MONO_LICENSE: &str = "skyward/KirkMono-OFL.txt";
     /// The recovery service binary init starts.
     pub const RECOVERY: &str = "system/bin/recovery";
+    pub const TWRP: &str = "system/bin/twrp";
+    pub const TWRP_SBIN: &str = "sbin/twrp";
+    pub const INSTALLER_MOUNT_NAMESPACE: &str = "SKYWARD_INSTALLER_MOUNT_NAMESPACE";
     /// The commands install scripts written for other recoveries run that
     /// Skyward answers itself: 7za, avbctl, resetprop and zstd, which a
     /// stock recovery does not carry, and unzip, whose stock version holds

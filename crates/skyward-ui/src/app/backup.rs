@@ -306,7 +306,7 @@ mod tests {
         assert!(swipe(&mut app, &f, &i, Confirm::Backup).is_empty());
         app.set_usb_drive(Some(UsbDrive::Shown));
         assert_eq!(swipe(&mut app, &f, &i, Confirm::Backup), vec![Effect::Backup {
-            parts: [true, true, false, false, false], place: Place::UsbDrive, compress: false, verify: false,
+            parts: [true, true, false, false, false], place: Place::UsbDrive, compress: false, image_direct: false, verify: false,
         }]);
     }
 
@@ -319,7 +319,7 @@ mod tests {
         assert_eq!(app.deadline(0), Some(TOAST_MS), "and says so");
         // The owner's files open first; another user's still wait.
         app.data_waiting(Some((10, Keys::Digits)));
-        let first = Effect::Backup { parts: [true, true, false, false, true], place: Place::Storage, compress: false, verify: true };
+        let first = Effect::Backup { parts: [true, true, false, false, true], place: Place::Storage, compress: false, image_direct: false, verify: true };
         assert_eq!(swipe(&mut app, &f, &i, Confirm::Backup), vec![first]);
         tap(&mut app, &f, &i, Action::BackupPart(MEDIA_PART));
         assert!(swipe(&mut app, &f, &i, Confirm::Backup).is_empty(), "the users' own files are backed up only with every user's files open");
@@ -331,11 +331,12 @@ mod tests {
         assert_eq!(app.state.backup, [false, true, true, false, true]);
         tap(&mut app, &f, &i, Action::BackupTo(Place::UsbDrive));
         tap(&mut app, &f, &i, Action::Toggle(Switch::Compress));
+        tap(&mut app, &f, &i, Action::Toggle(Switch::ImageDirect));
         tap(&mut app, &f, &i, Action::Toggle(Switch::Verify));
         assert!(swipe(&mut app, &f, &i, Confirm::Backup).is_empty(), "no drive is plugged in");
         app.set_usb_drive(Some(UsbDrive::Shown));
         tap(&mut app, &f, &i, Action::BackupPart(MEDIA_PART));
-        let second = Effect::Backup { parts: [false, true, true, true, true], place: Place::UsbDrive, compress: true, verify: false };
+        let second = Effect::Backup { parts: [false, true, true, true, true], place: Place::UsbDrive, compress: true, image_direct: true, verify: false };
         assert_eq!(swipe(&mut app, &f, &i, Confirm::Backup), vec![second]);
         for k in 1..5 {
             tap(&mut app, &f, &i, Action::BackupPart(k));
@@ -509,6 +510,7 @@ mod tests {
         let mut app = opened(Screen::Backup, &fonts, &info);
         app.enable_raphael_backup(false);
         app.data_waiting(None);
+        tap(&mut app, &fonts, &info, Action::Toggle(Switch::ImageDirect));
         tap(&mut app, &fonts, &info, Action::ToggleBackupEncryption);
         assert!(swipe(&mut app, &fonts, &info, Confirm::Backup).is_empty());
         assert_eq!(app.screen(), Screen::BackupPassword);
@@ -518,7 +520,8 @@ mod tests {
         }
         app.state.backup_password.input().push_str("good password");
         let effects = tap(&mut app, &fonts, &info, Action::Type(Cap::Enter));
-        assert!(matches!(&effects[..], [Effect::BackupProtected { password, .. }] if password.as_str() == "good password"));
+        assert!(matches!(&effects[..], [Effect::BackupProtected { compress: true, image_direct: true, password, .. }]
+            if password.as_str() == "good password"));
         assert!(!format!("{effects:?}").contains("good password"));
         assert!(app.state.backup_password_first.is_none() && app.state.backup_password.as_str().is_empty());
         assert_eq!(app.screen(), Screen::Backup);
@@ -599,8 +602,9 @@ mod tests {
         tap_at(&mut app, &fonts, &info, Action::BackupImage(1), 0);
         app.act(Action::Back, 0);
         assert_eq!(app.screen(), Screen::Backup);
+        tap(&mut app, &fonts, &info, Action::Toggle(Switch::ImageDirect));
         assert!(matches!(&swipe(&mut app, &fonts, &info, Confirm::Backup)[..], [Effect::BackupWithImages {
-            parts, images, ..
+            parts, images, image_direct: true, ..
         }] if *parts == [false; 5] && images == &["odm"]));
         app.act(Action::Open(Screen::BackupImages), 0);
         app.act(Action::BackupImage(1), 0);

@@ -13,7 +13,7 @@ pub enum Unanswered {
     Failed(String),
 }
 
-const RAPHAEL_ASSET_API: &str = "https://api.github.com/repos/chen2940/Skyward_raphael/releases/assets/";
+const RAPHAEL_REPOSITORIES: [&str; 2] = ["Skyward_raphael", "Skyward_rapheal"];
 
 /// The version of GitHub's API the answer is read as.
 const API_VERSION: &str = "2022-11-28";
@@ -111,9 +111,11 @@ fn newest_raphael(answer: &str, installed: NonZeroU64) -> Result<Newest> {
     };
     ensure!(candidates.next().is_none(), "multiple Raphael OTA packages for {tag}");
     ensure!(a.size > 0 && a.size <= 65 * 1024 * 1024, "invalid Raphael OTA download size");
-    ensure!(a.url.strip_prefix(RAPHAEL_ASSET_API).is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())),
-        "invalid Raphael OTA asset API URL");
-    ensure!(a.browser_download_url == format!("https://github.com/chen2940/Skyward_raphael/releases/download/{tag}/{}", a.name),
+    let repository = RAPHAEL_REPOSITORIES.iter().copied().find(|repo| {
+        let prefix = format!("https://api.github.com/repos/chen2940/{repo}/releases/assets/");
+        a.url.strip_prefix(&prefix).is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+    }).context("invalid Raphael OTA asset API URL")?;
+    ensure!(a.browser_download_url == format!("https://github.com/chen2940/{repository}/releases/download/{tag}/{}", a.name),
         "invalid Raphael OTA download URL");
     Ok(Newest { version: format!("R{revision}"), newer: published > installed, build: Some(asset_build(a)?) })
 }
@@ -199,6 +201,10 @@ mod tests {
         foreign["url"] = "https://api.github.com/repos/else/Skyward_raphael/releases/assets/42".into();
         let answer = json!({"tag_name": tag, "assets": [foreign]}).to_string();
         assert_eq!(newest_raphael(&answer, NonZeroU64::MIN).unwrap_err().to_string(), "invalid Raphael OTA asset API URL");
+
+        let legacy_repo = json!({"tag_name": tag, "assets": [asset("skyward-raphael-r8-b234.zip")]})
+            .to_string().replace("/Skyward_raphael/", "/Skyward_rapheal/");
+        assert!(newest_raphael(&legacy_repo, NonZeroU64::MIN).unwrap().newer);
     }
 
     /// A server on this computer that answers one request with `answer`,

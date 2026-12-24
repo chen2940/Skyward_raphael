@@ -287,6 +287,8 @@ impl Frame {
     }
 
     pub fn size(&self) -> (u32, u32) { self.size }
+
+    pub(crate) fn rgba_pixels(&self) -> &[[u8; 4]] { self.pixels.as_chunks::<4>().0 }
 }
 
 #[cfg(test)]

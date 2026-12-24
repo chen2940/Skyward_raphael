@@ -38,6 +38,7 @@ const NONCE_BYTES: usize = 12;
 /// The key service's way of saying the key was made under an older build of
 /// the phone's own firmware and has to be renewed before it will be used.
 const KEY_REQUIRES_UPGRADE: i32 = -62;
+const INVALID_ARGUMENT: i32 = -38;
 
 const PURPOSE_DECRYPT: i32 = 1;
 const BLOCK_MODE_GCM: i32 = 32;
@@ -45,7 +46,6 @@ const PADDING_NONE: i32 = 1;
 
 /// What a key parameter is tagged with. The high bits say which kind of
 /// value follows, which is why the numbers look arbitrary.
-const TAG_PURPOSE: i32 = 536_870_913;
 const TAG_BLOCK_MODE: i32 = 536_870_916;
 const TAG_PADDING: i32 = 536_870_918;
 const TAG_MAC_LENGTH: i32 = 805_307_371;
@@ -54,7 +54,6 @@ const TAG_NONCE: i32 = -1_879_047_191;
 
 /// Which arm of a parameter's value is used.
 const VALUE_PADDING_MODE: i32 = 3;
-const VALUE_KEY_PURPOSE: i32 = 7;
 const VALUE_INTEGER: i32 = 11;
 const VALUE_BLOB: i32 = 14;
 const VALUE_BLOCK_MODE: i32 = 2;
@@ -200,7 +199,7 @@ impl<'a> KeyMint<'a> {
                 // firmware running now, as Android's keystore2 renews one
                 // for vold, and the one on disk is left as it is. A storage
                 // key is bound to nothing that has to be given again.
-                let renewed = self.upgrade(key, |call| call.i32(0)).context("renew the storage key for the firmware running now")?;
+                let renewed = self.upgrade(key, &[]).context("renew the storage key for the firmware running now")?;
                 self.convert(&renewed)
             }
             converted => converted,
@@ -263,7 +262,7 @@ impl<'a> KeyMint<'a> {
                 // now; the one on disk is left as it is, so nothing of the
                 // phone's own is changed by reading it here.
                 let renewed = self
-                    .upgrade(key_blob, |call| Self::gcm_params(call, app_id, nonce))
+                    .upgrade(key_blob, app_id)
                     .context("renew the key for the firmware running now")?;
                 self.begin(&renewed, app_id, nonce, note)?
             }
@@ -284,7 +283,7 @@ impl<'a> KeyMint<'a> {
     /// named at all, so naming an empty one leaves it unable to unwrap a
     /// key that was made bound to nothing.
     fn gcm_params(call: &mut Parcel, app_id: &[u8], nonce: &[u8]) {
-        call.i32(if app_id.is_empty() { 5 } else { 6 });
+        call.i32(if app_id.is_empty() { 4 } else { 5 });
         parameter(call, TAG_BLOCK_MODE, Value::Enum(VALUE_BLOCK_MODE, BLOCK_MODE_GCM));
         parameter(call, TAG_PADDING, Value::Enum(VALUE_PADDING_MODE, PADDING_NONE));
         parameter(call, TAG_MAC_LENGTH, Value::Integer(128));
@@ -292,7 +291,6 @@ impl<'a> KeyMint<'a> {
             parameter(call, TAG_APPLICATION_ID, Value::Blob(app_id));
         }
         parameter(call, TAG_NONCE, Value::Blob(nonce));
-        parameter(call, TAG_PURPOSE, Value::Enum(VALUE_KEY_PURPOSE, PURPOSE_DECRYPT));
     }
 
     /// Open a decryption with the key service and keep hold of it.
@@ -327,17 +325,28 @@ impl<'a> KeyMint<'a> {
         }
     }
 
-    /// A key for the firmware running now, from one made under an older
-    /// build. What it is bound to has to be given again, as `params` write
-    /// it, or the service cannot tell it is the right key.
-    fn upgrade(&self, key_blob: &[u8], params: impl FnOnce(&mut Parcel)) -> Result<Vec<u8>> {
+    fn upgrade_params(call: &mut Parcel, app_id: &[u8]) {
+        call.i32(i32::from(!app_id.is_empty()));
+        if !app_id.is_empty() {
+            parameter(call, TAG_APPLICATION_ID, Value::Blob(app_id));
+        }
+    }
+
+    fn upgrade(&self, key_blob: &[u8], app_id: &[u8]) -> Result<Vec<u8>> {
         let mut call = self.call(DEVICE);
         call.blob(key_blob);
-        params(&mut call);
+        Self::upgrade_params(&mut call, app_id);
         let reply = self.device.transact(UPGRADE_KEY, &call).context("renew the key")?;
         let mut read = reply.read();
-        status::ok(&mut read).context("renew the key")?;
-        read.blob().context("read the renewed key")
+        if let Err(error) = status::ok(&mut read).context("renew the key") {
+            if status::refused_with(&error) == Some(INVALID_ARGUMENT) {
+                return Err(error).context("KeyMint upgradeKey returned INVALID_ARGUMENT; verify the Recovery and installed ROM OS versions and security patch levels");
+            }
+            return Err(error);
+        }
+        let renewed = read.blob().context("read the renewed key")?;
+        anyhow::ensure!(!renewed.is_empty(), "KeyMint returned an empty upgraded key");
+        Ok(renewed)
     }
 
     fn update(&self, operation: &Handle, input: &[u8]) -> Result<Vec<u8>> {
@@ -377,5 +386,63 @@ impl<'a> KeyMint<'a> {
     pub fn usable(&self, key_blob: &[u8], app_id: &[u8]) -> Result<()> {
         let operation = self.begin(self.adapter_blob(key_blob)?, app_id, &[0; NONCE_BYTES], None)?;
         self.abort(&operation)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use skyward_binder::parcel::Reader;
+
+    #[test]
+    fn upgrade_has_only_the_original_key_binding() -> Result<()> {
+        for binding in [&[][..], &b"test binding"[..]] {
+            let mut request = Parcel::default();
+            KeyMint::upgrade_params(&mut request, binding);
+            let mut read = Reader::new(request.bytes());
+            if binding.is_empty() {
+                assert_eq!(read.i32()?, 0);
+            } else {
+                assert_eq!(read.i32()?, 1);
+                let end = read.structure()?;
+                assert_eq!(read.i32()?, TAG_APPLICATION_ID);
+                assert_eq!(read.i32()?, 1);
+                assert_eq!(read.i32()?, VALUE_BLOB);
+                assert_eq!(read.blob()?, binding);
+                assert_eq!(read.here(), end);
+            }
+            assert_eq!(read.here(), request.bytes().len());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn gcm_parameters_send_binding_and_nonce_without_repeating_the_purpose() -> Result<()> {
+        let nonce = [7; NONCE_BYTES];
+        for app_id in [&[][..], &b"test binding"[..]] {
+            let mut call = Parcel::default();
+            KeyMint::gcm_params(&mut call, app_id, &nonce);
+
+            let mut read = Reader::new(call.bytes());
+            let mut tags = vec![TAG_BLOCK_MODE, TAG_PADDING, TAG_MAC_LENGTH];
+            if !app_id.is_empty() {
+                tags.push(TAG_APPLICATION_ID);
+            }
+            tags.push(TAG_NONCE);
+            assert_eq!(read.i32()? as usize, tags.len());
+            for tag in tags {
+                let end = read.structure()?;
+                assert_eq!(read.i32()?, tag);
+                if matches!(tag, TAG_APPLICATION_ID | TAG_NONCE) {
+                    assert_eq!(read.i32()?, 1);
+                    assert_eq!(read.i32()?, VALUE_BLOB);
+                    let expected = if tag == TAG_APPLICATION_ID { app_id } else { &nonce };
+                    assert_eq!(read.blob()?, expected);
+                }
+                read.go(end)?;
+            }
+            assert_eq!(read.here(), call.bytes().len());
+        }
+        Ok(())
     }
 }

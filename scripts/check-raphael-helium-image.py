@@ -14,8 +14,8 @@ RECOVERY_SIZE = 64 << 20
 KERNEL_WINDOW = 0x05680000
 PAGE = 4096
 DT_RESERVE = 2 << 20
-RELEASE_BASE = "166932ae1c79b693887e53b93af245c9ddfd89332b34b9add00559b1e3d7837d"
-KERNEL_AND_DTB = "564d8d8ebf9812b10ff0519e6aaf497058648fb8e350972e37efe5a55aee6ac3"
+RELEASE_BASE = "dc281e42b23bf159d511755040a8127f39a38b38f3abb73679907f3f3d0903b1"
+KERNEL_AND_DTB = "824b7ac06e09fbe7350aadb56a745297bd12d354c99a49afca3923a1ce86830a"
 RECOVERY_DTBO = "8332027395f97ea37647544d9e4d3c2ccccd3e89474daf95621d946e63b21c98"
 MIUI_CERT_DER = "d45f076fe23a1a5b7f486e3ff41547a2023dbfe1fe73353b1e48ebdfed72cc6f"
 
@@ -62,6 +62,8 @@ def check_ota_ramdisk(path, packer):
     for row in listing.splitlines()[1:-1]:
         mode, _, size, name = row.split(maxsplit=3)
         entries[name] = (int(mode, 8), int(size))
+    if "skyward/system-init" in entries:
+        raise ValueError("unexpected multi-system init in the OTA ramdisk")
     executable = [f"system/bin/{name}" for name in (
         "recovery", "sh", "bash", "vold_prepare_subdirs", "skyward-aera-browser-jail", "skyward-wpa_supplicant",
         "skyward-ffmpeg", "skyward-ffprobe", "skyward-tinyplay",
@@ -74,6 +76,10 @@ def check_ota_ramdisk(path, packer):
         mode, size = entries.get(name, (0, 0))
         if not size or mode & 0o170000 != 0o100000 or (name in executable and not mode & 0o111):
             raise ValueError(f"missing or invalid required ramdisk file: {name}")
+    for name, target in (("system/bin/twrp", b"recovery"), ("sbin/twrp", b"../system/bin/twrp")):
+        mode, _ = entries.get(name, (0, 0))
+        if mode & 0o170000 != 0o120000 or subprocess.check_output([packer, "cat", path, name]) != target:
+            raise ValueError(f"invalid TWRP CLI ramdisk link: {name}")
     recovery = subprocess.check_output([packer, "cat", path, "system/bin/recovery"])
     certificates = re.findall(
         rb"-----BEGIN CERTIFICATE-----\r?\n[A-Za-z0-9+/=\r\n]+-----END CERTIFICATE-----", recovery,

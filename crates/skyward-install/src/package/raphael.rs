@@ -131,8 +131,13 @@ pub(super) fn identify<R: Read + Seek>(zip: &mut ZipArchive<R>) -> Result<Retrof
         if small {
             let bytes = read(zip, super::UPDATE_BINARY, 64 << 10)?;
             let script = String::from_utf8_lossy(&bytes);
-            if script.starts_with("#!") && ["/dev/block/sda", "--delete=30", "--delete=31", "--change-name=30:cust",
-                "--change-name=31:userdata", "+8G"].into_iter().all(|token| script.contains(token)) {
+            let edits_gpt = script.starts_with("#!")
+                && script.contains("sgdisk")
+                && ["/dev/block/sda", "/dev/block/sde"].iter().any(|disk| script.contains(disk))
+                && script.contains("--delete=")
+                && script.contains("--new")
+                && script.contains("--change-name=");
+            if edits_gpt {
                 return Ok(RetrofitScript::LegacyCustResize);
             }
         }
@@ -542,12 +547,12 @@ mod tests {
 
     #[test]
     #[ignore = "requires the original Flyme ZIP, opened read-only"]
-    fn flyme_9_uses_actual_static_transfer_sizes() -> Result<()> {
+    fn flyme_10_uses_actual_static_transfer_sizes() -> Result<()> {
         let path = std::env::var_os("SKYWARD_RAPHAEL_FLYME_ZIP").context("set SKYWARD_RAPHAEL_FLYME_ZIP")?;
         let (dynamic, script) = super::super::raphael_script(std::io::BufReader::new(std::fs::File::open(path)?))?;
         assert!(!dynamic);
         let RetrofitScript::Static(required) = script else { bail!("Flyme did not select the static profile") };
-        assert_eq!(required, [5 << 30, 1536 << 20]);
+        assert_eq!(required, [4_206_424_064, 1_303_027_712]);
         check_static(required, required)?;
         assert!(check_static(required, raphael::LEGACY_CAPACITIES).is_err());
         Ok(())
@@ -599,7 +604,7 @@ mod tests {
             assert_eq!(check_static(required, raphael::LEGACY_CAPACITIES).is_ok(), fits_stock, "{name}");
             check_static(required, raphael::EXPANDED_CAPACITIES).unwrap();
         }
-        assert_eq!(inspect("K20PRO扩容SYSTEM至6GB.zip").unwrap(), RetrofitScript::Ordinary);
+        assert_eq!(inspect("K20PRO扩容SYSTEM至6GB.zip").unwrap(), RetrofitScript::LegacyCustResize);
         assert_eq!(inspect("K20P扩容cust至8GB.zip").unwrap(), RetrofitScript::LegacyCustResize);
     }
 }

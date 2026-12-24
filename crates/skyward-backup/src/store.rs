@@ -1,6 +1,6 @@
 //! The files a part of a backup is kept in: what the part holds, compressed
-//! or not, cut into files of a size every filesystem a backup may go to
-//! takes, with a digest of what it holds to check it by.
+//! or not, stored as a single file or split into parts, with a digest of
+//! what it holds to check it by.
 
 use anyhow::{ensure, Context, Result};
 use crate::protection::BackupKey;
@@ -39,13 +39,25 @@ pub fn check_source_file(folder: &Path, name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Files in `folder` named `<name>.000` on, each cut at `limit` bytes and
-/// given what `ownership` says.
+#[derive(Clone, Copy)]
+enum FileLayout {
+    Split(u64),
+    Single(u64),
+}
+
+impl FileLayout {
+    fn limit(self) -> u64 {
+        match self {
+            Self::Split(limit) | Self::Single(limit) => limit,
+        }
+    }
+}
+
 struct Files {
     folder: PathBuf,
     name: String,
     ownership: Ownership,
-    limit: u64,
+    layout: FileLayout,
     open: Option<File>,
     in_open: u64,
     names: Vec<String>,
@@ -58,7 +70,10 @@ impl Files {
         if let Some(full) = self.open.take() {
             full.sync_all()?;
         }
-        let name = format!("{}.{:03}", self.name, self.names.len());
+        let name = match self.layout {
+            FileLayout::Split(_) => format!("{}.{:03}", self.name, self.names.len()),
+            FileLayout::Single(_) => self.name.clone(),
+        };
         let file = skyward_files::make_file(&self.folder.join(&name), self.ownership).map_err(io::Error::other)?;
         self.names.push(name);
         self.open = Some(file);
@@ -80,10 +95,18 @@ impl Files {
 
 impl Write for Files {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if self.open.is_none() || self.in_open == self.limit {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let limit = self.layout.limit();
+        if matches!(self.layout, FileLayout::Single(_)) && self.in_open == limit {
+            return Err(io::Error::new(io::ErrorKind::FileTooLarge,
+                format!("{} exceeds the destination's {limit}-byte single-file limit", self.name)));
+        }
+        if self.open.is_none() || self.in_open == limit {
             self.next()?;
         }
-        let room = (self.limit - self.in_open).min(buf.len() as u64) as usize;
+        let room = (limit - self.in_open).min(buf.len() as u64) as usize;
         let n = self.open.as_mut().expect("a file is open").write(&buf[..room])?;
         self.in_open += n as u64;
         self.written += n as u64;
@@ -149,8 +172,18 @@ impl Writer {
     }
 
     pub fn create_with(folder: &Path, name: &str, compress: bool, ownership: Ownership, key: Option<&BackupKey>, limit: u64) -> Result<Self> {
+        Self::create_for(folder, name, compress, ownership, key, FileLayout::Split(limit))
+    }
+
+    pub fn create_single(folder: &Path, name: &str, compress: bool, ownership: Ownership, key: Option<&BackupKey>, limit: u64) -> Result<Self> {
+        ensure!(!name.ends_with(".000"), "single-file backup name must not end in .000");
+        Self::create_for(folder, name, compress, ownership, key, FileLayout::Single(limit))
+    }
+
+    fn create_for(folder: &Path, name: &str, compress: bool, ownership: Ownership, key: Option<&BackupKey>, layout: FileLayout) -> Result<Self> {
+        ensure!(layout.limit() > 0, "backup file size limit must be positive");
         let files =
-            Files { folder: folder.to_path_buf(), name: name.into(), ownership, limit, open: None, in_open: 0, names: Vec::new(), written: 0 };
+            Files { folder: folder.to_path_buf(), name: name.into(), ownership, layout, open: None, in_open: 0, names: Vec::new(), written: 0 };
         let output = match key {
             Some(key) => {
                 let recipient = key.to_public();
@@ -259,11 +292,16 @@ impl Reader {
         let joined = Joined { folder: folder.to_path_buf(), names: stored.files.clone(), next: 0, open: None };
         let input: Box<dyn Read + Send> = match key {
             Some(key) => {
-                let prefix = stored.files.first().and_then(|name| name.strip_suffix(".000")).context("missing encrypted backup part name")?;
+                let first = stored.files.first().context("missing encrypted backup part name")?;
+                let name = match first.strip_suffix(".000") {
+                    Some(prefix) => prefix,
+                    None if stored.files.len() == 1 => first.as_str(),
+                    None => anyhow::bail!("missing first encrypted backup part"),
+                };
                 let mut reader = age::Decryptor::new(joined)?.decrypt(std::iter::once(key as &dyn age::Identity))?;
-                let mut binding = vec![0; prefix.len() + 1];
+                let mut binding = vec![0; name.len() + 1];
                 reader.read_exact(&mut binding)?;
-                ensure!(binding.ends_with(&[0]) && &binding[..prefix.len()] == prefix.as_bytes(), "encrypted backup part name does not match");
+                ensure!(binding.ends_with(&[0]) && &binding[..name.len()] == name.as_bytes(), "encrypted backup part name does not match");
                 Box::new(reader)
             }
             None => Box::new(joined),
@@ -368,6 +406,39 @@ mod tests {
             r.check(&stored).unwrap();
         }
         fs::remove_dir_all(&at).unwrap();
+    }
+
+    #[test]
+    fn a_direct_image_is_one_file_with_the_original_bytes() -> Result<()> {
+        let at = tempfile::tempdir()?;
+        let payload = sample(1024);
+        for (name, compress) in [("boot.img", false), ("boot.img.lz4", true)] {
+            let mut writer = Writer::create_single(at.path(), name, compress, Ownership::Kept, None, 2048)?;
+            writer.write_all(&payload)?;
+            let stored = writer.finish()?;
+            assert_eq!(stored.files, [name]);
+            if !compress {
+                assert_eq!(fs::read(at.path().join(name))?, payload);
+            }
+            let mut reader = Reader::open(at.path(), &stored);
+            let mut read = Vec::new();
+            reader.read_to_end(&mut read)?;
+            reader.check(&stored)?;
+            assert_eq!(read, payload);
+        }
+        assert_eq!(fs::read_dir(at.path())?.count(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn a_direct_image_that_exceeds_the_limit_fails_without_splitting() -> Result<()> {
+        let at = tempfile::tempdir()?;
+        let mut writer = Writer::create_single(at.path(), "system.img", false, Ownership::Kept, None, 8)?;
+        let failure = writer.write_all(b"too large").unwrap_err();
+        assert_eq!(failure.kind(), io::ErrorKind::FileTooLarge);
+        assert_eq!(fs::metadata(at.path().join("system.img"))?.len(), 8);
+        assert_eq!(fs::read_dir(at.path())?.count(), 1);
+        Ok(())
     }
 
     #[test]

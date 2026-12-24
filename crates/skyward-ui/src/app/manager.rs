@@ -29,6 +29,12 @@ pub enum FileLocation {
     Root,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PictureTarget {
+    Wallpaper,
+    Splash,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FileSort {
     #[default]
@@ -348,6 +354,7 @@ impl App {
     /// Open what can be done with entry `i` of the folder shown, held long
     /// enough to, with a tap of the motor.
     pub(super) fn held_entry(&mut self, i: usize) -> Vec<Effect> {
+        if self.state.picture_target.is_some() { return Vec::new(); }
         let entry = self.state.files.entry(i).clone();
         self.state.file = Some(entry);
         self.state.asking_delete = false;
@@ -435,6 +442,13 @@ impl App {
     /// seconds, or could not: it becomes the folder shown.
     pub fn set_files(&mut self, folder: String, mut files: Result<Vec<FileRow>, String>, listed: i64) {
         if let Ok(entries) = &mut files {
+            if self.state.picture_target.is_some() {
+                entries.retain(|entry| match entry.kind {
+                    FileKind::Folder { .. } | FileKind::Link { folder: true, .. } => true,
+                    FileKind::File => crate::wallpaper::image_name(&entry.name),
+                    _ => false,
+                });
+            }
             self.state.file_sort.apply(entries, self.state.files_descending);
         }
         self.show_folder(Screen::Files, folder, files, listed);
@@ -854,6 +868,10 @@ mod tests {
             ]);
             assert_eq!(app.screen(), Screen::Media);
             assert_eq!(app.state.media.as_ref().map(|media| media.name.as_str()), Some(name));
+            if kind == Kind::Image {
+                app.media_frame(crate::media::Frame::rgba((1, 1), vec![10, 20, 30, 255]).unwrap());
+                assert!(app.frame(&fonts, &device).button.is_none());
+            }
             assert!(app.key(Key::Back, 0).is_empty());
             assert_eq!(app.screen(), Screen::Files);
             assert_eq!(app.state.files.path, "/sdcard");

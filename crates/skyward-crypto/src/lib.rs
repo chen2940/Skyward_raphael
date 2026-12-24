@@ -7,6 +7,8 @@ pub mod keystore;
 #[cfg(any(target_os = "android", test))]
 mod legacy_keystore;
 pub mod locksettings;
+#[cfg(any(target_os = "android", all(test, unix)))]
+mod optional_ice;
 pub mod sharedsecret;
 #[cfg(any(target_os = "android", all(test, unix)))]
 mod shared_storage;

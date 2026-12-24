@@ -162,6 +162,7 @@ pub struct BackupTask {
     pub stamp: String,
     pub ownership: Ownership,
     pub compress: bool,
+    pub image_direct: bool,
     pub verify: bool,
     pub password: Option<skyward_ui::app::BackupPassword>,
     /// The mount the place is, when it is shown read-only and so is made
@@ -467,8 +468,18 @@ fn backup(t: BackupTask, tell: &dyn Fn(Event), cancel: &AtomicBool) -> Result<Pa
     }
     // Compressed, what the files take is not known until they are written.
     ensure!(!plan.is_empty(), "no partitions or files to back up");
+    let mut image_limit = u64::MAX;
     if let Some(at) = &t.remount {
         crate::usb_output::check(at, &t.into)?;
+        if t.image_direct && mount::visible(at)?.is_some_and(|volume| matches!(volume.filesystem.as_str(), "vfat" | "msdos")) {
+            image_limit = u32::MAX.into();
+        }
+    }
+    if t.image_direct && !t.compress {
+        for (part, name, _, size) in &plan {
+            ensure!(matches!(part, Part::Data | Part::Media) || *size <= image_limit,
+                "{name}.img exceeds the destination's {image_limit}-byte single-file limit");
+        }
     }
     needed += plan.iter().map(|p| p.3).sum::<u64>();
     if key.is_some() {
@@ -495,7 +506,11 @@ fn backup(t: BackupTask, tell: &dyn Fn(Event), cancel: &AtomicBool) -> Result<Pa
                     (_, true) => format!("{name}.img.lz4"),
                 };
                 if key.is_some() { file.push_str(".age"); }
-                let mut writer = Writer::create_with(&folder, &file, t.compress, t.ownership, key.as_ref(), store::FILE_BYTES)?;
+                let mut writer = if t.image_direct && !matches!(part, Part::Data | Part::Media) {
+                    Writer::create_single(&folder, &file, t.compress, t.ownership, key.as_ref(), image_limit)?
+                } else {
+                    Writer::create_with(&folder, &file, t.compress, t.ownership, key.as_ref(), store::FILE_BYTES)?
+                };
                 let mut telling = Telling::new(tell, k, *size, false);
                 match source {
                     Source::RaphaelLogical(base) => {
@@ -517,7 +532,8 @@ fn backup(t: BackupTask, tell: &dyn Fn(Event), cancel: &AtomicBool) -> Result<Pa
                             .context("back up internal storage's files")?;
                     }
                 }
-                items.push(Item { part: *part, name: name.clone(), stored: writer.finish()? });
+                let stored = writer.finish().with_context(|| format!("finish backing up {name}"))?;
+                items.push(Item { part: *part, name: name.clone(), stored });
             }
             if t.verify {
                 for (k, item) in items.iter().enumerate() {
@@ -1154,7 +1170,7 @@ mod tests {
         let folder = backup(BackupTask {
             parts: [false; 5], images: vec![image.into()], layout,
             into: scratch.path().join(FOLDER), stamp: "test".into(), ownership: Ownership::Kept,
-            compress: true, verify: true, remount: None, password: None, made: 0,
+            compress: true, image_direct: false, verify: true, remount: None, password: None, made: 0,
             device: "raphael".into(), system: None, android: None, skipped: Vec::new(),
         }, &|event| {
             if matches!(event, Event::At { checking: true, .. }) {
@@ -1434,6 +1450,7 @@ mod tests {
             stamp: "test".into(),
             ownership: Ownership::Kept,
             compress: true,
+            image_direct: false,
             verify: true,
             remount: None,
             made: 0,
@@ -1463,13 +1480,14 @@ mod tests {
                 password: None,
                 parts: [false; 5], images: vec!["recovery".into()], layout: Layout::RaphaelStandard,
                 into: volume.to_owned(), stamp: "test".into(), ownership: Ownership::Kept,
-                compress: false, verify: true, remount: Some(volume.to_owned()), made: 0,
+                compress: false, image_direct: true, verify: true, remount: Some(volume.to_owned()), made: 0,
                 device: "raphael".into(), system: None, android: None, skipped: Vec::new(),
             }, &|_| {}, &AtomicBool::new(false))?;
             let manifest = Manifest::read(&folder)?;
             assert_eq!(manifest.parts(), [false; 5]);
             let [item] = &manifest.items[..] else { anyhow::bail!("the backup contains an unexpected number of items") };
             assert_eq!((item.part, item.name.as_str()), (Part::Image, "image-recovery"));
+            assert_eq!(item.stored.files, ["image-recovery.img"]);
             let mut image = Reader::open(&folder, &item.stored);
             let mut recovery = File::open(crate::raphael_parts::device("recovery")?)?;
             let mut backed_up = vec![0; CHUNK];
@@ -1519,6 +1537,7 @@ mod tests {
                 stamp: "test".into(),
                 ownership: Ownership::Kept,
                 compress: false,
+                image_direct: false,
                 verify: false,
                 remount: Some(at.to_owned()),
                 made: 0,

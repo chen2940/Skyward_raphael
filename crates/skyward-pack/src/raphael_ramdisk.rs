@@ -12,7 +12,8 @@ const DISPLAY: &str = "Skyward for Raphael 0.5.2.raphael.test154 (ramdisk 1)";
 const VALIDATED_TEST154: &str = "57c723b049168af1d49eafaf127e085f781c2b151c3e65b4d37fe7d74ad1e576";
 const TEST155_VERSION: &str = "0.5.2.raphael.test155";
 const TEST156_BASE: &str = "b59efb4de61eba534c37616fe2eb43f102721a8f00153bb6a842f225c2a150dd";
-const RELEASE_BASE: &str = "166932ae1c79b693887e53b93af245c9ddfd89332b34b9add00559b1e3d7837d";
+const RELEASE_BASE: &str = "dc281e42b23bf159d511755040a8127f39a38b38f3abb73679907f3f3d0903b1";
+const RELEASE_BASE_DISPLAY: &str = "Skyward for Raphael 0.6.1.raphael.test272";
 const TEST155_UBUNTU_FIX: &str = "17626c4359799883b7b440a1780cf35a3b73895daf43a2addd83f495608b4f66";
 const ICE_KERNEL: &str = "a2409a4613b8792a6642c8bd153257bbd185e9749f57eec6794c1b214ad6bedc";
 const JAIL: &str = "system/bin/skyward-aera-browser-jail";
@@ -87,19 +88,23 @@ pub(super) fn pack_release(reference: &Path, sepolicy: &Path, binary: &Path, jai
         ensure!(rd.entries.iter().filter(|entry| entry.name == path).count() == 1,
             "expected exactly one ramdisk entry for {path}");
     }
-    set_release(&mut rd, "Skyward for Raphael 0.5.2.raphael.test156", version, binary)?;
+    set_release(&mut rd, RELEASE_BASE_DISPLAY, version, binary)?;
+    crate::link_twrp(&mut rd)?;
     rd.replace("sepolicy", fs::read(sepolicy).context("read Raphael SELinux policy")?)?;
     let config = rd.find(skyward_config::ramdisk::CONFIG).context("missing Raphael device profile")?;
-    let config = with_raphael_standby(std::str::from_utf8(&config.data)?)?;
-    let config = format!("raphael_ota_build = {build_number}\n{config}");
-    skyward_config::DeviceConfig::parse(&config)?;
+    let config = release_config(std::str::from_utf8(&config.data)?, build_number)?;
     rd.replace(skyward_config::ramdisk::CONFIG, config.into_bytes())?;
     rd.replace(JAIL, jail)?;
     if let Some(tinyplay) = tinyplay {
         rd.replace(TINYPLAY, tinyplay)?;
     }
     // Target for a private installer mount table; ordinary recovery keeps it empty.
-    rd.add("system/etc/fstab", 0o644, Vec::new())?;
+    rd.replace("system/etc/fstab", Vec::new())?;
+    for path in ["init.recovery.qcom_decrypt.rc", "init.recovery.qcom_decrypt.fbe.rc"] {
+        let init = rd.find(path).with_context(|| format!("missing {path}"))?;
+        let init = guard_legacy_qsee_triggers(std::str::from_utf8(&init.data)?);
+        rd.replace(path, init.into_bytes())?;
+    }
     if let Some(firmware) = test_gpu_firmware {
         let firmware = fs::read(firmware).context("read the local Raphael SQE firmware")?;
         ensure!(hex::encode(Sha256::digest(&firmware)) == RAPHAEL_MIUI11_SQE, "unexpected Raphael Android 11 SQE firmware");
@@ -113,6 +118,22 @@ pub(super) fn pack_release(reference: &Path, sepolicy: &Path, binary: &Path, jai
     verify_entries(&rd, &packed)
 }
 
+fn guard_legacy_qsee_triggers(init: &str) -> String {
+    let mut out = String::with_capacity(init.len());
+    for line in init.split_inclusive('\n') {
+        let action = line.trim_end_matches(['\r', '\n']);
+        out.push_str(action);
+        if (action.starts_with("on property:vendor.sys.listeners.registered=true")
+            || action.starts_with("on property:sys.listeners.registered=true"))
+            && !action.contains("property:crypto.ready=1")
+        {
+            out.push_str(" && property:crypto.ready=1");
+        }
+        out.push_str(&line[action.len()..]);
+    }
+    out
+}
+
 fn verify_entries(expected: &Ramdisk, actual: &Ramdisk) -> Result<()> {
     ensure!(expected.entries.len() == actual.entries.len(), "unexpected number of entries in the release ramdisk");
     for (expected, actual) in expected.entries.iter().zip(&actual.entries) {
@@ -121,13 +142,15 @@ fn verify_entries(expected: &Ramdisk, actual: &Ramdisk) -> Result<()> {
     Ok(())
 }
 
-fn with_raphael_standby(config: &str) -> Result<String> {
+fn release_config(config: &str, build_number: std::num::NonZeroU64) -> Result<String> {
     let mut config: toml::Table = toml::from_str(config).context("parse the pinned Raphael device profile")?;
     let display = config.get_mut("display").and_then(toml::Value::as_table_mut).context("missing display settings")?;
     ensure!(display.get("keep_kms_active").and_then(toml::Value::as_bool) == Some(true),
         "expected the pinned Raphael display workaround");
     let source = skyward_config::DeviceConfig::parse(include_str!("../../../devices/local/raphael-dynamic.toml"))?;
     display.insert("suspend_with_kms_active".into(), toml::Value::Boolean(source.display.suspend_with_kms_active));
+    let build_number = i64::try_from(build_number.get()).context("Raphael build number cannot be stored in TOML")?;
+    config.insert("raphael_ota_build".into(), toml::Value::Integer(build_number));
     let config = toml::to_string(&config)?;
     let parsed = skyward_config::DeviceConfig::parse(&config)?;
     ensure!(parsed.raphael_dual_layout && !parsed.display.can_suspend(true, true, false),
@@ -248,17 +271,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn qsee_listener_readiness_only_starts_legacy_services_after_prepdecrypt() {
+        let init = "on property:vendor.sys.listeners.registered=true\n    start gatekeeper-1-0-qti\n\
+            on property:sys.listeners.registered=true && property:keymaster_ver=4.1\n    start keymaster-4-1-qti\n\
+            on property:crypto.ready=1 && property:hwservicemanager.ready=true\n    start qseecomd\n";
+        let expected = "on property:vendor.sys.listeners.registered=true && property:crypto.ready=1\n    start gatekeeper-1-0-qti\n\
+            on property:sys.listeners.registered=true && property:keymaster_ver=4.1 && property:crypto.ready=1\n    start keymaster-4-1-qti\n\
+            on property:crypto.ready=1 && property:hwservicemanager.ready=true\n    start qseecomd\n";
+        assert_eq!(guard_legacy_qsee_triggers(init), expected);
+        assert_eq!(guard_legacy_qsee_triggers(expected), expected);
+    }
+
+    #[test]
     fn release_disables_suspend_with_active_kms_without_replacing_the_pinned_profile() -> Result<()> {
         let source = include_str!("../../../devices/local/raphael-dynamic.toml");
-        let profile = format!("raphael_dual_layout = true\n{}", source).replace("suspend_with_kms_active = false", "suspend_with_kms_active = true");
+        let profile = format!("raphael_dual_layout = true\nraphael_ota_build = 272\n{source}");
         let mut original: toml::Table = toml::from_str(&profile)?;
         original.get_mut("display").unwrap().as_table_mut().unwrap().remove("suspend_with_kms_active");
         let profile = toml::to_string(&original)?;
-        let mut updated: toml::Table = toml::from_str(&with_raphael_standby(&profile)?)?;
+        let build_number = std::num::NonZeroU64::new(273).unwrap();
+        let mut updated: toml::Table = toml::from_str(&release_config(&profile, build_number)?)?;
         assert_eq!(updated.get_mut("display").unwrap().as_table_mut().unwrap().remove("suspend_with_kms_active"),
             Some(toml::Value::Boolean(false)));
+        assert_eq!(updated.remove("raphael_ota_build"), Some(toml::Value::Integer(273)));
+        original.remove("raphael_ota_build");
         assert_eq!(updated, original);
-        assert!(with_raphael_standby(&profile.replace("keep_kms_active = true", "keep_kms_active = false")).is_err());
+        assert!(release_config(&profile.replace("keep_kms_active = true", "keep_kms_active = false"), build_number).is_err());
         Ok(())
     }
 

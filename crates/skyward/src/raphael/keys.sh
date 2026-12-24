@@ -2,7 +2,6 @@
 # read-only mapping of the secure-storage partition to the QSEE listeners.
 set -eu
 modern=0
-compressed_apex=0
 pie=0
 runtime_apex=''
 keymaster=/vendor/bin/hw/android.hardware.keymaster@4.0-service-qti
@@ -12,8 +11,7 @@ shift 2
 if [ "${1:-}" = --modern ]; then
     modern=1
     keymaster=$2
-    case "$3" in 31|32|33|34|35) compressed_apex=1 ;; esac
-    shift 3
+    shift 2
 fi
 export PATH=/system/bin:/vendor/bin
 umask 077
@@ -50,7 +48,7 @@ property_from() {
     awk -F= -v name="$1" '$1 == name { print $2; exit }' "$2"
 }
 has_apex() {
-    [ -d "$1" ] || [ -f "$1.apex" ] || { [ "$compressed_apex" = 1 ] && [ -f "$1.capex" ]; }
+    [ -d "$1" ] || [ -f "$1.apex" ] || { [ "$modern" = 1 ] && [ -f "$1.capex" ]; }
 }
 has_runtime() {
     hardware_manager="$system/bin/hwservicemanager"
@@ -71,7 +69,7 @@ has_runtime() {
     for name in com.android.runtime com.android.runtime.release; do
         candidate="$system/apex/$name"
         if [ -x "$candidate/bin/linker64" ] || [ -f "$candidate.apex" ] ||
-           { [ "$compressed_apex" = 1 ] && [ -f "$candidate.capex" ]; }; then
+           { [ "$modern" = 1 ] && [ -f "$candidate.capex" ]; }; then
             runtime_apex=$candidate
             return 0
         fi
@@ -96,7 +94,7 @@ mount_apex() {
         fi
         payload="$base/apex-cache/${target##*/}.img"
         archive="$source.apex"
-        if [ ! -f "$archive" ] && [ "$compressed_apex" = 1 ] && [ -f "$source.capex" ]; then
+        if [ ! -f "$archive" ] && [ "$modern" = 1 ] && [ -f "$source.capex" ]; then
             # A compressed APEX stores the original APEX as a ZIP member.
             # Read only the installed ROM's copy, never a /data override.
             archive="$base/apex-cache/original.apex"
@@ -296,7 +294,16 @@ start "$system_lib" "$hardware_manager"
 start "$vendor_lib" /vendor/bin/vndservicemanager /dev/vndbinder
 sleep 1
 stage='wait for QSEE listeners'
-setprop vendor.sys.listeners.registered false
+listeners_ready() {
+    [ "$(getprop vendor.sys.listeners.registered)" = true ] ||
+        [ "$(getprop sys.listeners.registered)" = true ]
+}
+for property in vendor.sys.listeners.registered sys.listeners.registered; do
+    if [ "$(getprop "$property")" = true ]; then
+        setprop "$property" false
+        test "$(getprop "$property")" = false
+    fi
+done
 start "$vendor_lib" /vendor/bin/qseecomd
 listeners_pid=$child
 qsee_hal_pid=''
@@ -306,10 +313,11 @@ if [ "$pie" = 0 ] || [ -x /vendor/bin/hw/vendor.qti.hardware.qseecom@1.0-service
 fi
 for second in 1 2 3 4 5 6 7 8; do
     kill -0 "$listeners_pid"
-    if [ "$(getprop vendor.sys.listeners.registered)" = true ]; then break; fi
+    if listeners_ready; then break; fi
     sleep 1
 done
-test "$(getprop vendor.sys.listeners.registered)" = true
+kill -0 "$listeners_pid"
+listeners_ready
 stage='start Keymaster and Gatekeeper'
 start "$vendor_lib" "$keymaster"
 keymaster_pid=$child

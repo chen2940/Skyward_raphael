@@ -126,14 +126,58 @@ pub(super) fn version_text(text: &str) -> bool {
 /// `welcome to KernelSU version <NUMBER>` (present in built-in kernels and `kernelsu.ko`).
 pub(super) fn extract_ksu_banner_version(bytes: &[u8]) -> Option<String> {
     const PREFIX: &[u8] = b"welcome to KernelSU version ";
-    let pos = bytes.windows(PREFIX.len()).position(|w| w == PREFIX)?;
-    let rest = bytes.get(pos + PREFIX.len()..)?;
-    let end = rest.iter().take(24).position(|&b| !b.is_ascii_alphanumeric() && b != b'.' && b != b'-').unwrap_or(rest.len().min(24));
-    let raw = std::str::from_utf8(rest.get(..end)?).ok()?.trim();
-    if raw.is_empty() || !raw.bytes().any(|b| b.is_ascii_digit()) {
-        return None;
+    bytes.windows(PREFIX.len()).enumerate().filter(|&(_, window)| window == PREFIX).find_map(|(position, _)| {
+        let rest = &bytes[position + PREFIX.len()..];
+        let end = rest.iter().take(25).position(|&byte| !byte.is_ascii_alphanumeric() && !b".-".contains(&byte))?;
+        if !matches!(rest[end], 0 | b',' | b' ' | b'\n') { return None; }
+        let version = std::str::from_utf8(&rest[..end]).ok()?;
+        version_text(version).then(|| version.to_owned())
+    })
+}
+
+pub(super) const LEGACY_VERSION_LOG: &[u8] = b"\x013KernelSU: get_version: copy_to_user failed\n\0";
+
+/// Read the bundled default from the older Raphael ARM64 version handler.
+/// Require the log reference, error return and stack store of the first result field.
+pub(super) fn legacy_builtin_version(kernel: &[u8]) -> Option<String> {
+    if kernel.get(56..60)? != b"ARM\x64" { return None; }
+    let log = kernel.windows(LEGACY_VERSION_LOG.len()).position(|window| window == LEGACY_VERSION_LOG)? as i64;
+    let instruction = |bytes: &[u8]| u32::from_le_bytes(bytes.try_into().unwrap());
+    let mut version = None;
+    for (index, bytes) in kernel.chunks_exact(4).enumerate() {
+        let adrp = instruction(bytes);
+        if adrp & 0x9f00_001f != 0x9000_0000 { continue; }
+        let offset = index * 4;
+        let pages = i64::from(((adrp >> 5) & 0x7ffff) << 2 | (adrp >> 29) & 3);
+        let page = (offset as i64 & !0xfff) + ((pages << 43) >> 43) * 4096;
+        if page != log & !0xfff { continue; }
+        let Some(tail) = kernel.get(offset + 4..offset + 28) else { continue };
+        let [add, call, status, restore, release, ret] = std::array::from_fn(|i| instruction(&tail[i * 4..i * 4 + 4]));
+        if add & 0xffc0_03ff != 0x9100_0000 || page + i64::from((add >> 10) & 0xfff) != log
+            || call & 0xfc00_0000 != 0x9400_0000 || status != 0x1280_01a0
+            || [restore, release, ret] != [0xf940_0bfe, 0x9100_83ff, 0xd65f_03c0]
+        {
+            continue;
+        }
+        let Some(prologue) = kernel[offset.saturating_sub(256)..offset].chunks_exact(4).rev().enumerate()
+            .take_while(|&(_, word)| instruction(word) != 0xd65f_03c0)
+            .find_map(|(distance, word)| (instruction(word) == 0xd100_83ff).then_some(offset - (distance + 1) * 4))
+        else { continue };
+        let Some(start) = kernel.get(prologue + 4..prologue + 32).filter(|_| prologue + 32 <= offset) else { continue };
+        let mov = instruction(&start[..4]);
+        let register = mov & 31;
+        let candidate = (mov >> 5) & 0xffff;
+        if mov & 0xffe0_0000 != 0x5280_0000 || register == 31 || candidate == 0
+            || !start[4..].chunks_exact(4).map(instruction).any(|store| {
+                matches!(store ^ register, 0xb900_03e0 | 0xf900_03e0)
+            })
+        {
+            continue;
+        }
+        if version.is_some_and(|earlier| earlier != candidate) { return None; }
+        version = Some(candidate);
     }
-    Some(raw.to_owned())
+    version.map(|candidate| candidate.to_string())
 }
 
 /// Extract Magisk's embedded version string (`<VER>:MAGISK`, e.g. `31.1:MAGISK`,
@@ -269,11 +313,38 @@ mod tests {
     fn extracts_ksu_banner_and_magisk_binary_versions() {
         let kernel = b"\x00\x016KernelSU: welcome to KernelSU version 32767, package name me.weishu.kernelsu\n\x00";
         assert_eq!(extract_ksu_banner_version(kernel).as_deref(), Some("32767"));
+        assert_eq!(extract_ksu_banner_version(b"welcome to KernelSU version 32"), None);
+        assert_eq!(extract_ksu_banner_version(b"welcome to KernelSU version %d\0welcome to KernelSU version 32767\0").as_deref(), Some("32767"));
         let magisk_bin = b"\x00junk\x0031.1:MAGISK\x00other";
         assert_eq!(extract_magisk_version(magisk_bin).as_deref(), Some("31.1"));
         let magisk_old = b"\x0028.1-alpha:MAGISK:R\x00";
         assert_eq!(extract_magisk_version(magisk_old).as_deref(), Some("28.1-alpha"));
         assert_eq!(extract_magisk_version(b"foo:MAGISK\0"), None);
+    }
+
+    #[test]
+    fn legacy_version_requires_the_linked_handler_and_agreement() {
+        let mut kernel = [0; 512];
+        kernel[56..60].copy_from_slice(b"ARM\x64");
+        let log = 384;
+        kernel[log..log + LEGACY_VERSION_LOG.len()].copy_from_slice(LEGACY_VERSION_LOG);
+        let put_handler = |kernel: &mut [u8], offset: usize, version: u32| {
+            let words = [
+                0xd100_83ff, 0x5280_0008 | version << 5, 0xf900_03e8, 0xd503_201f,
+                0xd503_201f, 0xd503_201f, 0xd503_201f, 0xd503_201f,
+                0x9000_0000, 0x9100_0000 | (log as u32) << 10, 0x9400_0000, 0x1280_01a0,
+                0xf940_0bfe, 0x9100_83ff, 0xd65f_03c0,
+            ];
+            for (bytes, word) in kernel[offset..].chunks_exact_mut(4).zip(words) {
+                bytes.copy_from_slice(&word.to_le_bytes());
+            }
+        };
+        assert_eq!(legacy_builtin_version(&kernel), None);
+        put_handler(&mut kernel, 64, 32525);
+        put_handler(&mut kernel, 192, 32525);
+        assert_eq!(legacy_builtin_version(&kernel).as_deref(), Some("32525"));
+        put_handler(&mut kernel, 192, 9999);
+        assert_eq!(legacy_builtin_version(&kernel), None);
     }
 
     #[test]

@@ -33,6 +33,7 @@ mod android {
 
     const GET_FREE: u32 = 0x4C82;
     const CONFIGURE: u32 = 0x4C0A;
+    const CLR_FD: u32 = 0x4C01;
 
     /// The device only ever reads. It stays pointed at the file until the
     /// recovery ends, which is as long as anything mounted from it lasts.
@@ -65,11 +66,42 @@ mod android {
         reserved: [u64; 8],
     }
 
-    /// Open `file` from `offset` for `length` bytes as a block device, and
-    /// give its path. The device goes away once whatever is mounted from it
-    /// is unmounted.
+    /// Open `file` from `offset` for `length` bytes as a read-only loop device.
     pub fn attach(file: &Path, offset: u64, length: u64) -> Result<PathBuf> {
-        let backing = File::open(file).with_context(|| format!("open {}", file.display()))?;
+        attach_mode(file, offset, length, true)
+    }
+
+    /// Open `file` from `offset` for `length` bytes as a writable loop device.
+    pub fn attach_rw(file: &Path, offset: u64, length: u64) -> Result<PathBuf> {
+        attach_mode(file, offset, length, false)
+    }
+
+    /// Detach a loop device previously returned by [`attach`] or [`attach_rw`].
+    /// Tolerates `ENXIO` ("No such device or address") which occurs when a
+    /// child script (e.g. LineageOS/crDroid `backuptool.sh`'s `umount`) already
+    /// detached the loop device via `LOOP_CLR_FD` before we close it.
+    pub fn detach(device_path: &Path) -> Result<()> {
+        let device = File::options()
+            .read(true)
+            .write(true)
+            .open(device_path)
+            .with_context(|| format!("open {}", device_path.display()))?;
+        if unsafe { libc::ioctl(device.as_raw_fd(), CLR_FD as libc::Ioctl) } < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENXIO) {
+                return Ok(());
+            }
+            return Err(err).with_context(|| format!("detach {}", device_path.display()));
+        }
+        Ok(())
+    }
+
+    fn attach_mode(file: &Path, offset: u64, length: u64, readonly: bool) -> Result<PathBuf> {
+        let backing = File::options()
+            .read(true)
+            .write(!readonly)
+            .open(file)
+            .with_context(|| format!("open {}", file.display()))?;
         let control = File::open(CONTROL).with_context(|| format!("open {CONTROL}"))?;
         let number = unsafe { libc::ioctl(control.as_raw_fd(), GET_FREE as libc::Ioctl) };
         if number < 0 {
@@ -85,7 +117,7 @@ mod android {
         config.fd = backing.as_raw_fd() as u32;
         config.info.offset = offset;
         config.info.size_limit = length;
-        config.info.flags = READ_ONLY;
+        config.info.flags = if readonly { READ_ONLY } else { 0 };
         if unsafe { libc::ioctl(device.as_raw_fd(), CONFIGURE as libc::Ioctl, &mut config) } < 0 {
             return Err(std::io::Error::last_os_error()).with_context(|| format!("point {} at {}", path.display(), file.display()));
         }

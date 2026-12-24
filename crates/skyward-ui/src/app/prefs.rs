@@ -23,6 +23,7 @@ pub enum Switch {
     WifiTransfer,
     /// Compress a backup.
     Compress,
+    ImageDirect,
     /// Read a backup back once it is written.
     Verify,
     /// Check the install ZIP's whole-file signature.

@@ -68,6 +68,9 @@ mod standalone;
 #[cfg(any(target_os = "android", test))]
 mod retrofit;
 #[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", all(target_os = "linux", test)))]
+mod twrp;
+#[cfg(target_os = "android")]
 mod ui;
 #[cfg(any(target_os = "android", all(target_os = "linux", test)))]
 mod aera;
@@ -258,6 +261,10 @@ fn main() -> Result<()> {
     }
     // Install scripts run the commands linked to this binary by their names.
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    #[cfg(target_os = "android")]
+    if name == "twrp" {
+        return twrp::run(args);
+    }
     if let Some(code) = skyward_install::commands::run(name, &args) {
         std::process::exit(code);
     }
@@ -605,8 +612,8 @@ fn mount_raphael_wlan_firmware() -> Result<bool> {
 /// kernel log and still end the process, which init then starts again.
 fn unsupported_request(work: &bcb::Work, retrofit: bool) -> Option<&'static str> {
     use bcb::Work;
-    if matches!(work, Work::WipeAb { .. } | Work::UnshareBlocks | Work::SwitchSystem { .. } | Work::SystemStopped) {
-        return Some("Raphael does not support A/B or second-system requests");
+    if matches!(work, Work::WipeAb { .. } | Work::UnshareBlocks) {
+        return Some("Raphael does not support A/B wipe or unshare-blocks requests");
     }
     if retrofit && matches!(work, Work::Update(_) | Work::Sideload { .. } | Work::Rescue) {
         return Some("Raphael retrofit: use the ROM's recovery for package installation");

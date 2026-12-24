@@ -128,9 +128,6 @@ impl App {
                 }
                 self.settle_page();
                 self.refresh();
-                if left == Screen::Decrypt && self.screen() == Screen::Wallpaper {
-                    return vec![Effect::ReadWallpapers];
-                }
                 if left == Screen::Decrypt && self.screen() == Screen::FilePlaces && self.state.data.storage_open() {
                     return self.browse_files(FileLocation::Storage);
                 }
@@ -142,21 +139,23 @@ impl App {
                     self.refresh();
                 }
             }
-            Action::ReadWallpapers => return vec![Effect::ReadWallpapers],
-            Action::PickWallpaper(index) => {
-                if self.state.data.storage_open()
-                    && let Some(name) = self.state.wallpapers.as_ref().ok().and_then(|names| names.get(index))
+            Action::SelectPicture(target) if self.screen() == Screen::Wallpaper => {
+                self.open(Screen::FilePlaces);
+                self.state.picture_target = Some(target);
+            }
+            Action::ConfirmPicture if self.screen() == Screen::Media => {
+                if let Some(target) = self.state.picture_target
+                    && let Some(view) = self.state.media.as_ref().filter(|view| view.kind == crate::media::Kind::Image && view.status.is_none())
+                    && let Some(frame) = &view.frame
                 {
-                    return vec![Effect::SetWallpaper(Some(name.clone()))];
+                    let picture = crate::wallpaper::Wallpaper::from_frame(frame, (self.w, self.h));
+                    return vec![Effect::SavePicture { target, picture: Some((view.name.clone(), picture)) }];
                 }
             }
-            Action::ClearWallpaper => return vec![Effect::SetWallpaper(None)],
-            Action::SetSplash => {
-                if let Some((name, _)) = &self.state.wallpaper {
-                    return vec![Effect::SetSplash(Some(name.clone()))];
-                }
+            Action::ResetPicture(target) if self.screen() == Screen::Wallpaper => {
+                return vec![Effect::SavePicture { target, picture: None }];
             }
-            Action::ClearSplash => return vec![Effect::SetSplash(None)],
+            Action::SelectPicture(_) | Action::ConfirmPicture | Action::ResetPicture(_) => (),
             // The switch moves at once; the runtime then tells how the WLAN
             // came up, or went off.
             Action::Toggle(Switch::Wlan) => {
@@ -209,6 +208,7 @@ impl App {
                     Switch::FileTransfer => &mut self.state.file_transfer,
                     Switch::WifiTransfer => &mut self.state.wifi_transfer,
                     Switch::Compress => &mut self.state.compress,
+                    Switch::ImageDirect => &mut self.state.image_direct,
                     Switch::Verify => &mut self.state.verify,
                     Switch::Signature => &mut self.state.check_signature,
                     Switch::VerifyInstall => &mut self.state.verify_install,
@@ -1127,12 +1127,12 @@ impl App {
                 let verify = s.verify;
                 let backup = if let Some(password) = password {
                     Effect::BackupProtected { parts: s.backup, images: s.backup_images_selected.iter().cloned().collect(),
-                        place: s.backup_to, compress: s.compress, verify, password }
+                        place: s.backup_to, compress: s.compress, image_direct: s.image_direct, verify, password }
                 } else if s.backup_images_selected.is_empty() {
-                    Effect::Backup { parts: s.backup, place: s.backup_to, compress: s.compress, verify }
+                    Effect::Backup { parts: s.backup, place: s.backup_to, compress: s.compress, image_direct: s.image_direct, verify }
                 } else {
                     Effect::BackupWithImages { parts: s.backup, images: s.backup_images_selected.iter().cloned().collect(),
-                        place: s.backup_to, compress: s.compress, verify }
+                        place: s.backup_to, compress: s.compress, image_direct: s.image_direct, verify }
                 };
                 fx.push(backup);
             }

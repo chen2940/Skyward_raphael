@@ -15,7 +15,7 @@ use skyward_ui::app::{
 use skyward_ui::fmt::TimeZone;
 use skyward_ui::{Canvas, Lang};
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -99,6 +99,11 @@ pub(super) fn export_logs(recovery: bool, kernel: bool, into: &Path, zone: &Time
         }
         if kernel {
             save("kernel.log", skyward_sys::kernel_log()?.as_bytes())?;
+            match previous_kernel_logs(&save) {
+                Ok(0) => save("previous-boot-status.txt", b"No previous kernel logs found.\n")?,
+                Ok(_) => {}
+                Err(error) => save("previous-boot-status.txt", format!("{error:#}\n").as_bytes())?,
+            }
         }
         Ok(())
     })();
@@ -109,6 +114,53 @@ pub(super) fn export_logs(recovery: bool, kernel: bool, into: &Path, zone: &Time
         };
     }
     Ok(folder)
+}
+
+fn previous_kernel_logs(save: &impl Fn(&str, &[u8]) -> Result<()>) -> Result<usize> {
+    let pstore = Path::new("/sys/fs/pstore");
+    let mut saved = 0;
+    let read_log = |path: &Path, name: &str| -> Result<bool> {
+        let file = match fs::File::open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error).with_context(|| format!("open {}", path.display())),
+        };
+        let mut contents = Vec::new();
+        file.take(8 << 20).read_to_end(&mut contents).with_context(|| format!("read {}", path.display()))?;
+        save(name, &contents)?;
+        Ok(true)
+    };
+    saved += usize::from(read_log(Path::new("/proc/last_kmsg"), "last_kmsg.log")?);
+    if !pstore.is_dir() {
+        return Ok(saved);
+    }
+    let mounted_here = match mount::visible(pstore)? {
+        Some(at) if at.filesystem == "pstore" => false,
+        Some(at) => anyhow::bail!("unexpected {} mount at {}", at.filesystem, pstore.display()),
+        None => {
+            mount::mount(Path::new("pstore"), pstore, "pstore", &[
+                "ro".into(), "nosuid".into(), "nodev".into(), "noexec".into(),
+            ])?;
+            true
+        }
+    };
+    let result = (|| -> Result<usize> {
+        for entry in fs::read_dir(pstore).context("list previous kernel logs")? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if (name.starts_with("dmesg-") || name.starts_with("console-")) && entry.file_type()?.is_file() {
+                saved += usize::from(read_log(&entry.path(), &format!("pstore-{name}.log"))?);
+            }
+        }
+        Ok(saved)
+    })();
+    if mounted_here {
+        let cleanup = mount::umount(pstore);
+        result.and_then(|saved| cleanup.map(|()| saved))
+    } else {
+        result
+    }
 }
 
 /// Save `frame`, what the panel shows, as a picture named for when it was
@@ -160,8 +212,7 @@ pub(super) fn prepare_storage_folders() -> Result<()> {
     if !mount::visible(sdcard)?.is_some_and(|volume| !volume.read_only) {
         return Ok(());
     }
-    let wallpaper = Path::new(skyward_ui::wallpaper::SOURCE).strip_prefix(sdcard)?;
-    for folder in [Path::new(STORAGE_LOGS), Path::new(skyward_backup::FOLDER), wallpaper, Path::new(SCREENSHOTS),
+    for folder in [Path::new(STORAGE_LOGS), Path::new(skyward_backup::FOLDER), Path::new(SCREENSHOTS),
         Path::new(crate::aera::DIRECTORY), Path::new("Skyward/Download"), Path::new(skyward_ui::app::BOOT_TARGET_FOLDER)] {
         let at = sdcard.join(folder);
         if let Err(error) = crate::usb_output::ensure_storage_dirs(sdcard, &at, |path| {

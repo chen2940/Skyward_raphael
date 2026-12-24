@@ -5,7 +5,6 @@ use std::io::{Cursor, Write};
 use std::path::{Component, Path};
 use std::sync::Arc;
 
-pub const SOURCE: &str = "/sdcard/Skyward/wallpaper";
 pub const MAX_FILE: usize = 24 * 1024 * 1024;
 const MAX_PIXELS: u64 = 20_000_000;
 const MAX_EDGE: u32 = 8192;
@@ -26,12 +25,10 @@ pub(crate) struct Backdrop {
     pixels: Vec<u8>,
 }
 
-pub fn image_name(name: &str) -> bool {
+pub(crate) fn image_name(name: &str) -> bool {
     name.len() <= 255 && !name.chars().any(char::is_control)
         && matches!(Path::new(name).components().next(), Some(Component::Normal(part)) if part == name)
-        && Path::new(name).extension().and_then(|ext| ext.to_str()).is_some_and(|ext| {
-            ["jpg", "jpeg", "png"].iter().any(|kind| ext.eq_ignore_ascii_case(kind))
-        })
+        && crate::media::Kind::from_name(name) == Some(crate::media::Kind::Image)
 }
 
 fn check_size(width: u32, height: u32) -> Result<()> {
@@ -81,6 +78,28 @@ impl Wallpaper {
 
         let (source_width, source_height, bytes, channels, cmyk) = image;
         ensure!(bytes.len() >= source_width as usize * source_height as usize * channels, "incomplete wallpaper pixels");
+        Ok(Self::crop((source_width, source_height), screen, |index| {
+            let start = index * channels;
+            match &bytes[start..start + channels] {
+                [grey] => [*grey, *grey, *grey, 255],
+                [grey, alpha] => [*grey, *grey, *grey, *alpha],
+                [red, green, blue] => [*red, *green, *blue, 255],
+                [cyan, magenta, yellow, black] if cmyk => {
+                    let rgb = |ink: u8| ((255 - u16::from(ink)) * (255 - u16::from(*black)) / 255) as u8;
+                    [rgb(*cyan), rgb(*magenta), rgb(*yellow), 255]
+                }
+                [red, green, blue, alpha] => [*red, *green, *blue, *alpha],
+                _ => unreachable!(),
+            }
+        }))
+    }
+
+    pub(crate) fn from_frame(frame: &crate::media::Frame, screen: (u32, u32)) -> Self {
+        let pixels = frame.rgba_pixels();
+        Self::crop(frame.size(), screen, |index| pixels[index])
+    }
+
+    fn crop((source_width, source_height): (u32, u32), screen: (u32, u32), sample: impl Fn(usize) -> [u8; 4]) -> Self {
         let scale = (MAX_SAVED_WIDTH as f64 / screen.0 as f64)
             .min(MAX_SAVED_HEIGHT as f64 / screen.1 as f64).min(1.0);
         let (width, height) = ((screen.0 as f64 * scale).round().max(1.0) as u32,
@@ -89,23 +108,10 @@ impl Wallpaper {
         let mut pixels = Vec::with_capacity(width as usize * height as usize * 4);
         for y in ys {
             for &x in &xs {
-                let start = (y * source_width as usize + x) * channels;
-                let sample = &bytes[start..start + channels];
-                let rgba = match sample {
-                    [grey] => [*grey, *grey, *grey, 255],
-                    [grey, alpha] => [*grey, *grey, *grey, *alpha],
-                    [red, green, blue] => [*red, *green, *blue, 255],
-                    [cyan, magenta, yellow, black] if cmyk => {
-                        let rgb = |ink: u8| ((255 - u16::from(ink)) * (255 - u16::from(*black)) / 255) as u8;
-                        [rgb(*cyan), rgb(*magenta), rgb(*yellow), 255]
-                    }
-                    [red, green, blue, alpha] => [*red, *green, *blue, *alpha],
-                    _ => unreachable!(),
-                };
-                pixels.extend_from_slice(&rgba);
+                pixels.extend_from_slice(&sample(y * source_width as usize + x));
             }
         }
-        Ok(Self { width, height, pixels: pixels.into() })
+        Self { width, height, pixels: pixels.into() }
     }
 
     pub fn write_png(&self, output: impl Write) -> Result<()> {
@@ -443,10 +449,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn source_accepts_only_image_basenames() {
+    fn picker_accepts_only_supported_image_basenames() {
         assert!(image_name("山水.JpEg"));
         assert!(image_name("paper.png"));
-        for bad in ["../paper.png", "/paper.png", "dir/paper.jpg", "paper.webp", "paper\n.png"] {
+        assert!(image_name("paper.webp"));
+        for bad in ["../paper.png", "/paper.png", "dir/paper.jpg", "song.mp3", "paper\n.png"] {
             assert!(!image_name(bad), "{bad:?}");
         }
     }

@@ -37,7 +37,12 @@ impl Encryption {
             .iter()
             .find_map(|(theirs, kernels)| (*theirs == name).then_some(*kernels))
             .with_context(|| format!("no cipher here is the {name} the phone names"))?;
-        Ok(Some(Encryption { cipher: cipher.to_string(), wrapped: rest == "wrappedkey_v0" }))
+        let wrapped = match rest {
+            "" => false,
+            "wrappedkey_v0" => true,
+            _ => anyhow::bail!("unsupported metadata encryption option: {rest}"),
+        };
+        Ok(Some(Encryption { cipher: cipher.to_string(), wrapped }))
     }
 }
 
@@ -52,6 +57,10 @@ pub fn whole(entries: &[Entry]) -> Result<Option<(&Entry, Encryption)>> {
             return Ok(Some((entry, encryption)));
         }
     }
+    anyhow::ensure!(
+        legacy_qti_ice(entries) || entries.iter().all(|entry| entry.extra("keydirectory").is_none()),
+        "the installed fstab supplies a metadata key directory without an explicit metadata encryption mode"
+    );
     Ok(None)
 }
 
@@ -65,14 +74,31 @@ pub fn files(entries: &[Entry]) -> bool {
 /// Whether the table explicitly describes userdata without encryption.
 /// Legacy footer/key-location flags are also reason to leave it alone.
 pub fn plain_data(entries: &[Entry]) -> Result<bool> {
-    Ok(!entries.is_empty() && !files(entries) && whole(entries)?.is_none()
+    Ok(!entries.is_empty() && !files(entries)
         && !entries.iter().flat_map(|entry| &entry.extras).any(|flag| {
             matches!(flag.split('=').next(), Some("encryptable" | "forceencrypt" | "forcefdeorfbe" | "keydirectory"))
-        }))
+        }) && whole(entries)?.is_none())
 }
 
 pub fn legacy_qti_ice(entries: &[Entry]) -> bool {
     entries.iter().any(|entry| entry.extra("fileencryption") == Some("ice") && entry.extras.iter().any(|flag| flag == "wrappedkey"))
+}
+
+pub const RAPHAEL_ICE_KEY_DIRECTORY: &str = "/metadata/vold/metadata_encryption";
+
+pub fn raphael_optional_ice(entries: &[Entry]) -> bool {
+    !entries.is_empty() && entries.iter().all(|entry| {
+        entry.mount_point == "/data"
+            && matches!(entry.device.as_str(), "/dev/block/bootdevice/by-name/userdata" | "/dev/block/by-name/userdata")
+            && matches!(entry.filesystem.as_str(), "ext4" | "f2fs")
+            && entry.options.iter().any(|option| option == "inlinecrypt")
+            && entry.extras.iter().any(|flag| flag == "wrappedkey")
+            && entry.extras.iter().filter_map(|flag| flag.strip_prefix("encryptable=")).eq(["ice"])
+            && entry.extras.iter().filter_map(|flag| flag.strip_prefix("keydirectory=")).eq([RAPHAEL_ICE_KEY_DIRECTORY])
+            && !entry.extras.iter().any(|flag| matches!(flag.split('=').next(),
+                Some("metadata_encryption" | "fileencryption" | "forceencrypt" | "forcefdeorfbe" |
+                    "logical" | "slotselect" | "slotselect_other" | "recoveryonly")))
+    })
 }
 
 /// Whether the system makes the partition an entry names afresh as it
@@ -126,6 +152,45 @@ mod tests {
     }
 
     #[test]
+    fn optional_raphael_ice_does_not_relax_generic_metadata_validation() {
+        let extras = "encryptable=ice,wrappedkey,keydirectory=/metadata/vold/metadata_encryption";
+        let original = entry(extras);
+        assert!(raphael_optional_ice(std::slice::from_ref(&original)));
+        assert!(whole(std::slice::from_ref(&original)).is_err());
+        assert!(!plain_data(std::slice::from_ref(&original)).unwrap());
+        for extra in ["metadata_encryption=aes-256-xts", "fileencryption=ice",
+            "forcefdeorfbe=footer", "keydirectory=/other", "encryptable=footer", "logical"]
+        {
+            assert!(!raphael_optional_ice(&[original.clone(), entry(&format!("{extras},{extra}"))]));
+        }
+        let mut wrong_volume = original;
+        wrong_volume.device = "/dev/block/by-name/system".into();
+        assert!(!raphael_optional_ice(&[wrong_volume]));
+    }
+
+    #[test]
+    #[ignore = "needs Raphael vendor image fixtures and debugfs in WSL"]
+    fn crdroid_8_8_and_miui_10_from_real_vendor_images() -> Result<()> {
+        use std::process::Command;
+        let root = std::env::var_os("SKYWARD_RAPHAEL_VENDOR_FIXTURES")
+            .context("set SKYWARD_RAPHAEL_VENDOR_FIXTURES")?;
+        for (image, expected) in [("cr-vendor.img", true), ("mi-vendor.img", false)] {
+            let path = Path::new(&root).join(image);
+            let output = Command::new("debugfs").args(["-R", "cat /etc/fstab.qcom"]).arg(path).output()?;
+            anyhow::ensure!(output.status.success(), "cannot read fstab from {image}");
+            let table = skyward_block::fstab::entries(std::str::from_utf8(&output.stdout)?);
+            let entries: Vec<_> = table.into_iter().filter(|entry| entry.mount_point == "/data").collect();
+            anyhow::ensure!(!entries.is_empty(), "no /data fstab entry in {image}");
+            assert_eq!(raphael_optional_ice(&entries), expected, "{image}");
+            if expected {
+                assert!(whole(&entries).is_err());
+                assert!(entries.iter().any(|entry| entry.filesystem == "f2fs" && made_afresh(entry)));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn the_phones_own_words_for_the_cipher_become_the_kernels() {
         let e = entry("metadata_encryption=aes-256-xts:wrappedkey_v0,keydirectory=/metadata/vold/metadata_encryption");
         assert_eq!(Encryption::of(&e).unwrap(), Some(Encryption { cipher: "aes-xts-plain64".into(), wrapped: true }));
@@ -142,8 +207,18 @@ mod tests {
     #[test]
     fn a_cipher_or_a_key_the_phone_does_not_name_is_an_error() {
         assert!(Encryption::of(&entry("metadata_encryption=rot13")).is_err());
+        assert!(Encryption::of(&entry("metadata_encryption=aes-256-xts:unknown")).is_err());
         assert!(whole(&[entry("quota"), entry("metadata_encryption=rot13")]).is_err());
         assert!(key_dir(&entry("quota")).is_err());
+    }
+
+    #[test]
+    fn a_metadata_key_directory_without_a_mode_never_opens_raw_userdata() {
+        let implicit = entry("fileencryption=aes-256-xts:aes-256-cts:v2+inlinecrypt_optimized,keydirectory=/metadata/vold/metadata_encryption");
+        assert!(whole(std::slice::from_ref(&implicit)).unwrap_err().to_string().contains("without an explicit metadata encryption mode"));
+        assert!(!plain_data(&[implicit]).unwrap());
+        let legacy = entry("fileencryption=ice,wrappedkey,keydirectory=/metadata/vold/metadata_encryption");
+        assert!(whole(&[legacy]).unwrap().is_none());
     }
 
     /// What a phone's table says of its data partition, as the phone's

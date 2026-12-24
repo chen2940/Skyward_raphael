@@ -27,39 +27,54 @@ const OLD_SYSTEM_BYTES: u64 = skyward_block::loopdev::RAPHAEL_OLD_SYSTEM_LENGTH;
 const SECTOR: u64 = 512;
 
 /// sysfs uses 512-byte sectors even when the disk's GPT uses 4096-byte LBAs.
-pub fn is_expanded_layout() -> Result<bool> {
+fn expanded_userdata_gap() -> Result<Option<u64>> {
     let cust = Path::new(BY_NAME).join("cust");
+    let vendor = Path::new(BY_NAME).join("vendor");
     if !cust.exists() || fs::canonicalize(&cust)? != Path::new("/dev/block/sda30") {
-        return Ok(false);
+        return Ok(None);
+    }
+    if !vendor.exists() || fs::canonicalize(vendor)? != Path::new("/dev/block/sde53")
+        || fs::read_to_string("/sys/class/block/sde53/start")?.trim().parse::<u64>()? != 960 * MIB / SECTOR
+        || skyward_block::size_bytes(VENDOR)? != OLD_VENDOR_BYTES + OLD_SYSTEM_BYTES
+    {
+        return Ok(None);
     }
     let cust_start: u64 = fs::read_to_string("/sys/class/block/sda30/start")?.trim().parse()?;
     let cust_size = skyward_block::size_bytes(&cust)?;
     if cust_start != 960 * MIB / SECTOR || ![1024 * MIB, 8192 * MIB].contains(&cust_size) {
-        return Ok(false);
+        return Ok(None);
     }
-    let system_start = 960 * MIB + cust_size;
-    for (label, device, offset) in [
-        ("system", "sda31", system_start),
-        ("userdata", "sda32", system_start + 6144 * MIB),
-        ("vendor", "sde53", 960 * MIB),
-    ] {
+    let data_lun = fs::canonicalize("/sys/class/block/sda")?;
+    let start = |label| -> Result<Option<u64>> {
         let partition = Path::new(BY_NAME).join(label);
-        if !partition.exists() || fs::canonicalize(partition)? != Path::new("/dev/block").join(device) {
-            return Ok(false);
+        if !partition.exists() {
+            return Ok(None);
         }
-        let start: u64 = fs::read_to_string(format!("/sys/class/block/{device}/start"))?.trim().parse()?;
-        if start != offset / SECTOR {
-            return Ok(false);
+        let (major, minor) = skyward_block::devnum(&partition)?;
+        let device = fs::canonicalize(format!("/sys/dev/block/{major}:{minor}"))?;
+        if device.parent() != Some(data_lun.as_path()) || !device.join("partition").is_file() {
+            return Ok(None);
         }
+        Ok(Some(fs::read_to_string(device.join("start"))?.trim().parse()?))
+    };
+    let system_start = (960 * MIB + cust_size) / SECTOR;
+    let system_sectors = 6144 * MIB / SECTOR;
+    if start("system")? != Some(system_start)
+        || skyward_block::size_bytes(Path::new(BY_NAME).join("system"))? != system_sectors * SECTOR
+    {
+        return Ok(None);
     }
-    Ok(skyward_block::size_bytes(Path::new(BY_NAME).join("system"))? == 6144 * MIB
-        && skyward_block::size_bytes(VENDOR)? == OLD_VENDOR_BYTES + OLD_SYSTEM_BYTES)
+    Ok(start("userdata")?.and_then(|start| start.checked_sub(system_start + system_sectors)))
+}
+
+pub fn is_expanded_layout() -> Result<bool> {
+    Ok(expanded_userdata_gap()?.is_some())
 }
 
 /// Map the old ext4 span for backup only. dm-linear keeps the original UFS
 /// inline-encryption path, while a loop device cannot read those file contents.
 pub fn old_userdata_targets() -> Result<Option<[skyward_block::dm::Target; 2]>> {
-    if !is_expanded_layout()? || skyward_block::size_bytes(Path::new(BY_NAME).join("cust"))? != 1024 * MIB {
+    if expanded_userdata_gap()? != Some(0) || skyward_block::size_bytes(Path::new(BY_NAME).join("cust"))? != 1024 * MIB {
         return Ok(None);
     }
     use skyward_block::dm::Target;
@@ -217,10 +232,10 @@ impl Services {
             .process_group(0).stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log.try_clone()?);
         let parent = std::process::id() as libc::pid_t;
         command.arg("--parent").arg(parent.to_string());
-        if let Some((sdk, hal)) = modern_profile()? {
+        if let Some((_, hal)) = modern_profile()? {
             stop_recovery_hal()?;
             stop_init_service("keystore2")?;
-            command.arg("--modern").arg(hal).arg(sdk.to_string());
+            command.arg("--modern").arg(hal);
         } else if let Err(error) = old_system_args(&mut command) {
             use std::io::Write;
             let _ = writeln!(&log, "Raphael expanded layout probe failed: {error:#}");
@@ -378,9 +393,9 @@ pub fn with_binder<T>(work: impl FnOnce(&Binder) -> Result<T>) -> Result<T, Stri
         let device = Path::new(&root).join("dev/skyward-keybinder/hwbinder");
         let deadline = Instant::now() + Duration::from_secs(13);
         let binder = loop {
-            match Binder::open_device(&device).and_then(|binder| {
-                Keymaster::open(&binder)?;
-                Gatekeeper::open_hardware(&binder)?;
+            match Binder::open_device(&device).context("open the private hardware Binder").and_then(|binder| {
+                Keymaster::open(&binder).context("connect to the installed ROM's Keymaster HAL")?;
+                Gatekeeper::open_hardware(&binder).context("connect to the installed ROM's Gatekeeper HAL")?;
                 Ok(binder)
             }) {
                 Ok(binder) => break binder,

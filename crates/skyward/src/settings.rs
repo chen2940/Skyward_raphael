@@ -8,12 +8,11 @@ use skyward_block::mount;
 use skyward_net::supplicant::Security;
 use skyward_ui::app::{SavedNetwork, Secret};
 use skyward_ui::settings::{Kept, Settings};
-use skyward_ui::wallpaper::{MAX_FILE, SOURCE, Wallpaper, image_name};
+use skyward_ui::wallpaper::{MAX_FILE, Wallpaper};
 use sha2::{Digest, Sha256};
 use crate::remembered::{self, Credentials};
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
-use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
@@ -179,33 +178,6 @@ pub fn write(settings: &Settings, raphael: bool) -> Result<()> {
 
 type SavedWallpaper = (String, Wallpaper);
 
-fn wallpaper_folder() -> std::io::Result<File> {
-    let open_dir = |path: &Path| OpenOptions::new().read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(path);
-    let skyward = open_dir(Path::new(SOURCE).parent().expect("wallpaper has a parent"))?;
-    open_dir(&Path::new(&format!("/proc/self/fd/{}", skyward.as_raw_fd())).join("wallpaper"))
-}
-
-pub fn list_wallpapers() -> Result<Vec<String>> {
-    let folder = match wallpaper_folder() {
-        Ok(folder) => folder,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error).context("open wallpaper folder"),
-    };
-    let mut names = Vec::new();
-    for entry in fs::read_dir(format!("/proc/self/fd/{}", folder.as_raw_fd()))? {
-        let entry = entry?;
-        if entry.file_type()?.is_file()
-            && let Ok(name) = entry.file_name().into_string()
-            && image_name(&name)
-        {
-            names.push(name);
-        }
-    }
-    names.sort_unstable();
-    Ok(names)
-}
-
 fn limited_image(file: File) -> Result<Vec<u8>> {
     let metadata = file.metadata()?;
     anyhow::ensure!(metadata.is_file() && metadata.len() <= MAX_FILE as u64, "invalid or oversized wallpaper file");
@@ -227,18 +199,7 @@ pub fn read_wallpaper(screen: (u32, u32)) -> Result<Option<SavedWallpaper>> {
     })
 }
 
-pub fn set_wallpaper(name: Option<String>, screen: (u32, u32)) -> Result<Option<SavedWallpaper>> {
-    let selected = if let Some(name) = name {
-        anyhow::ensure!(image_name(&name), "invalid wallpaper name");
-        let folder = wallpaper_folder().context("open wallpaper folder")?;
-        let path = Path::new(&format!("/proc/self/fd/{}", folder.as_raw_fd())).join(&name);
-        let file = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)
-            .context("open selected wallpaper")?;
-        let bytes = limited_image(file)?;
-        Some((name, Wallpaper::decode(&bytes, screen)?))
-    } else {
-        None
-    };
+pub fn set_wallpaper(selected: Option<SavedWallpaper>) -> Result<Option<SavedWallpaper>> {
     with_metadata(|| {
         metadata_writable(true)?;
         let wrote = write_wallpaper(selected.as_ref());
@@ -280,9 +241,6 @@ pub fn read_splash(raphael: bool, screen: (u32, u32)) -> Result<Option<SavedWall
 }
 
 pub fn set_splash(raphael: bool, selected: Option<&SavedWallpaper>) -> Result<Option<String>> {
-    if let Some((name, _)) = selected {
-        anyhow::ensure!(image_name(name), "invalid splash wallpaper name");
-    }
     settings_storage(raphael, true, |folder| {
         let path = folder.join(SPLASH_FILE);
         if let Some((name, wallpaper)) = selected {

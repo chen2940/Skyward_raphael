@@ -183,6 +183,16 @@ enum Cmd {
     },
 }
 
+fn link_twrp(rd: &mut Ramdisk) -> Result<()> {
+    use skyward_config::ramdisk::{TWRP, TWRP_SBIN};
+    rd.entries.retain(|entry| entry.name != TWRP && entry.name != TWRP_SBIN);
+    rd.link(TWRP, "recovery")?;
+    if rd.find("sbin").is_none_or(|entry| entry.is_dir()) {
+        rd.link(TWRP_SBIN, "../system/bin/twrp")?;
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     match Cli::parse().cmd {
         Cmd::RaphaelRamdisk { reference, aera_browser_jail, compact, prune_legacy_metadata, out } => {
@@ -267,6 +277,7 @@ fn main() -> Result<()> {
                 rd.entries.retain(|e| e.name != "res/images" && !e.name.starts_with("res/images/"));
             }
             rd.replace(paths::RECOVERY, read(&binary)?)?;
+            link_twrp(&mut rd)?;
             // Install scripts look for the commands a stock recovery lacks
             // among its programs, and its unzip there too, a link to ziptool
             // until it points here; the recovery binary is each of them.

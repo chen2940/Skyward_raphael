@@ -147,6 +147,7 @@ impl App {
             }
             Screen::FilePlaces => {
                 self.state.clip = None;
+                self.state.picture_target = None;
             }
             Screen::Choose(place) => {
                 if let Some(up) = self.state.folder(Screen::Choose(place)).up() {
@@ -316,7 +317,6 @@ impl App {
             Screen::RootModules if left == Screen::Decrypt => fx.push(Effect::ReadRootModules),
             Screen::Restore => fx.push(self.find_backups()),
             Screen::BootSwitch => fx.push(Effect::ReadBootTargets),
-            Screen::Wallpaper if left == Screen::Decrypt => fx.push(Effect::ReadWallpapers),
             Screen::Tools if left != Screen::Aera => fx.extend(self.arrive_at(Screen::Tools)),
             Screen::Filesystem | Screen::Filesystems if left == Screen::PartWork => fx.push(Effect::ReadFilesystems),
             Screen::OtherWipe if left == Screen::WipePartition => fx.push(Effect::ReadFilesystems),
@@ -346,7 +346,6 @@ impl App {
             Screen::BootSwitch => vec![Effect::ReadBootTargets],
             Screen::Root => vec![Effect::ReadRoot],
             Screen::RootModules => vec![Effect::ReadRootModules],
-            Screen::Wallpaper => vec![Effect::ReadWallpapers],
             Screen::Mount => vec![Effect::ReadMounts],
             Screen::Filesystems => vec![Effect::ReadFilesystems],
             Screen::Wipe | Screen::OtherWipe => {

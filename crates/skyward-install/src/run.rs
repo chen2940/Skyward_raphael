@@ -53,7 +53,7 @@ const RECOVERY_BIN: &str = "/system/bin/recovery";
 const SCRIPT_PATH: &str = "/sbin:/system/bin:/system/xbin:/vendor/bin:/bin";
 /// Built-in commands exposed in `/sbin` so TWRP/OrangeFox scripts find them
 /// ahead of stock recovery tools regardless of sealed ramdisk symlinks.
-const SBIN_BUILTINS: [&str; 6] = ["7za", "7z", "zstd", "unzstd", "zstdcat", "unzip"];
+const SBIN_BUILTINS: [&str; 7] = ["7za", "7z", "zstd", "unzstd", "zstdcat", "unzip", "twrp"];
 
 /// How long what an install script leaves running may keep its output open
 /// once the script has ended, before it is ended too; and after that, how
@@ -77,6 +77,16 @@ impl Installer {
     /// `options` say what else the install does.
     pub fn start(detach: Detach, options: Options) -> Result<Installer> {
         Installer::spawn(Origin::Computer, detach, options, run)
+    }
+
+    pub fn start_after(detach: Detach, options: Options, delay: Duration) -> Result<Installer> {
+        Installer::spawn(Origin::Computer, detach, options, move |ctx| {
+            thread::sleep(delay);
+            if ctx.shared.cancelled() {
+                return Outcome::Cancelled;
+            }
+            run(ctx)
+        })
     }
 
     /// Install the file at `path`, from a thread of its own; `detach` and
@@ -1198,6 +1208,7 @@ fn run_binary(ctx: &Context, private_mounts: bool, system: Option<RaphaelSystem>
         .env("ZIPFILE", fuse::PACKAGE)
         .env("BOOTMODE", "false")
         .env("IS_RECOVERY", "true")
+        .env(skyward_config::ramdisk::INSTALLER_MOUNT_NAMESPACE, if private_mounts { "private" } else { "shared" })
         .stdin(Stdio::null())
         .stdout(Stdio::from(output_write))
         .stderr(Stdio::from(error_write));

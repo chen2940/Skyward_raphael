@@ -90,6 +90,7 @@ pub struct Backup {
     /// Where it goes: storage, or usb_drive.
     pub to: String,
     pub compress: bool,
+    pub image_direct: bool,
     pub verify: bool,
 }
 
@@ -160,6 +161,7 @@ impl Settings {
                 }
                 .to_string(),
                 compress: state.compress,
+                image_direct: state.image_direct,
                 verify: state.verify,
             },
             logs: Logs { kinds: names(&state.logs, &LOGS), to: LOG_PLACES[state.logs_to].to_string() },
@@ -229,6 +231,7 @@ impl Settings {
             _ => {}
         }
         state.compress = self.backup.compress;
+        state.image_direct = self.backup.image_direct;
         state.verify = self.backup.verify;
         state.logs = picked(&self.logs.kinds, &LOGS);
         if let Some(at) = LOG_PLACES.iter().position(|place| *place == self.logs.to) {

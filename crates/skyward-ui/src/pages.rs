@@ -221,7 +221,7 @@ fn hits(rects: &[Rect], actions: &[Action]) -> Vec<Hit> {
 
 /// Recovery home, laid out like the Settings root: title, search, a device
 /// card, then grouped entries. The status bar carries the readings: the
-/// slot, the data partition's lock and the battery's temperature.
+/// partition layout, the data partition's lock and the battery's temperature.
 pub fn home(cx: &Ctx) -> Frame {
     let (t, f, i, l) = (cx.t, cx.f, cx.info, cx.state.lang);
     let mut c = long_page(cx);
@@ -1279,62 +1279,31 @@ pub fn wallpaper(cx: &Ctx) -> Frame {
     let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
     let mut c = long_page(cx);
     let top = t.m.content_top;
-    let current = s.wallpaper.as_ref().map_or(l.pick(crate::texts::ext::DEFAULT_BG), |(name, _)| name.as_str());
-    let mut set_splash = Row::new(l.pick(crate::texts::ext::SET_AS_SPLASH));
-    if s.wallpaper.is_none() {
-        set_splash = set_splash
-            .subtitle(l.pick(crate::texts::ext::SELECT_WALLPAPER_FIRST))
-            .tint(t.pal.subtitle);
-    }
-    let controls = widgets::list(&mut c, t, f, top, &[
-        Row::new(l.pick(crate::texts::ext::CURRENT_WALLPAPER)).subtitle(current).trail(Trail::None),
-        set_splash,
-        Row::new(l.pick(crate::texts::ext::RESTORE_DEFAULT_BG)),
-    ]);
     let mut out = Vec::new();
-    if s.wallpaper.is_some() {
-        out.push(Hit { rect: controls.rows[1], action: Action::SetSplash });
-    }
-    out.push(Hit { rect: controls.rows[2], action: Action::ClearWallpaper });
-    let mut y = widgets::section(&mut c, t, f, controls.bottom, l.pick(crate::texts::ext::STARTUP_SPLASH));
-    let current_splash = s.splash.as_deref().unwrap_or(l.pick(crate::texts::ext::DEFAULT_SPLASH));
-    let mut clear_splash = Row::new(l.pick(crate::texts::ext::RESTORE_DEFAULT_SPLASH));
-    if s.splash.is_none() {
-        clear_splash = clear_splash.tint(t.pal.subtitle);
-    }
-    let splash_card = widgets::list(&mut c, t, f, y, &[
-        Row::new(l.pick(crate::texts::ext::CURRENT_SPLASH)).subtitle(current_splash).trail(Trail::None),
-        clear_splash,
-    ]);
-    if s.splash.is_some() {
-        out.push(Hit { rect: splash_card.rows[1], action: Action::ClearSplash });
-    }
-    y = widgets::footnote(&mut c, t, f, splash_card.bottom, l.pick(crate::texts::ext::SPLASH_FALLBACK_NOTE));
-    y = widgets::footnote(&mut c, t, f, y, crate::wallpaper::SOURCE);
-    y += t.m.card_gap;
-    if !s.data.storage_open() {
-        y = widgets::footnote(&mut c, t, f, y, l.pick(crate::texts::ext::WALLPAPER_UNLOCK_HINT));
-        let unlock = widgets::list(&mut c, t, f, y, &[Row::new(l.pick(texts::page::DECRYPT))]);
-        out.extend(hits(&unlock.rows, &[Action::Open(Screen::Decrypt)]));
-        return Frame::new(t, fit(c, t, unlock.bottom), out, wallpaper_title(l), top);
-    }
-    let button = Some((widgets::Glyph::Refresh, Action::ReadWallpapers));
-    match &s.wallpapers {
-        Ok(names) if !names.is_empty() => {
-            let row_top = y.round();
-            let row_height = t.m.dp(64.0).round();
-            let rows = Rows { edges: (0..=names.len()).map(|i| row_top + i as f32 * row_height).collect(), action: Some(Action::PickWallpaper) };
-            Frame { rows: Some(rows), button, ..Frame::new(t, fit(c, t, row_top), out, wallpaper_title(l), top) }
+    let mut y = top;
+    use crate::app::PictureTarget;
+    use crate::texts::ext;
+    for (target, title, current, default) in [
+        (PictureTarget::Wallpaper, ext::PICTURE_WALLPAPER, s.wallpaper.as_ref().map(|(name, _)| name.as_str()), ext::DEFAULT_BG),
+        (PictureTarget::Splash, ext::STARTUP_SPLASH, s.splash.as_deref(), ext::DEFAULT_SPLASH),
+    ] {
+        y = widgets::section(&mut c, t, f, y, l.pick(title));
+        let mut reset = Row::new(l.pick(ext::PICTURE_RESET)).icon(BLUE, Icon::Restore);
+        if current.is_none() {
+            reset = reset.tint(t.pal.subtitle).trail(Trail::None);
         }
-        other => {
-            let note = match other {
-                Ok(_) => l.pick(crate::texts::ext::WALLPAPER_FOLDER_HINT),
-                Err(why) => why.as_str(),
-            };
-            y = widgets::footnote(&mut c, t, f, y, note);
-            Frame { button, ..Frame::new(t, fit(c, t, y), out, wallpaper_title(l), top) }
+        let card = widgets::list(&mut c, t, f, y, &[
+            Row::new(l.pick(ext::PICTURE_CURRENT)).subtitle(current.unwrap_or(l.pick(default))).trail(Trail::None),
+            Row::new(l.pick(ext::PICTURE_CHOOSE)).icon(BLUE, Icon::Folder),
+            reset,
+        ]);
+        out.push(Hit { rect: card.rows[1], action: Action::SelectPicture(target) });
+        if current.is_some() {
+            out.push(Hit { rect: card.rows[2], action: Action::ResetPicture(target) });
         }
+        y = card.bottom;
     }
+    Frame::new(t, fit(c, t, y), out, wallpaper_title(l), top)
 }
 
 pub fn wifi_transfer(cx: &Ctx) -> Frame {
@@ -3005,10 +2974,14 @@ pub fn backup(cx: &Ctx) -> Frame {
         Row::new(l.pick(crate::texts::ext::PWD_ENCRYPTION))
             .subtitle(l.pick(crate::texts::ext::PWD_FORGOT_WARNING))
             .trail(Trail::Switch(s.encrypt_backup)),
+        Row::new(l.pick(texts::backup::IMAGE_DIRECT))
+            .subtitle(l.pick(texts::backup::IMAGE_DIRECT_NOTE))
+            .trail(Trail::Switch(s.image_direct)),
     ]);
     out.push(Hit { rect: options.rows[0], action: Action::Toggle(Switch::Compress) });
     out.push(Hit { rect: options.rows[1], action: Action::Toggle(Switch::Verify) });
     out.push(Hit { rect: options.rows[2], action: Action::ToggleBackupEncryption });
+    out.push(Hit { rect: options.rows[3], action: Action::Toggle(Switch::ImageDirect) });
     let mut y = widgets::footnote(&mut c, t, f, options.bottom, l.pick(texts::backup::NOTE));
     if s.only_a_internal_backup {
         y = widgets::footnote(&mut c, t, f, y, l.pick(crate::texts::ext::BACKUP_INTERNAL_WIPE_NOTE));
@@ -4452,7 +4425,10 @@ pub fn media(cx: &Ctx) -> Frame {
             }
         }
     }
-    Frame { header: false, ..Frame::new(theme, canvas, controls, lang.pick(crate::texts::ext::MEDIA_VIEWER), theme.m.content_top) }
+    let button = (cx.state.picture_target.is_some() && cx.state.media.as_ref().is_some_and(|view| {
+        view.kind == crate::media::Kind::Image && view.frame.is_some() && view.status.is_none()
+    })).then_some((widgets::Glyph::Done, Action::ConfirmPicture));
+    Frame { header: false, button, ..Frame::new(theme, canvas, controls, lang.pick(crate::texts::ext::MEDIA_VIEWER), theme.m.content_top) }
 }
 
 pub fn file_places(cx: &Ctx) -> Frame {
@@ -4464,7 +4440,8 @@ pub fn file_places(cx: &Ctx) -> Frame {
         Row::new(file_location_name(state.lang, location)).icon(BLUE, icon).subtitle(location.root())
     }).collect::<Vec<_>>();
     let card = widgets::list(&mut canvas, theme, fonts, top, &rows);
-    Frame::new(theme, fit(canvas, theme, card.bottom), hits(&card.rows, &locations.map(Action::BrowseFiles)), state.lang.pick(texts::page::FILES), top)
+    let title = if state.picture_target.is_some() { texts::ext::PICTURE_CHOOSE } else { texts::page::FILES };
+    Frame::new(theme, fit(canvas, theme, card.bottom), hits(&card.rows, &locations.map(Action::BrowseFiles)), state.lang.pick(title), top)
 }
 
 /// The file manager, every entry of the folder shown, folders first.
@@ -4472,8 +4449,8 @@ pub fn files(cx: &Ctx) -> Frame {
     let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
     // An entry picked to copy or move goes to the folder shown, from the
     // bar held at the bottom.
-    let available = s.file_location.available(s);
-    let dock = s.clip.as_ref().filter(|_| available).map(|clip| {
+    let file_controls = s.picture_target.is_none() && s.file_location.available(s);
+    let dock = s.clip.as_ref().filter(|_| file_controls).map(|clip| {
         let go = l.pick(match clip.op {
             FileOp::Copy => texts::files::COPY_HERE,
             FileOp::Move => texts::files::MOVE_HERE,
@@ -4481,8 +4458,8 @@ pub fn files(cx: &Ctx) -> Frame {
         let (canvas, rects) = widgets::dock_bar(t, f, files::overlay(t), &[l.pick(texts::common::CANCEL), go]);
         Dock { canvas, hits: hits(&rects, &[Action::Unpick, Action::Paste]) }
     });
-    let button = available.then_some((widgets::Glyph::More, Action::FileMenu));
-    let popup = (available && s.file_menu).then(|| file_menu(cx));
+    let button = file_controls.then_some((widgets::Glyph::More, Action::FileMenu));
+    let popup = (file_controls && s.file_menu).then(|| file_menu(cx));
     let root = if s.file_location == FileLocation::Root { l.pick(texts::files::ROOT) } else { file_location_name(l, s.file_location) };
     let path = if s.file_location == FileLocation::Root { s.files.path.as_str() } else {
         s.files.path.strip_prefix(s.file_location.root()).unwrap_or("").trim_start_matches('/')
@@ -4650,23 +4627,6 @@ fn listing(
 /// drawn as the row comes into view.
 pub fn row(screen: Screen, cx: &Ctx, i: usize, c: &mut Canvas) {
     match screen {
-        Screen::Wallpaper => {
-            let (t, f, s) = (cx.t, cx.f, cx.state);
-            let name = &s.wallpapers.as_ref().expect("listed wallpapers")[i];
-            c.clear(t.pal.bg);
-            let selected = s.wallpaper.as_ref().is_some_and(|(current, _)| current == name);
-            let is_splash = s.splash.as_deref() == Some(name.as_str());
-            let detail = match (selected, is_splash) {
-                (true, true) => format!("{}  ·  {}", s.lang.pick(crate::texts::ext::APPLIED), s.lang.pick(crate::texts::ext::STARTUP_SPLASH)),
-                (true, false) => s.lang.pick(crate::texts::ext::APPLIED).to_string(),
-                (false, true) => s.lang.pick(crate::texts::ext::STARTUP_SPLASH).to_string(),
-                (false, false) => String::new(),
-            };
-            let width = c.w as f32 - 2.0 * t.m.margin;
-            c.fill_round_rect(t.m.margin, t.m.dp(3.0), width, c.h as f32 - t.m.dp(6.0), t.m.dp(12.0), t.pal.card);
-            c.text_vc(&f.body, name, t.m.margin + t.m.dp(12.0), c.h as f32 * 0.4, t.m.dp(16.0), t.pal.text, Some(width - t.m.dp(24.0)));
-            c.text_vc(&f.body, &detail, t.m.margin + t.m.dp(12.0), c.h as f32 * 0.73, t.m.dp(12.0), t.pal.subtitle, Some(width - t.m.dp(24.0)));
-        }
         Screen::Files | Screen::Choose(_) => {
             let folder = cx.state.folder(screen);
             let entries = folder.entries.as_ref().expect("a folder listed draws its rows");

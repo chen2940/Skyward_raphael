@@ -75,6 +75,7 @@ fn embedded_ksu(boot: &mut (impl Read + Seek), length: u64) -> Result<(bool, Opt
     let mut reader = open_kernel_reader(boot, length)?;
     let mut found = false;
     let mut version = None;
+    let mut legacy = false;
     let overlap = 64usize;
     let mut buf = vec![0u8; 64 * 1024 + overlap];
     let (mut tail, mut total) = (0usize, 0_u64);
@@ -90,14 +91,22 @@ fn embedded_ksu(boot: &mut (impl Read + Seek), length: u64) -> Result<(bool, Opt
         }
         if version.is_none() {
             version = kernelsu::extract_ksu_banner_version(window);
-            if version.is_some() {
-                found = true;
+            if !legacy {
+                legacy = window.windows(kernelsu::LEGACY_VERSION_LOG.len()).any(|bytes| bytes == kernelsu::LEGACY_VERSION_LOG);
             }
         }
         tail = overlap.min(end);
         buf.copy_within(end - tail..end, 0);
     }
-    Ok((found, version))
+    drop(reader);
+    if version.is_none() && legacy {
+        let mut kernel = Vec::with_capacity(total as usize);
+        open_kernel_reader(boot, length)?.take(KERNEL_LIMIT + 1).read_to_end(&mut kernel)?;
+        if kernel.len() as u64 == total {
+            version = kernelsu::legacy_builtin_version(&kernel);
+        }
+    }
+    Ok((found || version.is_some(), version))
 }
 
 fn inspect(boot: impl Read + Seek) -> Result<RootTarget> {
@@ -575,6 +584,17 @@ mod tests {
         let path = std::env::var_os("SKYWARD_KSU_BOOT").context("SKYWARD_KSU_BOOT")?;
         assert!(matches!(inspect(File::open(path)?)?,
             RootTarget::Android { ksu_kernel: true, ksu_ramdisk: false, .. }));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the KameYuki ROM Boot in SKYWARD_LEGACY_KSU_BOOT"]
+    fn reads_legacy_builtin_version_from_kameyuki_boot() -> Result<()> {
+        let path = std::env::var_os("SKYWARD_LEGACY_KSU_BOOT").context("SKYWARD_LEGACY_KSU_BOOT")?;
+        let mut ksu = KernelSuStatus::default();
+        let target = inspect_status(File::open(path)?, &mut MagiskStatus::default(), &mut ksu)?;
+        assert!(matches!(target, RootTarget::Android { ksu_kernel: true, ksu_ramdisk: false, .. }));
+        assert_eq!(ksu.kernel_version.as_deref(), Some("32525"));
         Ok(())
     }
 

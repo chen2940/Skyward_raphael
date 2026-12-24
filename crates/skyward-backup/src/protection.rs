@@ -75,6 +75,12 @@ mod tests {
             items.push(Item { name: label, part, stored: writer.finish()? });
         }
         assert!(items[0].stored.files.len() > 1);
+        let name = "image-recovery.img.lz4.age";
+        let mut writer = Writer::create_single(folder, name, true, Ownership::Kept, Some(&key), u64::MAX)?;
+        writer.write_all(&secret)?;
+        let stored = writer.finish()?;
+        assert_eq!(stored.files, [name]);
+        items.push(Item { name: "image-recovery".into(), part: Part::Image, stored });
         let manifest = Manifest { format: FORMAT, device: "raphael".into(), made: 1, slot: crate::RAPHAEL_STANDARD_SLOT.into(),
             system: None, android: None, data_key: Some("private-data-key-reference".into()), items, sealed: None };
         seal(manifest.clone(), &key, password)?.write(folder, Ownership::Kept)?;

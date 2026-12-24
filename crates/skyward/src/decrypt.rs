@@ -7,6 +7,7 @@ use crate::remembered::Credentials;
 use skyward_binder::driver::Binder;
 use skyward_crypto::data::{self, Closed, Opening};
 use skyward_crypto::keymint::KeyMint;
+use skyward_crypto::legacy_ice::{self, Layout as IceLayout};
 use skyward_sys::worker::Worker;
 use std::os::fd::RawFd;
 
@@ -15,7 +16,7 @@ pub enum Job {
     Open { allow_old_userdata: bool, raphael: bool, raphael_retrofit: bool, raphael_dual_layout: bool, read_remembered: bool },
     /// Open the own files of `user` with what they entered at their screen
     /// lock; `closed` are the users whose own files are still closed.
-    Unlock { closed: Vec<Closed>, user: u32, credential: Vec<u8> },
+    Unlock { closed: Vec<Closed>, user: u32, credential: Vec<u8>, static_raphael: bool },
 }
 
 /// How a job ended: what it opened, or why it did not.
@@ -41,8 +42,8 @@ impl Decryptor {
                         .then(|| crate::settings::read_credentials(raphael).map_err(|error| format!("{error:#}")));
                     Ended::Opened(opening, remembered)
                 }
-                Job::Unlock { closed, user, credential } => {
-                    Ended::Unlocked(unlock_data(&closed, user, &credential))
+                Job::Unlock { closed, user, credential, static_raphael } => {
+                    Ended::Unlocked(unlock_data(&closed, user, &credential, static_raphael))
                 }
             });
         })?;
@@ -86,9 +87,18 @@ pub fn with_data_keys<T>(work: impl FnOnce(Option<&KeyMint>) -> Result<T>) -> Re
     work(None).map_err(|error| format!("{error:#}"))
 }
 
-fn legacy_ice() -> Result<bool, String> {
+fn legacy_ice_layout(static_raphael: bool) -> Result<Option<IceLayout>, String> {
     skyward_block::fstab::read(data::MOUNT)
-        .map(|table| skyward_crypto::encryption::legacy_qti_ice(&table))
+        .map(|table| {
+            use skyward_crypto::encryption;
+            if encryption::legacy_qti_ice(&table) {
+                Some(IceLayout::Stock)
+            } else if static_raphael && encryption::raphael_optional_ice(&table) {
+                Some(IceLayout::RaphaelOptional)
+            } else {
+                None
+            }
+        })
         .map_err(|err| format!("{err:#}"))
 }
 
@@ -120,22 +130,26 @@ pub fn open_data(allow_old_userdata: bool, raphael_retrofit: bool, raphael_dual_
     if skyward_block::fstab::raphael_waiting_for_rom() {
         return data::open_waiting_for_raphael_rom(raphael_retrofit).map_err(|error| format!("{error:#}"));
     }
-    if legacy_ice()? {
-        if raphael_dual_layout && !raphael_retrofit
-            && let Some(opening) = skyward_crypto::legacy_ice::open_uninitialized_userdata().map_err(|error| format!("{error:#}"))?
+    let static_raphael = raphael_dual_layout && !raphael_retrofit;
+    if let Some(layout) = legacy_ice_layout(static_raphael)? {
+        if static_raphael
+            && let Some(opening) = legacy_ice::open_keyless_userdata(layout).map_err(|error| format!("Legacy ICE userdata preflight: {error:#}"))?
         {
             return Ok(opening);
         }
         let old_userdata = (|| -> Result<_> {
-            if skyward_crypto::legacy_ice::has_userdata()? {
+            if legacy_ice::has_userdata(layout)? {
                 return Ok(None);
             }
-            if allow_old_userdata && let Some(target) = crate::raphael_keys::old_userdata_targets()? {
+            if layout == IceLayout::Stock && allow_old_userdata && let Some(target) = crate::raphael_keys::old_userdata_targets()? {
                 return Ok(Some(target));
+            }
+            if layout == IceLayout::RaphaelOptional {
+                anyhow::bail!("crDroid-style optional ICE userdata has no supported filesystem at the current partition start; Data was left closed");
             }
             anyhow::bail!("userdata has no ext4 or F2FS filesystem at its current partition start. Back up or migrate the old data before Android initializes the new partition");
         })().map_err(|err| format!("{err:#}"))?;
-        return crate::raphael_keys::with_binder(|binder| skyward_crypto::legacy_ice::open_without_credential(binder, old_userdata));
+        return crate::raphael_keys::with_binder(|binder| legacy_ice::open_without_credential(binder, old_userdata, layout));
     }
     let opening = open_data_with_keys(raphael_retrofit, raphael_dual_layout)?;
     if raphael_dual_layout && !raphael_retrofit && opening.closed.is_empty() {
@@ -144,9 +158,9 @@ pub fn open_data(allow_old_userdata: bool, raphael_retrofit: bool, raphael_dual_
     Ok(opening)
 }
 
-pub fn unlock_data(closed: &[Closed], user: u32, credential: &[u8]) -> Result<Vec<Closed>, String> {
-    if legacy_ice()? {
-        return crate::raphael_keys::with_binder(|binder| skyward_crypto::legacy_ice::unlock(binder, closed, user, credential));
+pub fn unlock_data(closed: &[Closed], user: u32, credential: &[u8], static_raphael: bool) -> Result<Vec<Closed>, String> {
+    if let Some(layout) = legacy_ice_layout(static_raphael)? {
+        return crate::raphael_keys::with_binder(|binder| legacy_ice::unlock(binder, closed, user, credential, layout));
     }
     with_key_service(|service| data::unlock(service, closed, user, credential))
 }

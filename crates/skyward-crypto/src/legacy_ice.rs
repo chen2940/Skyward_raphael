@@ -6,16 +6,22 @@ use crate::keymaster::Keymaster;
 use crate::keystore::{StoredKey, Unwrap};
 use crate::shared_storage::RAPHAEL_STAGING;
 use crate::user::{self, Bound, Protector};
-use crate::{encryption, fscrypt, legacy_keystore};
+use crate::{encryption, fscrypt, legacy_keystore, optional_ice};
 use anyhow::{ensure, Context, Result};
 use skyward_binder::driver::Binder;
-use skyward_block::{dm, fstab, mount, probe};
+use skyward_block::{dm, fstab, loopdev, mount, probe};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Layout {
+    Stock,
+    RaphaelOptional,
+}
+
 /// Inspect userdata without replaying the journal or writing to it.
 pub fn mount_read_only(at: &Path) -> Result<PathBuf> {
-    mount_userdata(at, false).map(|(device, _)| device)
+    mount_userdata(at, false, Layout::Stock).map(|(device, _)| device)
 }
 
 fn ice_entry(entry: &fstab::Entry) -> bool {
@@ -25,15 +31,54 @@ fn ice_entry(entry: &fstab::Entry) -> bool {
             Some("keydirectory" | "metadata_encryption" | "forceencrypt" | "forcefdeorfbe" | "encryptable")))
 }
 
-fn userdata_device() -> Result<Option<(PathBuf, fstab::Entry)>> {
+fn optional_metadata_is_unused() -> Result<()> {
+    let at = Path::new("/metadata");
+    let physical = Path::new(skyward_block::BY_NAME).join("metadata");
+    let number = skyward_block::devnum(&physical)?;
+    let entries = fstab::read("/metadata")?;
+    let mounted = mount::visible(at)?.context("mount physical /metadata before checking optional ICE userdata")?;
+    ensure!(!entries.is_empty() && mounted.device == number && mounted.root == Path::new("/")
+        && mounted.filesystem == "ext4", "optional ICE requires the installed ROM's physical ext4 /metadata");
+    for entry in &entries {
+        ensure!(entry.filesystem == "ext4" && skyward_block::devnum(fstab::device(entry)?)? == number,
+            "optional ICE metadata entries do not all describe the physical ext4 volume");
+    }
+    match fs::symlink_metadata(at.join("vold")) {
+        Ok(directory) => ensure!(directory.is_dir(), "unexpected /metadata/vold path"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).context("inspect /metadata/vold"),
+    }
+    match fs::symlink_metadata(encryption::RAPHAEL_ICE_KEY_DIRECTORY) {
+        Ok(_) => anyhow::bail!("optional ICE metadata encryption state exists; will not mount raw userdata"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).context("inspect the declared metadata encryption path"),
+    }
+}
+
+fn userdata_device(layout: Layout) -> Result<Option<(PathBuf, fstab::Entry)>> {
     let entries = fstab::read(data::MOUNT)?;
-    let first = entries.first().filter(|_| entries.iter().all(ice_entry))
-        .context("legacy ICE userdata needs ext4 or F2FS entries without metadata encryption")?;
+    let recognized = match layout {
+        Layout::Stock => entries.iter().all(ice_entry),
+        Layout::RaphaelOptional => encryption::raphael_optional_ice(&entries),
+    };
+    let first = entries.first().filter(|_| recognized)
+        .context("the installed userdata table does not match the selected legacy ICE layout")?;
     let device = PathBuf::from(fstab::device(first)?);
     let number = skyward_block::devnum(&device)?;
     for entry in &entries[1..] {
         ensure!(skyward_block::devnum(Path::new(&fstab::device(entry)?))? == number,
             "legacy ICE userdata entries point to different block devices");
+    }
+    if layout == Layout::RaphaelOptional {
+        let physical = Path::new(skyward_block::BY_NAME).join("userdata");
+        ensure!(number == skyward_block::devnum(&physical)?, "optional ICE must point to physical userdata");
+        optional_metadata_is_unused()?;
+        let Some(filesystem) = probe::android_filesystem_on(&device).context("inspect the optional ICE userdata superblock")? else {
+            return Ok(None);
+        };
+        let entry = entries.into_iter().find(|entry| entry.filesystem == filesystem)
+            .with_context(|| format!("optional ICE userdata holds {filesystem}, not listed in the installed fstab"))?;
+        return Ok(Some((device, entry)));
     }
     let (filesystem, size) = if let Some(size) = probe::f2fs_size(&device)? { ("f2fs", size) }
         else if let Some(size) = probe::ext4_size(&device, 0)? { ("ext4", size) }
@@ -46,42 +91,60 @@ fn userdata_device() -> Result<Option<(PathBuf, fstab::Entry)>> {
 }
 
 /// Diagnose a moved or uninitialized userdata partition before waiting for Keymaster.
-pub fn has_userdata() -> Result<bool> {
+pub fn has_userdata(layout: Layout) -> Result<bool> {
     if mount::is_mount_point(Path::new(data::MOUNT))? {
         return Ok(true);
     }
-    Ok(userdata_device()?.is_some())
+    Ok(userdata_device(layout)?.is_some())
 }
 
-fn mount_userdata(at: &Path, writable: bool) -> Result<(PathBuf, String)> {
-    let (device, entry) = userdata_device()?.context("userdata has no ext4 or F2FS filesystem")?;
+fn mount_userdata(at: &Path, writable: bool, layout: Layout) -> Result<(PathBuf, String)> {
+    let (device, entry) = userdata_device(layout)?.context("userdata has no ext4 or F2FS filesystem")?;
     ensure!(!mount::is_mount_point(at)?, "{} is already mounted", at.display());
     fs::create_dir_all(at).with_context(|| format!("create {}", at.display()))?;
-    let options = mount_options(&entry.filesystem, &entry.options, writable);
-    mount::mount(&device, at, &entry.filesystem, &options)?;
+    let mut entry = entry;
+    entry.options = mount_options(&entry.filesystem, &entry.options, writable);
+    crate::data_mount::mount_data(&entry, layout == Layout::RaphaelOptional, |options| {
+        mount::mount(&device, at, &entry.filesystem, options)
+    }).context("mount legacy ICE userdata")?;
     Ok((device, entry.filesystem))
 }
 
-pub fn open_uninitialized_userdata() -> Result<Option<Opening>> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Keyless {
+    Staging,
+    Initialized,
+}
+
+pub fn open_keyless_userdata(layout: Layout) -> Result<Option<Opening>> {
     let point = Path::new(data::MOUNT);
     if mount::is_mount_point(point)? {
-        return Ok(None);
-    }
-    let Some((device, entry)) = userdata_device()? else { return Ok(None) };
-    // Only the stock ext4 reset path exposes staging before Android sets up FBE.
-    if entry.filesystem != "ext4" || !probe_uninitialized_userdata(&device, &entry.options)? {
-        return Ok(None);
-    }
-    let (mapped, filesystem) = mount_userdata(point, true)?;
-    match prepare_uninitialized_storage(point) {
-        Ok(true) => Ok(Some(Opening { mounted: Some(Opened { mapped, filesystem, checked: None }), closed: Vec::new() })),
-        Ok(false) => {
-            mount::umount(point)?;
-            Ok(None)
+        if layout == Layout::RaphaelOptional {
+            verify_optional_mount(point)?;
+            let mounted = mount::visible(point)?.context("optional ICE userdata is not mounted")?;
+            if let Some(kind) = keyless_layout(point, &mounted.filesystem, layout)? {
+                data::prepare_raphael_storage(&fstab::read(data::MOUNT)?, kind == Keyless::Staging)?;
+                return Ok(Some(Opening { mounted: None, closed: Vec::new() }));
+            }
         }
+        return Ok(None);
+    }
+    let Some((device, entry)) = userdata_device(layout)? else { return Ok(None) };
+    if layout == Layout::Stock && entry.filesystem != "ext4" {
+        return Ok(None);
+    }
+    let Some(kind) = probe_keyless_userdata(&device, &entry, layout)? else { return Ok(None) };
+    let (mapped, filesystem) = mount_userdata(point, true, layout)?;
+    let prepared = (|| -> Result<()> {
+        ensure!(keyless_layout(point, &filesystem, layout)? == Some(kind),
+            "the userdata layout changed after mounting; Data was left closed");
+        data::prepare_raphael_storage(&fstab::read(data::MOUNT)?, kind == Keyless::Staging)
+    })();
+    match prepared {
+        Ok(()) => Ok(Some(Opening { mounted: Some(Opened { mapped, filesystem, checked: None }), closed: Vec::new() })),
         Err(error) => {
             if let Err(cleanup) = mount::umount(point) {
-                return Err(error).context(format!("could not close uninitialized userdata: {cleanup:#}"));
+                return Err(error).context(format!("could not close userdata after preflight: {cleanup:#}"));
             }
             Err(error)
         }
@@ -91,7 +154,7 @@ pub fn open_uninitialized_userdata() -> Result<Option<Opening>> {
 // A public read-only /data can acquire references from other startup
 // workers or their mount namespaces before it is unmounted. Keep the
 // temporary mount private and exit its namespace before opening /data rw.
-fn probe_uninitialized_userdata(device: &Path, stock: &[String]) -> Result<bool> {
+fn probe_keyless_userdata(device: &Path, entry: &fstab::Entry, layout: Layout) -> Result<Option<Keyless>> {
     let point = Path::new(data::MOUNT);
     fs::create_dir_all(point)?;
     std::thread::scope(|scope| {
@@ -104,24 +167,51 @@ fn probe_uninitialized_userdata(device: &Path, stock: &[String]) -> Result<bool>
             ) } < 0 {
                 return Err(std::io::Error::last_os_error()).context("make the userdata probe mounts private");
             }
-            if mount::mount(device, point, "ext4", &mount_options("ext4", stock, false)).is_err() {
-                return Ok(false);
+            let loop_device = if layout == Layout::RaphaelOptional {
+                Some(loopdev::attach(device, 0, skyward_block::size_bytes(device)?)?)
+            } else {
+                None
+            };
+            let inspected = (|| -> Result<Option<Keyless>> {
+                if let Some(read_only) = &loop_device {
+                    ensure!(skyward_block::read_only(read_only)?
+                        && skyward_block::size_bytes(read_only)? == skyward_block::size_bytes(device)?,
+                        "userdata probe requires a full, read-only block device");
+                }
+                if let Err(error) = mount::mount(loop_device.as_deref().unwrap_or(device), point, &entry.filesystem,
+                    &mount_options(&entry.filesystem, &entry.options, false))
+                {
+                    if layout == Layout::RaphaelOptional {
+                        return Err(error).context("inspect optional ICE userdata on a read-only block device");
+                    }
+                    return Ok(None);
+                }
+                let kind = keyless_layout(point, &entry.filesystem, layout);
+                mount::umount(point)?;
+                kind
+            })();
+            if let Some(read_only) = loop_device
+                && let Err(cleanup) = loopdev::detach(&read_only)
+            {
+                return inspected.and_then(|_| Err(cleanup));
             }
-            let empty = matches!(uninitialized_layout(point, fscrypt::has_policy), Ok(true));
-            mount::umount(point)?;
-            Ok(empty)
+            inspected
         })?;
         worker.join().map_err(|_| anyhow::anyhow!("the userdata probe worker panicked"))?
     })
 }
 
-/// Recheck after ext4 may have replayed its journal, before exposing storage.
-fn prepare_uninitialized_storage(point: &Path) -> Result<bool> {
-    if !matches!(uninitialized_layout(point, fscrypt::has_policy), Ok(true)) {
-        return Ok(false);
+fn keyless_layout(point: &Path, filesystem: &str, layout: Layout) -> Result<Option<Keyless>> {
+    let staging_filesystem = match layout { Layout::Stock => "ext4", Layout::RaphaelOptional => "f2fs" };
+    let empty = uninitialized_layout(point, fscrypt::has_policy);
+    match layout {
+        Layout::Stock => Ok((filesystem == staging_filesystem && matches!(empty, Ok(true))).then_some(Keyless::Staging)),
+        Layout::RaphaelOptional if empty? => {
+            ensure!(filesystem == staging_filesystem, "fresh optional ICE userdata must use the ROM's formattable F2FS entry");
+            Ok(Some(Keyless::Staging))
+        }
+        Layout::RaphaelOptional => Ok(optional_ice::initialized_plain(point, fscrypt::has_policy)?.then_some(Keyless::Initialized)),
     }
-    data::prepare_raphael_storage(&fstab::read(data::MOUNT)?, true)?;
-    Ok(true)
 }
 
 /// A filesystem may already support fscrypt even before Android creates
@@ -212,20 +302,24 @@ pub fn open_user_de(service: &Keymaster<'_>, at: &Path) -> Result<Vec<u32>> {
 
 /// Load device keys after mounting normal userdata, or the old extent read-only.
 /// Key upgrades stay in memory. A failed first open releases the mount and its keys.
-pub fn open_without_credential(hardware: &Binder, old_userdata: Option<[dm::Target; 2]>) -> Result<Opening> {
+pub fn open_without_credential(hardware: &Binder, old_userdata: Option<[dm::Target; 2]>, layout: Layout) -> Result<Opening> {
     let at = Path::new(data::MOUNT);
-    let service = Keymaster::open(hardware)?;
-    service.initialize_hmac(hardware)?;
+    ensure!(layout == Layout::Stock || old_userdata.is_none(), "optional ICE cannot use relocated userdata");
+    if layout == Layout::RaphaelOptional && mount::is_mount_point(at)? {
+        verify_optional_mount(at)?;
+    }
+    let service = Keymaster::open(hardware).context("open the legacy ICE Keymaster service")?;
+    service.initialize_hmac(hardware).context("initialize the legacy ICE Keymaster session")?;
     let mounted = if mount::is_mount_point(at)? {
         None
     } else {
         let (mapped, filesystem) = match old_userdata {
             Some(targets) => (mount_old_userdata(at, &targets)?, "ext4".to_owned()),
-            None => mount_userdata(at, true)?,
+            None => mount_userdata(at, true, layout)?,
         };
         Some(Opened { mapped, filesystem, checked: None })
     };
-    let opened = inspect_users(hardware, &service, at).and_then(|closed| {
+    let opened = inspect_users(hardware, &service, at, layout).and_then(|closed| {
         if user_files_readable(at, 0)? {
             show_owner_storage(at)?;
         }
@@ -254,7 +348,14 @@ fn mount_old_userdata(at: &Path, targets: &[dm::Target]) -> Result<PathBuf> {
     Ok(mapped)
 }
 
-fn inspect_users(hardware: &Binder, service: &Keymaster<'_>, at: &Path) -> Result<Vec<Closed>> {
+fn inspect_users(hardware: &Binder, service: &Keymaster<'_>, at: &Path, layout: Layout) -> Result<Vec<Closed>> {
+    if layout == Layout::RaphaelOptional {
+        let reference = at.join("unencrypted/ref");
+        let recorded = fs::read(&reference).context("no installed legacy ICE encryption state on userdata")?
+            .try_into().map_err(|_| anyhow::anyhow!("invalid legacy ICE key descriptor"))?;
+        ensure!(fscrypt::has_ice_policy(&at.join("misc"), &recorded)?,
+            "initialized optional ICE userdata does not have a matching legacy ICE policy");
+    }
     open_shared(service, at)?;
     let mut closed = Vec::new();
     let database = at.join("system/locksettings.db");
@@ -283,16 +384,27 @@ fn inspect_users(hardware: &Binder, service: &Keymaster<'_>, at: &Path) -> Resul
 
 /// Exercise the automatic unlock path without exposing this mount as /sdcard.
 pub fn probe_owner_ce(hardware: &Binder, service: &Keymaster<'_>, at: &Path) -> Result<()> {
-    let closed = inspect_users(hardware, service, at)?;
+    let closed = inspect_users(hardware, service, at, Layout::Stock)?;
     ensure!(!closed.iter().any(|entry| entry.user == 0), "the owner has a screen lock; automatic unlock was not attempted");
     ensure!(user_files_readable(at, 0)?, "the owner's credential-encrypted directories did not open");
     Ok(())
 }
 
-pub fn unlock(hardware: &Binder, closed: &[Closed], user: u32, credential: &[u8]) -> Result<Vec<Closed>> {
+fn verify_optional_mount(at: &Path) -> Result<()> {
+    let visible = mount::visible(at)?.context("optional ICE userdata is not mounted")?;
+    let (device, entry) = userdata_device(Layout::RaphaelOptional)?.context("no supported optional ICE userdata")?;
+    ensure!(visible.device == skyward_block::devnum(&device)? && visible.root == Path::new("/")
+        && visible.filesystem == entry.filesystem, "unexpected filesystem is mounted at /data");
+    Ok(())
+}
+
+pub fn unlock(hardware: &Binder, closed: &[Closed], user: u32, credential: &[u8], layout: Layout) -> Result<Vec<Closed>> {
     let expected = closed.iter().find(|entry| entry.user == user).context("the user's files are not waiting for a screen lock")?;
     let at = Path::new(data::MOUNT);
     ensure!(mount::is_mount_point(at)?, "legacy userdata is not mounted");
+    if layout == Layout::RaphaelOptional {
+        verify_optional_mount(at)?;
+    }
     let service = Keymaster::open(hardware)?;
     let protector = data::protector_at(at, user)?;
     ensure!(protector.fingerprint() == expected.protector, "the screen lock changed; reopen Data before trying again");

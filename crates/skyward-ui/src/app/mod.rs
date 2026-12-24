@@ -299,11 +299,9 @@ pub enum Action {
     ToggleDataMount,
     Back,
     Theme { dark: bool },
-    ReadWallpapers,
-    PickWallpaper(usize),
-    ClearWallpaper,
-    SetSplash,
-    ClearSplash,
+    SelectPicture(PictureTarget),
+    ConfirmPicture,
+    ResetPicture(PictureTarget),
     Toggle(Switch),
     Calculator(CalcKey),
     Clock(ClockAction),
@@ -498,9 +496,7 @@ pub enum Effect {
     CloseAera,
     RetryAeraBrowser(Option<String>),
     WebInput(WebInput),
-    ReadWallpapers,
-    SetWallpaper(Option<String>),
-    SetSplash(Option<String>),
+    SavePicture { target: PictureTarget, picture: Option<(String, crate::wallpaper::Wallpaper)> },
     Reboot(Target),
     ReadBootTargets,
     ReadRoot,
@@ -644,9 +640,9 @@ pub enum Effect {
     /// a folder of their own in `place`, telling how it goes with
     /// [`App::backup_started`], [`App::backup_plan`], [`App::backup_at`]
     /// and [`App::backup_ended`].
-    Backup { parts: [bool; 5], place: Place, compress: bool, verify: bool },
-    BackupWithImages { parts: [bool; 5], images: Vec<String>, place: Place, compress: bool, verify: bool },
-    BackupProtected { parts: [bool; 5], images: Vec<String>, place: Place, compress: bool, verify: bool, password: BackupPassword },
+    Backup { parts: [bool; 5], place: Place, compress: bool, image_direct: bool, verify: bool },
+    BackupWithImages { parts: [bool; 5], images: Vec<String>, place: Place, compress: bool, image_direct: bool, verify: bool },
+    BackupProtected { parts: [bool; 5], images: Vec<String>, place: Place, compress: bool, image_direct: bool, verify: bool, password: BackupPassword },
     /// Restore the parts ticked of the backup in the folder `name` of
     /// `place`, telling how it goes as a backup does.
     Restore { place: Place, name: String, parts: [bool; 5] },

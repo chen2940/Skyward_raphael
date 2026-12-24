@@ -4,6 +4,7 @@ mod ops;
 mod root_boot;
 mod security;
 mod storage;
+mod twrp_commands;
 
 use self::hardware::{
     fastboot_status, look_for_drive, plug, power_target, usb_link, withhold, Backlight, Plugged,
@@ -536,6 +537,11 @@ struct Pages<'a> {
     touch_known: bool,
     /// adbd and fastbootd ask over it to go over to fastboot and back.
     control: Option<Control>,
+    twrp: Option<crate::twrp::Server>,
+    twrp_install: Option<twrp_commands::Install>,
+    twrp_erase: Option<crate::twrp::Reply>,
+    twrp_data: Option<twrp_commands::DataRequest>,
+    twrp_usb_at: Option<u64>,
     haptics: Option<Haptics>,
     backlight: Backlight,
     keeper: Keeper,
@@ -721,6 +727,13 @@ impl<'a> Pages<'a> {
         let inputs = Inputs::open(w, h, cfg.touch.writes.clone())?;
         let started = Instant::now();
         let control = Control::open()?;
+        let twrp = control.as_ref().and_then(|_| match crate::twrp::Server::open() {
+            Ok(server) => Some(server),
+            Err(error) => {
+                eprintln!("could not start the twrp command service: {error:#}");
+                None
+            }
+        });
         let haptics = cfg.haptics.as_ref().and_then(|cfg| match Haptics::open(cfg) {
             Ok(haptics) => Some(haptics),
             Err(error) => {
@@ -740,9 +753,7 @@ impl<'a> Pages<'a> {
             | Work::WipeAb { .. }
             | Work::Sideload { .. }
             | Work::Rescue
-            | Work::UnshareBlocks
-            | Work::SwitchSystem { .. }
-            | Work::SystemStopped => start,
+            | Work::UnshareBlocks => start,
         };
         let mut app = App::new(first, w, h, cfg.display.density as f32 / 160.0);
         if startup {
@@ -865,6 +876,11 @@ impl<'a> Pages<'a> {
             started,
             touch_known: false,
             control,
+            twrp,
+            twrp_install: None,
+            twrp_erase: None,
+            twrp_data: None,
+            twrp_usb_at: None,
             haptics,
             backlight,
             keeper,
@@ -1003,12 +1019,8 @@ impl<'a> Pages<'a> {
                     }
                 }
             }
-            // The installed system is asked for by a word, and the second by
-            // its id.
-            // The second system's start stopped and brought the recovery up to
-            // say why; it still starts next, unless the user switches.
             Work::Menu | Work::Exit | Work::Fastboot | Work::PromptWipeData | Work::Unsupported(_) => {}
-            Work::WipeAb { .. } | Work::UnshareBlocks | Work::SwitchSystem { .. } | Work::SystemStopped => {
+            Work::WipeAb { .. } | Work::UnshareBlocks => {
                 anyhow::bail!("unsupported request for an unslotted recovery")
             }
         }
@@ -1118,6 +1130,7 @@ impl<'a> Pages<'a> {
         if self.layout_restart_required {
             uevents.heard()?;
             self.parts_told(now)?;
+            self.twrp_told(now);
             return self.take_in(None, now);
         }
         let uevent_heard = uevents.heard()?;
@@ -1142,6 +1155,7 @@ impl<'a> Pages<'a> {
         self.keep_settings(now)?;
         self.skyward_told(now)?;
         self.decrypt_told(now)?;
+        self.twrp_told(now);
         self.media_told(now);
         self.aera_told(now)?;
         self.shell_told()?;
@@ -1361,7 +1375,8 @@ impl<'a> Pages<'a> {
         let browser_wait = self.aera_browser.as_ref().filter(|browser| browser.is_closing()).map(|_| 50);
         let leave_left = self.leave_at.map(|at| at.saturating_sub(now) as i32);
         let periodic = lit || self.fastboot || self.seen.is_some();
-        let due = until_due.into_iter().chain(rest_left).chain(browser_wait).chain(leave_left).min();
+        let usb_left = self.twrp_usb_at.map(|at| at.saturating_sub(now) as i32);
+        let due = until_due.into_iter().chain(rest_left).chain(browser_wait).chain(leave_left).chain(usb_left).min();
         let timeout = if ahead {
             0
         } else if let Some(t) = due {
@@ -1403,6 +1418,9 @@ impl<'a> Pages<'a> {
         }
         if !self.layout_restart_required && let Some(c) = &self.control {
             fds.push(c.fd());
+        }
+        if let Some(twrp) = &self.twrp {
+            fds.push(twrp.fd());
         }
         if let Some(e) = &self.eraser {
             fds.push(e.fd());
@@ -1529,9 +1547,14 @@ impl Pages<'_> {
         use skyward_install::{Event as Told, Outcome};
         let told = self.installer.as_ref().map(Installer::events).unwrap_or_default();
         for ev in told {
+            self.twrp_install_event(&ev)?;
             let finished = matches!(ev, Told::Finished(_));
             let installed = matches!(ev, Told::Finished(Outcome::Ran { .. }));
             let script_cache = matches!(ev, Told::Finished(Outcome::Ran { wipe_cache: true, .. }));
+            let cli_result = match &ev {
+                Told::Finished(outcome) => self.take_twrp_install_result(outcome),
+                _ => None,
+            };
             eprintln!("install {ev:?}");
             match &ev {
                 // Rescue's own erasing tells rescue how it went once it
@@ -1650,6 +1673,14 @@ impl Pages<'_> {
                 } else if leaves {
                     self.leave_at = Some(now + LEAVE_AFTER_MS);
                 }
+                if let Some((reply, result)) = cli_result {
+                    if cache_after && self.app.state.cache_partition && result.is_ok() {
+                        self.twrp_erase = Some(reply);
+                    } else {
+                        self.defer_twrp_usb();
+                        reply.send(result);
+                    }
+                }
                 // Rescue asked to come back is told so in misc, as
                 // Android's own recovery tells it.
                 if let Some((target, again)) = self.rescue_leaves.take()
@@ -1711,6 +1742,7 @@ impl Pages<'_> {
                 }
                 wipe::Event::Ended(outcome) => {
                     let said = outcome.as_ref().map_or_else(wipe::said, |_| "done".to_string());
+                    let succeeded = outcome.is_ok();
                     skyward_sys::kmsg(&format!("erasing ended: {said}"))?;
                     // As with the phone's own recovery, the request is
                     // done with either way, so a restart starts the
@@ -1735,6 +1767,10 @@ impl Pages<'_> {
                     // files left to open.
                     if self.app.state.data == Data::Erased {
                         self.closed.clear();
+                    }
+                    if let Some(reply) = self.twrp_erase.take() {
+                        self.defer_twrp_usb();
+                        reply.send(if succeeded { Ok(String::new()) } else { Err(anyhow!("{said}")) });
                     }
                     erased = true;
                 }
@@ -2129,6 +2165,10 @@ impl Pages<'_> {
     fn decrypt_told(&mut self, now: u64) -> Result<()> {
         let Some(ended) = self.decryptor.as_ref().and_then(Decryptor::ended) else { return Ok(()) };
         self.decryptor = None;
+        let cli_result = self.twrp_data.as_ref().map(|_| match &ended {
+            decrypt::Ended::Opened(result, _) => result.as_ref().map(|_| true).map_err(String::clone),
+            decrypt::Ended::Unlocked(result) => result.as_ref().map(|_| false).map_err(String::clone),
+        });
         match ended {
             decrypt::Ended::Opened(Ok(opening), remembered) => {
                 if let Some(remembered) = remembered.filter(|_| self.read_remembered && self.app.state.remember_credential) {
@@ -2219,11 +2259,14 @@ impl Pages<'_> {
                 }
             }
         }
+        if let Some(result) = cli_result {
+            self.finish_twrp_data(result);
+        }
         Ok(())
     }
 
     fn try_remembered_unlock(&mut self, now: u64) -> Result<()> {
-        if !self.app.state.remember_credential {
+        if self.twrp_data.is_some() || !self.app.state.remember_credential {
             return Ok(());
         }
         let user = match self.app.state.data {
@@ -2278,7 +2321,10 @@ impl Pages<'_> {
 
     fn offer_storage(&mut self, now: u64) -> Result<()> {
         let on = self.app.state.file_transfer_on();
-        if on != self.transfer.is_some() {
+        if self.twrp_usb_at.is_some_and(|at| now >= at) {
+            self.twrp_usb_at = None;
+        }
+        if on != self.transfer.is_some() && !self.twrp_holds_usb() {
             self.file_transfer(on, now)?;
         }
         let offer = self.can_offer_storage();
@@ -2688,36 +2734,17 @@ impl Pages<'_> {
                     browser.fail(error);
                 }
             }
-            Effect::ReadWallpapers => {
-                let listed = if self.app.state.data.storage_open() {
-                    settings::list_wallpapers().map_err(|error| format!("{error:#}"))
-                } else {
-                    Ok(Vec::new())
-                };
-                self.app.wallpaper_list(listed);
-            }
-            Effect::SetWallpaper(name) => {
-                let applied = if name.is_none() || self.app.state.data.storage_open() {
-                    settings::set_wallpaper(name, (self.screen.w, self.screen.h)).map_err(|error| format!("{error:#}"))
-                } else {
-                    Err(self.app.state.lang.among("内部存储未解锁", "內部儲存空間未解鎖", "Internal storage is locked").into())
-                };
-                self.app.wallpaper_applied(applied, now);
-            }
-            Effect::SetSplash(name) => {
-                let raphael = self.cfg.device.codename == "raphael";
-                let applied = match name {
-                    Some(wanted) => {
-                        if let Some(current) = self.app.state.wallpaper.as_ref().filter(|(n, _)| n == &wanted) {
-                            settings::set_splash(raphael, Some(current)).map_err(|error| format!("{error:#}"))
-                        } else {
-                            Err(self.app.state.lang.among("请先选择一张壁纸", "請先選擇一張桌布", "Select a wallpaper first").into())
-                        }
-                    }
-                    None => settings::set_splash(raphael, None).map_err(|error| format!("{error:#}")),
-                };
-                self.app.splash_applied(applied, now);
-            }
+            Effect::SavePicture { target, picture } => match target {
+                skyward_ui::app::PictureTarget::Wallpaper => {
+                    let applied = settings::set_wallpaper(picture).map_err(|error| format!("{error:#}"));
+                    self.app.wallpaper_applied(applied, now);
+                }
+                skyward_ui::app::PictureTarget::Splash => {
+                    let raphael = self.cfg.device.codename == "raphael";
+                    let applied = settings::set_splash(raphael, picture.as_ref()).map_err(|error| format!("{error:#}"));
+                    self.app.splash_applied(applied, now);
+                }
+            },
             // Leaving is the user's answer to whatever the request
             // still kept in misc asked.
             Effect::Reboot(target) => {
@@ -2959,7 +2986,10 @@ impl Pages<'_> {
                 if self.pending_unlock.as_ref().is_none_or(|(pending, _, automatic)| *pending != user || !*automatic) {
                     self.pending_unlock = Some((user, Credential { protector: closed.protector, code: code.clone() }, false));
                 }
-                let job = decrypt::Job::Unlock { closed: self.closed.clone(), user, credential: code.into_bytes() };
+                let job = decrypt::Job::Unlock {
+                    closed: self.closed.clone(), user, credential: code.into_bytes(),
+                    static_raphael: self.cfg.raphael_dual_layout && !self.cfg.raphael_retrofit,
+                };
                 match Decryptor::start(job) {
                     Ok(worker) => self.decryptor = Some(worker),
                     Err(error) => {
@@ -3014,9 +3044,9 @@ impl Pages<'_> {
             // Partitions that cannot be read are the page's to say.
             Effect::ReadFilesystems => self.app.set_filesystems(read_filesystems(self.cfg).map_err(|e| format!("{e:#}"))),
             Effect::Filesystem { name, action } => self.filesystem(&name, action, now)?,
-            Effect::Backup { parts, place, compress, verify } => self.back_up(parts, Vec::new(), place, compress, verify, None, now)?,
-            Effect::BackupWithImages { parts, images, place, compress, verify } => self.back_up(parts, images, place, compress, verify, None, now)?,
-            Effect::BackupProtected { parts, images, place, compress, verify, password } => self.back_up(parts, images, place, compress, verify, Some(password), now)?,
+            Effect::Backup { parts, place, compress, image_direct, verify } => self.back_up(parts, Vec::new(), place, compress, image_direct, verify, None, now)?,
+            Effect::BackupWithImages { parts, images, place, compress, image_direct, verify } => self.back_up(parts, images, place, compress, image_direct, verify, None, now)?,
+            Effect::BackupProtected { parts, images, place, compress, image_direct, verify, password } => self.back_up(parts, images, place, compress, image_direct, verify, Some(password), now)?,
             Effect::Restore { place, name, parts } => self.restore(place, &name, parts, Vec::new(), None, now)?,
             Effect::RestoreProtected { place, name, parts, password } => self.restore(place, &name, parts, Vec::new(), Some(password), now)?,
             Effect::RestoreWithImages { place, name, parts, images, password } => self.restore(place, &name, parts, images, password, now)?,
@@ -3277,8 +3307,8 @@ impl Pages<'_> {
 
     /// Whether an install may start: none runs, and file transfer has let
     /// internal storage go, which the page is told otherwise.
-    fn may_install(&mut self, now: u64) -> Result<bool> {
-        if let Some(reason) = self.preflight_op(OpSpec {
+    fn install_preflight(&mut self, now: u64) -> Result<Option<String>> {
+        self.preflight_op(OpSpec {
             name: "install",
             release_storage: true,
             require_storage_open: false,
@@ -3286,7 +3316,11 @@ impl Pages<'_> {
             protect_old_userdata: true,
             min_battery_40: false,
             mtp: MtpRelease::Withhold,
-        }, now)? {
+        }, now)
+    }
+
+    fn may_install(&mut self, now: u64) -> Result<bool> {
+        if let Some(reason) = self.install_preflight(now)? {
             self.app.install(skyward_install::Event::Finished(skyward_install::Outcome::Failed(
                 skyward_install::Failure::Error(reason),
             )), now);
@@ -3321,6 +3355,13 @@ impl Pages<'_> {
     /// erasing it are not to cross; the page says to wait for the one under
     /// way.
     fn wipe(&mut self, chosen: Vec<Wipe>, cache_on_reset: bool, now: u64) -> Result<()> {
+        if let Some(reason) = self.start_wipe(chosen, cache_on_reset, now)? {
+            self.app.report(&reason, now);
+        }
+        Ok(())
+    }
+
+    fn start_wipe(&mut self, chosen: Vec<Wipe>, cache_on_reset: bool, now: u64) -> Result<Option<String>> {
         if let Some(reason) = self.preflight_op(OpSpec {
             name: "wipe",
             release_storage: chosen.iter().any(|&w| w != Wipe::Cache),
@@ -3330,8 +3371,7 @@ impl Pages<'_> {
             min_battery_40: false,
             mtp: MtpRelease::Withhold,
         }, now)? {
-            self.app.report(&reason, now);
-            return Ok(());
+            return Ok(Some(reason));
         }
         self.erase_leaves = false;
         if chosen.contains(&Wipe::All) {
@@ -3346,7 +3386,7 @@ impl Pages<'_> {
             let interlock = self.wifi_interlock();
             self.eraser = Some(parts_wipe(&mut self.app, self.cfg, steps, false, None, interlock)?);
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Start the terminal's shell in `folder`. A shell that will not start
@@ -3540,7 +3580,7 @@ impl Pages<'_> {
 
     /// Back the parts chosen up into `place`. An install still stopping may
     /// yet write; a backup waits for it.
-    fn back_up(&mut self, parts: [bool; 5], images: Vec<String>, place: Place, compress: bool, verify: bool,
+    fn back_up(&mut self, parts: [bool; 5], images: Vec<String>, place: Place, compress: bool, image_direct: bool, verify: bool,
         password: Option<skyward_ui::app::BackupPassword>, now: u64) -> Result<()> {
         if let Some(reason) = self.preflight_op(OpSpec {
             name: "backup",
@@ -3573,6 +3613,7 @@ impl Pages<'_> {
             into,
             ownership,
             compress,
+            image_direct,
             verify,
             password,
             remount: (place == Place::UsbDrive).then(|| PathBuf::from(USB_DRIVE)),

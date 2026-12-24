@@ -173,6 +173,12 @@ impl App {
         self.open(Screen::Installing);
     }
 
+    pub fn start_cli_install(&mut self, path: &std::path::Path) {
+        let name = path.file_name().map(|name| name.to_string_lossy().into_owned());
+        self.begin_install(Install::Starting, Source::Opened { drive: path.starts_with(USB_DRIVE) }, name);
+        self.open(Screen::Installing);
+    }
+
     /// Start an install from `source` afresh, of the file named `name` when
     /// it is one on the phone: nothing the last install showed stays.
     pub(super) fn begin_install(&mut self, install: Install, source: Source, name: Option<String>) {

@@ -156,19 +156,19 @@ impl<'a> Keymaster<'a> {
         Ok(Some(key.to_vec()))
     }
 
+    fn upgrade_params(app_id: &[u8]) -> Vec<(u32, Value<'_>)> {
+        if app_id.is_empty() {
+            Vec::new()
+        } else {
+            vec![(APPLICATION_ID, Value::Blob(app_id))]
+        }
+    }
+
     fn upgrade(&self, blob: &[u8], app_id: &[u8]) -> Result<Vec<u8>> {
         let mut call = Message::call(DEVICE);
         call.bytes(blob);
-        if app_id.is_empty() {
-            parameters(&mut call, &[]);
-        } else {
-            parameters(&mut call, &[
-                (BLOCK_MODE, Value::Integer(GCM)),
-                (MAC_LENGTH, Value::Integer(128)),
-                (PADDING, Value::Integer(NO_PADDING)),
-                (APPLICATION_ID, Value::Blob(app_id)),
-            ]);
-        }
+        let params = Self::upgrade_params(app_id);
+        parameters(&mut call, &params);
         let reply = self.device.transact(UPGRADE_KEY, &call).context("renew the Keymaster 4.0 key in memory")?;
         let mut read = Answer::from_reply(&reply);
         success(result(&mut read)?, "upgradeKey")?;
@@ -288,7 +288,16 @@ pub(crate) fn legacy_hardware_blob(blob: &[u8]) -> Result<&[u8]> {
 
 #[cfg(test)]
 mod tests {
-    use super::legacy_hardware_blob;
+    use super::{legacy_hardware_blob, Keymaster, Value, APPLICATION_ID};
+
+    #[test]
+    fn upgrade_params_only_include_application_id() {
+        assert!(Keymaster::upgrade_params(&[]).is_empty());
+        let params = Keymaster::upgrade_params(b"binding");
+        assert_eq!(params.len(), 1);
+        assert_eq!(params[0].0, APPLICATION_ID);
+        assert!(matches!(params[0].1, Value::Blob(b"binding")));
+    }
 
     #[test]
     fn legacy_keymaster_accepts_raw_and_hardware_compat_blobs() {

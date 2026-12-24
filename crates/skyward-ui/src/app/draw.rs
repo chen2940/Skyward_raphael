@@ -22,8 +22,8 @@ impl App {
     }
 
     /// What the status bar shows, its clock reading `clock`: the battery,
-    /// the network joined, the data partition's lock, the slot the system
-    /// runs from, and the battery's temperature.
+    /// the network joined, the data partition's lock, the partition layout,
+    /// and the battery's temperature.
     pub fn bar<'a>(&self, clock: &'a str, info: &DeviceInfo) -> Bar<'a> {
         let battery = info.battery.as_ref();
         Bar {
@@ -35,6 +35,7 @@ impl App {
                 Data::Open | Data::Mounted => Some(true),
                 Data::Closed | Data::Opening | Data::Failed(_) | Data::Locked { .. } => Some(false),
             },
+            layout: self.state.raphael_layout.map(|dynamic| if dynamic { "D" } else { "S" }),
             temp: battery.and_then(|b| b.temp),
         }
     }
@@ -885,14 +886,22 @@ impl App {
         self.say(why, now);
     }
 
-    pub fn wallpaper_list(&mut self, result: Result<Vec<String>, String>) {
-        self.state.wallpapers = result;
-        self.refresh();
+    fn finish_picture_selection(&mut self, target: PictureTarget) {
+        if self.screen() == Screen::Media && self.state.picture_target == Some(target)
+            && let Some(index) = self.stack.iter().rposition(|&(screen, ..)| screen == Screen::Wallpaper)
+        {
+            self.leave(true);
+            self.stack.truncate(index + 1);
+            self.state.picture_target = None;
+            self.state.media = None;
+            self.settle_page();
+        }
     }
 
     pub fn wallpaper_applied(&mut self, result: Result<Option<(String, crate::wallpaper::Wallpaper)>, String>, now: u64) {
         match result {
             Ok(wallpaper) => {
+                self.finish_picture_selection(PictureTarget::Wallpaper);
                 self.state.wallpaper = wallpaper;
                 self.wallpaper_backdrop = None;
                 self.refresh();
@@ -904,6 +913,7 @@ impl App {
     pub fn splash_applied(&mut self, result: Result<Option<String>, String>, now: u64) {
         match result {
             Ok(splash) => {
+                self.finish_picture_selection(PictureTarget::Splash);
                 let set = splash.is_some();
                 self.state.splash = splash;
                 self.refresh();
@@ -1200,46 +1210,115 @@ mod tests {
     }
 
     #[test]
-    fn wallpaper_settings_only_import_when_storage_is_open_and_keep_the_previous_on_error() {
-        let (fonts, info) = (fonts(), info());
-        let mut app = App::new(Screen::Settings, W, H, PPD);
-        assert!(app.frame(&fonts, &info).hits.iter().any(|hit| hit.action == Action::Open(Screen::Wallpaper)));
-        assert_eq!(app.act(Action::Open(Screen::Wallpaper), 0), vec![Effect::ReadWallpapers]);
-        app.wallpaper_list(Ok(vec!["photo.jpg".into()]));
-        assert!(app.act(Action::PickWallpaper(0), 0).is_empty());
-        assert!(app.frame(&fonts, &info).button.is_none());
-        app.data_waiting(None);
-        assert_eq!(app.frame(&fonts, &info).rows.as_ref().unwrap().count(), 1);
-        assert_eq!(app.frame(&fonts, &info).button, Some((widgets::Glyph::Refresh, Action::ReadWallpapers)));
-        assert_eq!(tap_button(&mut app, &fonts, &info, 0), vec![Effect::ReadWallpapers]);
-        assert_eq!(app.act(Action::PickWallpaper(0), 1), vec![Effect::SetWallpaper(Some("photo.jpg".into()))]);
-        let pixels = crate::wallpaper::Wallpaper::decode(include_bytes!("../../../../assets/hero.jpg"), (24, 52)).unwrap();
-        app.wallpaper_applied(Ok(Some(("photo.jpg".into(), pixels))), 1);
-        app.wallpaper_applied(Err("bad image".into()), 2);
-        assert_eq!(app.state.wallpaper.as_ref().unwrap().0, "photo.jpg");
-        app.data_waiting(Some((0, Keys::Digits)));
-        assert_eq!(app.act(Action::ClearWallpaper, 3), vec![Effect::SetWallpaper(None)]);
-        app.wallpaper_applied(Ok(None), 3);
-        assert!(app.state.wallpaper.is_none());
+    fn the_status_bar_shows_the_current_partition_layout() {
+        let mut app = App::new(Screen::PartitionLayout, W, H, PPD);
+        let info = info();
+        assert_eq!(app.bar("12:00", &info).layout, None);
+        for (dynamic, letter) in [(false, "S"), (true, "D")] {
+            app.state.raphael_layout = Some(dynamic);
+            app.state.layout_target = Some(!dynamic);
+            assert_eq!(app.bar("12:00", &info).layout, Some(letter));
+        }
     }
 
     #[test]
-    fn wallpaper_can_be_set_as_startup_splash_and_falls_back_to_default() {
+    fn appearance_settings_pick_each_picture_through_the_file_preview() {
+        use crate::media::{Frame, Kind};
+
+        let (fonts, info) = (fonts(), info());
+        let mut app = App::new(Screen::Settings, W, H, PPD);
+        assert!(tap(&mut app, &fonts, &info, Action::Open(Screen::Wallpaper)).is_empty());
+        assert!(app.frame(&fonts, &info).button.is_none());
+        app.data_waiting(None);
+
+        for (target, name) in [(PictureTarget::Wallpaper, "wallpaper.png"), (PictureTarget::Splash, "splash.webp")] {
+            assert!(tap(&mut app, &fonts, &info, Action::SelectPicture(target)).is_empty());
+            assert_eq!(app.screen(), Screen::FilePlaces);
+            assert_eq!(tap(&mut app, &fonts, &info, Action::BrowseFiles(FileLocation::Storage)),
+                vec![Effect::ReadDir("/sdcard".into())]);
+            app.set_files("/sdcard".into(), Ok(vec![
+                entry("DCIM", FileKind::Folder { items: None }),
+                entry("video.mp4", FileKind::File),
+                entry("note.txt", FileKind::File),
+            ]), 0);
+            let files = app.frame(&fonts, &info);
+            assert!(files.button.is_none());
+            assert_eq!(files.rows.as_ref().unwrap().count(), 1);
+            assert_eq!(tap(&mut app, &fonts, &info, Action::OpenEntry(0)),
+                vec![Effect::ReadDir("/sdcard/DCIM".into())]);
+            app.set_files("/sdcard/DCIM".into(), Ok(vec![entry(name, FileKind::File)]), 0);
+            assert_eq!(tap(&mut app, &fonts, &info, Action::OpenEntry(0)),
+                vec![Effect::OpenMedia { path: format!("/sdcard/DCIM/{name}"), kind: Kind::Image }]);
+            assert_eq!(app.screen(), Screen::Media);
+            assert!(app.frame(&fonts, &info).button.is_none());
+            assert!(app.act(Action::ConfirmPicture, 0).is_empty());
+
+            let image = Frame::rgba((1, 1), vec![10, 20, 30, 255]).unwrap();
+            let expected = crate::wallpaper::Wallpaper::from_frame(&image, (W, H));
+            app.media_frame(image);
+            assert_eq!(app.frame(&fonts, &info).button, Some((widgets::Glyph::Done, Action::ConfirmPicture)));
+            let mut effects = tap_button(&mut app, &fonts, &info, 1000);
+            let Some(Effect::SavePicture { target: destination, picture: Some((selected, pixels)) }) = effects.pop() else {
+                panic!("the preview checkmark must save the selected picture");
+            };
+            assert!(effects.is_empty());
+            assert_eq!((destination, selected.as_str(), &pixels), (target, name, &expected));
+            match target {
+                PictureTarget::Wallpaper => app.wallpaper_applied(Ok(Some((selected, pixels))), 1000),
+                PictureTarget::Splash => app.splash_applied(Ok(Some(selected)), 1000),
+            }
+            assert_eq!(app.screen(), Screen::Wallpaper);
+            assert!(app.state.picture_target.is_none());
+            assert!(app.state.media.is_none());
+        }
+        assert_eq!(app.state.wallpaper.as_ref().unwrap().0, "wallpaper.png");
+        assert_eq!(app.state.splash.as_deref(), Some("splash.webp"));
+    }
+
+    #[test]
+    fn cancelling_or_failing_a_picture_change_keeps_each_current_selection() {
+        use crate::media::Frame;
+
         let (fonts, info) = (fonts(), info());
         let mut app = App::new(Screen::Wallpaper, W, H, PPD);
         app.data_waiting(None);
-        assert!(!app.frame(&fonts, &info).hits.iter().any(|hit| hit.action == Action::SetSplash));
-        assert!(app.act(Action::SetSplash, 0).is_empty());
-
         let paper = crate::wallpaper::Wallpaper::decode(include_bytes!("../../../../assets/hero.jpg"), (W, H)).unwrap();
-        app.wallpaper_applied(Ok(Some(("hero.jpg".into(), paper.clone()))), 1);
-        assert!(app.frame(&fonts, &info).hits.iter().any(|hit| hit.action == Action::SetSplash));
-        assert_eq!(app.act(Action::SetSplash, 2), vec![Effect::SetSplash(Some("hero.jpg".into()))]);
-        app.splash_applied(Ok(Some("hero.jpg".into())), 3);
-        assert_eq!(app.state.splash.as_deref(), Some("hero.jpg"));
-        assert!(app.frame(&fonts, &info).hits.iter().any(|hit| hit.action == Action::ClearSplash));
-        assert_eq!(app.act(Action::ClearSplash, 4), vec![Effect::SetSplash(None)]);
-        app.splash_applied(Ok(None), 5);
+        app.wallpaper_applied(Ok(Some(("wallpaper.jpg".into(), paper.clone()))), 0);
+        app.splash_applied(Ok(Some("startup.jpg".into())), 0);
+
+        tap(&mut app, &fonts, &info, Action::SelectPicture(PictureTarget::Wallpaper));
+        tap(&mut app, &fonts, &info, Action::BrowseFiles(FileLocation::Storage));
+        app.set_files("/sdcard".into(), Ok(vec![entry("new.png", FileKind::File)]), 0);
+        tap(&mut app, &fonts, &info, Action::OpenEntry(0));
+        app.media_status("failed to load".into());
+        assert!(app.frame(&fonts, &info).button.is_none());
+        app.key(Key::Back, 1);
+        tap(&mut app, &fonts, &info, Action::OpenEntry(0));
+        app.media_frame(Frame::rgba((1, 1), vec![10, 20, 30, 255]).unwrap());
+        assert!(matches!(tap_button(&mut app, &fonts, &info, 1000).as_slice(),
+            [Effect::SavePicture { target: PictureTarget::Wallpaper, picture: Some(_) }]));
+        app.wallpaper_applied(Err("failed to save".into()), 1000);
+        assert_eq!(app.screen(), Screen::Media);
+        for expected in [Screen::Files, Screen::FilePlaces, Screen::Wallpaper] {
+            assert!(app.key(Key::Back, 1001).is_empty());
+            assert_eq!(app.screen(), expected);
+        }
+        assert!(app.state.picture_target.is_none());
+        assert_eq!(app.state.wallpaper.as_ref().unwrap().0, "wallpaper.jpg");
+        assert_eq!(app.state.splash.as_deref(), Some("startup.jpg"));
+
+        for target in [PictureTarget::Splash, PictureTarget::Wallpaper] {
+            assert_eq!(tap(&mut app, &fonts, &info, Action::ResetPicture(target)),
+                vec![Effect::SavePicture { target, picture: None }]);
+            match target {
+                PictureTarget::Splash => {
+                    app.splash_applied(Ok(None), 1002);
+                    assert_eq!(app.state.wallpaper.as_ref().unwrap().0, "wallpaper.jpg");
+                }
+                PictureTarget::Wallpaper => app.wallpaper_applied(Ok(None), 1003),
+            }
+        }
+        assert!(app.state.wallpaper.is_none());
         assert!(app.state.splash.is_none());
 
         let mut fallback = Canvas::new(W, H);
@@ -1393,6 +1472,7 @@ mod tests {
         let fonts = fonts();
         let mut info = DeviceInfo { battery: Some(battery_at(64, Charge::Charging)), ..info() };
         let mut app = App::new(Screen::Home, width, height, density);
+        app.state.raphael_layout = Some(true);
         app.wake_locked = true;
         app.set_now(1_800_000_000);
         let theme = app.theme();

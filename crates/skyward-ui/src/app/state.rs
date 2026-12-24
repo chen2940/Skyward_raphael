@@ -44,7 +44,7 @@ pub struct State {
     pub language_chosen: bool,
     pub dark: bool,
     pub wallpaper: Option<(String, crate::wallpaper::Wallpaper)>,
-    pub wallpapers: Result<Vec<String>, String>,
+    pub picture_target: Option<PictureTarget>,
     pub splash: Option<String>,
     pub brightness: f32,
     /// How long the screen stays on with nothing touched, by its place in
@@ -132,6 +132,7 @@ pub struct State {
     /// Where a backup goes.
     pub backup_to: Place,
     pub compress: bool,
+    pub image_direct: bool,
     pub verify: bool,
     pub encrypt_backup: bool,
     pub backup_password: BackupPassword,
@@ -252,7 +253,7 @@ impl Default for State {
             language_chosen: false,
             dark: false,
             wallpaper: None,
-            wallpapers: Ok(Vec::new()),
+            picture_target: None,
             splash: None,
             brightness: SLIDER_START,
             // Two minutes.
@@ -311,6 +312,7 @@ impl Default for State {
             raphael_staging: false,
             backup_to: Place::Storage,
             compress: false,
+            image_direct: false,
             verify: true,
             encrypt_backup: false,
             backup_password: BackupPassword::default(),

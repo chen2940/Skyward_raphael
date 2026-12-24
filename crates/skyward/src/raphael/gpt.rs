@@ -4,7 +4,6 @@ use std::fs::File;
 use std::os::unix::fs::FileExt;
 
 const MIB: u64 = 1 << 20;
-const ALIGNMENT: u64 = MIB;
 const ENTRY_BYTES: usize = 128;
 const ENTRIES: usize = 128;
 const HEADER_BYTES: usize = 92;
@@ -320,6 +319,10 @@ impl Gpt {
         let (_, entry) = self.named(name)?.with_context(|| format!("GPT partition {name} is missing"))?;
         Ok(self.location(&entry))
     }
+
+    fn free_slot(&self, first: usize) -> Result<usize> {
+        (first..=self.entries).find(|&slot| self.entry(slot).is_none()).context("no free GPT slot for system")
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -357,53 +360,74 @@ pub(crate) fn inspect(data: &Gpt, os: &Gpt) -> Result<Profile> {
     ensure!(vendor_start == VENDOR_BEGIN, "unknown Raphael vendor start");
     let system = match vendor_end - vendor_start {
         STOCK_VENDOR => {
-            ensure!(os.location(&os.need(SYSTEM_SLOT, "system")?) == (vendor_end, vendor_end + STOCK_SYSTEM)
-                && data.entry(MOVED_DATA_SLOT).is_none(), "unknown Raphael original system geometry");
+            ensure!(os.range("system")? == (vendor_end, vendor_end + STOCK_SYSTEM)
+                && !data.contains("system")?, "unknown Raphael original system geometry");
             false
         }
         size if size == STOCK_VENDOR + STOCK_SYSTEM => {
-            ensure!(data.location(&data.need(DATA_SLOT, "system")?) == (cust_end, cust_end + LARGE_SYSTEM)
-                && os.entry(SYSTEM_SLOT).is_none(), "unknown Raphael expanded system geometry");
+            ensure!(data.range("system")? == (cust_end, cust_end + LARGE_SYSTEM)
+                && !os.contains("system")?, "unknown Raphael expanded system geometry");
             true
         }
         _ => anyhow::bail!("unsupported Raphael vendor capacity"),
     };
-    let (data_start, data_end) = data.location(&data.need(if system { MOVED_DATA_SLOT } else { DATA_SLOT }, "userdata")?);
-    ensure!(data_start == cust_end + if system { LARGE_SYSTEM } else { 0 }
-        && data_end <= (data.usable().1 + 1) * data.sector, "unknown Raphael userdata geometry");
+    let (data_start, _) = data.range("userdata")?;
+    ensure!(data_start >= cust_end + if system { LARGE_SYSTEM } else { 0 }
+        && !os.contains("userdata")?, "unknown Raphael userdata geometry");
     Ok(Profile { system, cust })
 }
 
 pub(crate) fn plan(data: &Gpt, os: &Gpt, target: Profile) -> Result<[Gpt; 2]> {
     let original = inspect(data, os)?;
-    ensure!(data.entries >= if target.system { MOVED_DATA_SLOT } else { DATA_SLOT }
-        && os.entries >= SYSTEM_SLOT, "GPT has too few entries for the requested layout");
     let mut next_data = data.clone();
     let mut next_os = os.clone();
     let old_cust = data.need(CUST_SLOT, "cust")?;
-    let old_data = data.need(if original.system { MOVED_DATA_SLOT } else { DATA_SLOT }, "userdata")?;
+    let (data_slot, old_data) = data.named("userdata")?.context("missing Raphael userdata")?;
     let old_vendor = os.need(VENDOR_SLOT, "vendor")?;
-    let old_system = if original.system { data.need(DATA_SLOT, "system")? } else { os.need(SYSTEM_SLOT, "system")? };
+    let (system_slot, old_system) = if original.system { data } else { os }.named("system")?.context("missing Raphael system")?;
     let cust_end = CUST_BEGIN + if target.cust { LARGE_CUST } else { STOCK_CUST };
-    let data_start = cust_end + if target.system { LARGE_SYSTEM } else { 0 };
-    let data_end = data.location(&old_data).1;
+    let android_end = cust_end + if target.system { LARGE_SYSTEM } else { 0 };
+    let (old_start, data_end) = data.location(&old_data);
+    let old_android_end = data.location(&old_cust).1 + if original.system { LARGE_SYSTEM } else { 0 };
+    let data_start = if old_start > old_android_end { android_end.max(old_start) } else { android_end };
     let vendor_end = VENDOR_BEGIN + STOCK_VENDOR;
-    ensure!(data_start.is_multiple_of(ALIGNMENT) && data_end >= data_start + MIN_DATA, "GPT expansion would leave less than 8 GiB for Data");
+    ensure!(data_end >= data_start + MIN_DATA, "GPT expansion would leave less than 8 GiB for Data");
     next_data.set(CUST_SLOT, Some(data.place(&old_cust, CUST_BEGIN, cust_end)?));
     let new_data = data.place(&old_data, data_start, data_end)?;
-    if target.system {
-        next_data.set(DATA_SLOT, Some(data.place(&old_system, cust_end, data_start)?));
-        next_data.set(MOVED_DATA_SLOT, Some(new_data));
-        next_os.set(VENDOR_SLOT, Some(os.place(&old_vendor, VENDOR_BEGIN, vendor_end + STOCK_SYSTEM)?));
-        next_os.set(SYSTEM_SLOT, None);
-    } else {
-        next_data.set(DATA_SLOT, Some(new_data));
-        next_data.set(MOVED_DATA_SLOT, None);
-        next_os.set(VENDOR_SLOT, Some(os.place(&old_vendor, VENDOR_BEGIN, vendor_end)?));
-        next_os.set(SYSTEM_SLOT, Some(os.place(&old_system, vendor_end, vendor_end + STOCK_SYSTEM)?));
+    match (original.system, target.system) {
+        (false, true) => {
+            let new_data_slot = if data_slot == DATA_SLOT && data.entries >= MOVED_DATA_SLOT && data.entry(MOVED_DATA_SLOT).is_none() {
+                next_data.set(data_slot, None);
+                MOVED_DATA_SLOT
+            } else {
+                data_slot
+            };
+            next_data.set(new_data_slot, Some(new_data));
+            next_data.set(next_data.free_slot(DATA_SLOT)?, Some(data.place(&old_system, cust_end, android_end)?));
+            next_os.set(VENDOR_SLOT, Some(os.place(&old_vendor, VENDOR_BEGIN, vendor_end + STOCK_SYSTEM)?));
+            next_os.set(system_slot, None);
+        }
+        (true, false) => {
+            next_data.set(system_slot, None);
+            let new_data_slot = if system_slot == DATA_SLOT && data_slot == MOVED_DATA_SLOT {
+                next_data.set(data_slot, None);
+                DATA_SLOT
+            } else {
+                data_slot
+            };
+            next_data.set(new_data_slot, Some(new_data));
+            next_os.set(VENDOR_SLOT, Some(os.place(&old_vendor, VENDOR_BEGIN, vendor_end)?));
+            next_os.set(next_os.free_slot(SYSTEM_SLOT)?, Some(os.place(&old_system, vendor_end, vendor_end + STOCK_SYSTEM)?));
+        }
+        (system, _) => {
+            next_data.set(data_slot, Some(new_data));
+            if system {
+                next_data.set(system_slot, Some(data.place(&old_system, cust_end, android_end)?));
+            }
+        }
     }
-    next_data.validate()?;
-    next_os.validate()?;
+    next_data.validate().context("requested Raphael capacity conflicts with the Data GPT")?;
+    next_os.validate().context("requested Raphael capacity conflicts with the OS GPT")?;
     ensure!(inspect(&next_data, &next_os)? == target, "GPT plan failed readback validation");
     Ok([next_data, next_os])
 }
@@ -565,7 +589,11 @@ mod tests {
     }
 
     fn fixture(sector: u64, data_bytes: u64) -> ([File; 2], [Gpt; 2]) {
-        let (data_file, mut data) = disk(data_bytes, sector, 1, 32);
+        fixture_with_data_entries(sector, data_bytes, 32)
+    }
+
+    fn fixture_with_data_entries(sector: u64, data_bytes: u64, data_entries: usize) -> ([File; 2], [Gpt; 2]) {
+        let (data_file, mut data) = disk(data_bytes, sector, 1, data_entries);
         let (os_file, mut os) = disk(6144 * MIB, sector, 2, 64);
         let data_end = (data.usable().1 + 1) * sector;
         add(&mut data, 29, "cache", 704 * MIB, CUST_BEGIN);
@@ -698,7 +726,7 @@ mod tests {
         data.set(DATA_SLOT, Some(extra));
         data.set(MOVED_DATA_SLOT, Some(data.place(&userdata, start, end).unwrap()));
         data.write(&files[0]).unwrap();
-        assert!(inspect(&original[0], &original[1]).is_err());
+        assert_eq!(inspect(&original[0], &original[1]).unwrap(), Profile { system: false, cust: false });
 
         let next = plan_static_switch(&original).unwrap().unwrap();
         let before = original[0].need(MOVED_DATA_SLOT, "userdata").unwrap();
@@ -816,6 +844,71 @@ mod tests {
             assert_eq!(expanded[0].range("userdata").unwrap().1, (end_lba + 1) * 4096);
             assert!(restored.iter().zip(&original).all(|(restored, original)| restored.same(original)));
         }
+    }
+
+    #[test]
+    fn resize_preserves_dual_boot_slots_and_userdata_boundaries() {
+        for (userdata_slot, reserved_slot, expanded_system_slot) in [(31, 32, 33), (34, 31, 32)] {
+            let (files, mut original) = fixture_with_data_entries(4096, 64 * 1024 * MIB, 64);
+            let [data, os] = &mut original;
+            let userdata = data.need(DATA_SLOT, "userdata").unwrap();
+            let (data_start, data_end) = (16 * 1024 * MIB + data.sector, 48 * 1024 * MIB);
+            data.set(DATA_SLOT, None);
+            data.set(userdata_slot, Some(data.place(&userdata, data_start, data_end).unwrap()));
+            add(data, reserved_slot, "Windows", data_end, 62 * 1024 * MIB);
+            let mut windows = data.need(reserved_slot, "Windows").unwrap();
+            windows.0[16] = 100;
+            data.set(reserved_slot, Some(windows));
+            add(data, 35, "HackiOS", 15 * 1024 * MIB, 16 * 1024 * MIB);
+            let system = os.need(SYSTEM_SLOT, "system").unwrap();
+            os.set(SYSTEM_SLOT, None);
+            os.set(57, Some(system));
+            add(os, SYSTEM_SLOT, "EFI", 6120 * MIB, 6136 * MIB);
+            let mut efi = os.need(SYSTEM_SLOT, "EFI").unwrap();
+            efi.0[16] = 100;
+            os.set(SYSTEM_SLOT, Some(efi));
+            for (file, table) in files.iter().zip(&original) { table.write(file).unwrap(); }
+
+            let small = inspect(&original[0], &original[1]).unwrap();
+            let large = small.resize([Some(false); 2]).unwrap();
+            let expanded = plan(&original[0], &original[1], large).unwrap();
+            assert_eq!(expanded[0].named("system").unwrap().unwrap().0, expanded_system_slot);
+            let refs = [&files[0], &files[1]];
+            expanded[1].write(refs[1]).unwrap();
+            assert_eq!(transaction_state(refs, &original, &expanded).unwrap(), TransactionState::Interrupted);
+            expanded[0].write(refs[0]).unwrap();
+            assert_eq!(transaction_state(refs, &original, &expanded).unwrap(), TransactionState::Target);
+
+            let cust_only = plan(&original[0], &original[1], small.change(Resize::Cust)).unwrap();
+            assert_eq!(cust_only[1], original[1]);
+            let restored = plan(&expanded[0], &expanded[1], small).unwrap();
+            assert_eq!(restored[1].named("system").unwrap().unwrap().0, 57);
+            assert!(restored.iter().zip(&original).all(|(table, original)| table.same(original)));
+            for tables in [cust_only, expanded, restored] {
+                assert_eq!(tables[0].range("userdata").unwrap(), (data_start, data_end));
+                assert_eq!(tables[0].entry(userdata_slot), original[0].entry(userdata_slot));
+                assert_eq!(tables[0].entry(reserved_slot), original[0].entry(reserved_slot));
+                assert_eq!(tables[0].entry(35), original[0].entry(35));
+                assert_eq!(tables[1].entry(SYSTEM_SLOT), original[1].entry(SYSTEM_SLOT));
+            }
+        }
+    }
+
+    #[test]
+    fn resize_refuses_to_overlap_other_partitions_or_overwrite_a_full_entry_table() {
+        let (_, mut original) = fixture(4096, 64 * 1024 * MIB);
+        let [data, os] = &mut original;
+        let userdata = data.need(DATA_SLOT, "userdata").unwrap();
+        let end = data.location(&userdata).1;
+        data.set(DATA_SLOT, Some(data.place(&userdata, 4 * 1024 * MIB, end).unwrap()));
+        add(data, MOVED_DATA_SLOT, "HackiOS", 2 * 1024 * MIB, 4 * 1024 * MIB);
+        let small = inspect(data, os).unwrap();
+        let error = plan(data, os, small.change(Resize::Cust)).unwrap_err();
+        assert!(format!("{error:#}").contains("overlapping GPT partitions"));
+
+        let error = plan(data, os, small.change(Resize::System)).unwrap_err();
+        assert!(error.to_string().contains("no free GPT slot"));
+        assert_eq!(data.range("HackiOS").unwrap(), (2 * 1024 * MIB, 4 * 1024 * MIB));
     }
 
     #[test]
